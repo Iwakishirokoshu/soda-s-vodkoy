@@ -387,7 +387,7 @@ pub const SETTINGS: &[Setting] = &[
         about: "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
         target: Target::RayReconstruction,
         choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
+        when: When::Start("title denoiser patches are applied once at startup"),
         env: Some("LARP_RR"),
     },
     Setting {

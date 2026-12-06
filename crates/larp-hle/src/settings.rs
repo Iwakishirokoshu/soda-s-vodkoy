@@ -1377,3 +1377,69 @@ mod tests {
         assert_eq!(scale_from_env("junk"), None);
     }
 }
+
+#[cfg(test)]
+mod rr_start_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    static RR_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    fn make_rr_state(initial_pick: Pick, name: &str) -> (State, usize) {
+        let path = std::env::temp_dir().join(format!("larp_rr_test_{name}_{}.ini", std::process::id()));
+        let file = file::File::parse(&file::default_text());
+        let opts: Vec<Opt> = SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                running: if def.target == Target::RayReconstruction { initial_pick } else { None },
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect();
+        let idx = opts.iter().position(|o| o.def.target == Target::RayReconstruction).unwrap();
+        ours(Target::RayReconstruction, opts[idx].written());
+        (
+            State {
+                path,
+                file,
+                opts,
+                menu: menu::Menu::default(),
+                manager: None,
+                live: true,
+                applied: true,
+            },
+            idx,
+        )
+    }
+
+    #[test]
+    fn off_at_start_to_on_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(0), "off_to_on");
+        assert!(!larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(1));
+        assert_eq!(s.opts[idx].wanted, Some(1));
+        assert_eq!(s.opts[idx].running, Some(0));
+        assert!(!larp_gpu::rr::asked(), "enabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = on"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
+    }
+
+    #[test]
+    fn on_at_start_to_off_keeps_running_state_locked() {
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, idx) = make_rr_state(Some(1), "on_to_off");
+        assert!(larp_gpu::rr::asked());
+        menu::change(&mut s, idx, Some(0));
+        assert_eq!(s.opts[idx].wanted, Some(0));
+        assert_eq!(s.opts[idx].running, Some(1));
+        assert!(larp_gpu::rr::asked(), "disabling RR at runtime must not flip active session state");
+        assert!(s.file.text().contains("ray_reconstruction = off"));
+        let _ = std::fs::remove_file(&s.path);
+        larp_gpu::rr::ask(None);
+    }
+}
