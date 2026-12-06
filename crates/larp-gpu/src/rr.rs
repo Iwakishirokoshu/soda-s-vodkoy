@@ -1,7 +1,7 @@
 //! DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising = 13`) in place of
 //! DLSS Super Resolution when `LARP_RR=1` or `settings.ini` enables `ray_reconstruction`.
 //!
-//! Converts GTA VI's Xbox Series G-buffer targets into linear diffuse albedo (`RGBA16F`),
+//! Converts the title's G-buffer targets into linear diffuse albedo (`RGBA16F`),
 //! integrated specular albedo (`RGBA16F`, `EnvBRDFApprox2`), and world-space normals + linear
 //! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
@@ -304,8 +304,17 @@ impl View {
         let no_translation = rotation[3] == [0.0, 0.0, 0.0, 1.0] && inverse[3] == [0.0, 0.0, 0.0, 1.0];
         let transposed = (0..3).all(|i| (0..3).all(|j| (rotation[i][j] - inverse[j][i]).abs() < 1e-4));
         let scale = [w(16), w(21)].map(|s| if s.is_finite() && s > 0.0 { s } else { 0.0 });
-        (rotation_rows && no_translation && transposed)
-            .then(|| View { world_to_view: rotation, view_to_world: inverse, position: [w(48), w(49), w(50)], scale })
+        if !(rotation_rows && no_translation && transposed) {
+            return None;
+        }
+        let position = [w(48), w(49), w(50)];
+        let mut world_to_view = rotation;
+        // Row-vector convention (`v_row * M`): row 3 holds `-pos * R` so `[pos, 1] * WTV == [0, 0, 0, 1]`.
+        for j in 0..3 {
+            world_to_view[3][j] = -(position[0] * rotation[0][j] + position[1] * rotation[1][j] + position[2] * rotation[2][j]);
+        }
+        world_to_view[3][3] = 1.0;
+        Some(View { world_to_view, view_to_world: inverse, position, scale })
     }
 }
 
@@ -313,7 +322,7 @@ pub(crate) fn note_view(words: &[u32]) {
     if let Some(view) = View::of_constants(words) {
         static SAID: AtomicBool = AtomicBool::new(false);
         if !SAID.swap(true, Relaxed) {
-            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured GTA VI camera view");
+            tracing::info!(forward = ?view.view_to_world[2], position = ?view.position, "Ray Reconstruction: captured camera view");
         }
         *VIEW.lock().unwrap_or_else(|e| e.into_inner()) = Some(view);
     }
@@ -327,7 +336,11 @@ pub(crate) fn view() -> Option<View> {
     if env_flag("LARP_RR_CAMERA") == Some(false) {
         return None;
     }
-    *VIEW.lock().unwrap_or_else(|e| e.into_inner())
+    let mut v = (*VIEW.lock().unwrap_or_else(|e| e.into_inner()))?;
+    if env_flag("LARP_RR_TRANSLATION") == Some(false) {
+        v.world_to_view[3] = [0.0, 0.0, 0.0, 1.0];
+    }
+    Some(v)
 }
 
 pub(crate) fn switching(by_rr: bool) -> bool {
@@ -433,7 +446,7 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
     }
     let mut held = Vec::new();
     let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) == Some(true) {
+    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
         let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
         if let Some((res, frame)) = noted
             && now.saturating_sub(frame) <= FRESH_FRAMES
@@ -546,7 +559,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn built_in_map_matches_gta_vi_gbuffer() {
+    fn built_in_map_matches_default_gbuffer() {
         let map = Map::parse(BUILT_IN).unwrap();
         assert_eq!(map.pass, vec![29, 28, 28, 28, 34, 28]);
         assert_eq!((map.albedo, map.specular, map.normals), (0, 2, 1));
@@ -571,5 +584,45 @@ mod tests {
     #[test]
     fn default_rr_preset_is_f() {
         assert_eq!(preset(), 6);
+    }
+
+    #[test]
+    fn view_world_to_view_maps_camera_position_to_origin() {
+        // 90-deg yaw rotation around Z: view_to_world rows, world_to_view = transpose.
+        let r = [
+            [0.0f32, -1.0, 0.0, 0.0],
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let inv = [
+            [0.0f32, 1.0, 0.0, 0.0],
+            [-1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let pos = [12.5f32, -34.25, 7.75];
+        let mut words = vec![0u32; 51];
+        for row in 0..4 {
+            for col in 0..4 {
+                words[row * 4 + col] = r[row][col].to_bits();
+                words[32 + row * 4 + col] = inv[row][col].to_bits();
+            }
+        }
+        words[16] = 1.0f32.to_bits();
+        words[21] = 1.0f32.to_bits();
+        words[48] = pos[0].to_bits();
+        words[49] = pos[1].to_bits();
+        words[50] = pos[2].to_bits();
+
+        let view = View::of_constants(&words).expect("valid camera constants");
+        let p = [pos[0], pos[1], pos[2], 1.0f32];
+        let mut transformed = [0.0f32; 4];
+        for j in 0..4 {
+            transformed[j] = (0..4).map(|i| p[i] * view.world_to_view[i][j]).sum();
+        }
+        for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
+            assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
+        }
     }
 }

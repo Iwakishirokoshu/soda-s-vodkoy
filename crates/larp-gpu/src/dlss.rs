@@ -1898,6 +1898,8 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 state.after_foreign(list);
                 list.hold(Box::new(rr_feature));
                 if succeeded(result) {
+                    let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                    drop(idle_sr);
                     crate::rr::took(true);
                     crate::rr::eval_succeeded();
                     EVALUATED.fetch_add(1, Relaxed);
@@ -1914,6 +1916,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
         }
 
         if !evaluated_rr {
+            if !crate::rr::asked() {
+                let idle_rr = ctx.rr_feature.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(idle_rr);
+            }
             let (feature, made_here) = ensure_sr_feature(ngx, ctx, raw, render, wanted_render, upscale, auto_exposure);
             let Some(feature) = feature else {
                 if made_here || rr_converted {

@@ -1,4 +1,4 @@
-//! Compute pass that converts GTA VI's G-buffer targets into the linear guides
+//! Compute pass that converts the title's G-buffer targets into the linear guides
 //! expected by DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising`):
 //! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
 //! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
@@ -374,7 +374,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn convert_hlsl_compiles_for_gta_vi_kinds() {
+    fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
         let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
