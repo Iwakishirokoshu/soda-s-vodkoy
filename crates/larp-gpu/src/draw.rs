@@ -859,7 +859,7 @@ impl State {
         self.root_uav_slots.clear();
         // The lists name the slots given back: built again at their next
         // bind (the tables stay described).
-        self.table_slots.iter_mut().flatten().for_each(|s| s.built.reuse());
+        self.table_slots.iter_mut().flatten().for_each(SlotTable::reuse);
         for (_, b) in self.persistent.drain() {
             self.built_pool.recycle(b);
         }
@@ -1044,10 +1044,16 @@ impl Reads<'_> {
 /// (a persistent table's is the state's, [`State::persistent`]).
 /// Keeps a small 4-way history of recent layouts at this slot so alternating
 /// between 2–4 transient layouts preserves `from_before` carry hits.
+///
+/// `used`: the slot was set or its list built since its list was last
+/// emptied ([`SlotTable::reuse`]): the empty at a list's end skips the
+/// slots no bind of the list touched, whose lists, behind boxes of their
+/// own, are empty already.
 #[derive(Default)]
 struct SlotTable {
     table: u64,
     described: Described,
+    used: bool,
     built: Box<Built>,
     /// Pointer-swapped with `built` (8 B swap instead of moving `Built`).
     #[allow(clippy::vec_box)]
@@ -1145,19 +1151,28 @@ impl Built {
 }
 
 impl SlotTable {
+    /// Its list emptied ([`Built::reuse`]); nothing to do where it was not
+    /// used since it was last emptied.
+    fn reuse(&mut self) {
+        if std::mem::take(&mut self.used) {
+            self.built.reuse();
+            // The alternate layouts name slots returned with the active list.
+            for old in &mut self.history {
+                old.reuse();
+            }
+        }
+    }
+
     fn forget(&mut self) {
         self.table = 0;
         self.described = Described::None;
-        self.built.reuse();
+        self.reuse();
         self.built.layout = 0;
-        for h in &mut self.history {
-            h.reuse();
-            h.layout = 0;
-        }
         self.next_evict = 0;
     }
 
     fn select_layout(&mut self, layout: u64) {
+        self.used = true;
         if self.built.layout == layout {
             self.built.prior = self.built.made;
             self.built.made = false;
@@ -2935,6 +2950,7 @@ impl State {
             slots.resize_with(s + 1, SlotTable::default);
         }
         let at = &mut slots[s];
+        at.used = true;
         if let Some(layout) = noted {
             at.select_layout(layout);
             (at.table, at.described) = (handle, Described::Transient(layout));
@@ -5936,7 +5952,7 @@ impl State {
             // and whose word its program takes as a slot alone
             // (`slot_views`): each with the class the layout names it as.
             viewed.clear();
-            if !built.bytes.is_empty() {
+            if !built.bytes.is_empty() && (table_plan.every_slot || table_plan.slot_bits.iter().any(|&w| w != 0)) {
                 viewed.extend(
                     built
                         .bytes
@@ -6502,7 +6518,11 @@ impl State {
     /// persistent table's), made empty where there is none yet.
     fn built_mut(&mut self, compute: bool, at: At) -> &mut Box<Built> {
         match at {
-            At::Slot(slot) => &mut self.table_slots[usize::from(compute)][usize::from(slot)].built,
+            At::Slot(slot) => {
+                let at = &mut self.table_slots[usize::from(compute)][usize::from(slot)];
+                at.used = true;
+                &mut at.built
+            }
             At::Persistent(i) => {
                 let pool = &mut self.built_pool;
                 self.persistent.entry(i).or_insert_with(|| pool.take())
@@ -6708,7 +6728,8 @@ impl State {
                             }
                         }
                     }
-                    let texture = crate::descriptor::host::is_texture_view(taken.view());
+                    let texture = taken.is_texture();
+                    debug_assert_eq!(texture, crate::descriptor::host::is_texture_view(taken.view()));
                     // (A view whose making noted something is made
                     // readable at every use: the note is counted so.)
                     let mut ready = n.and_then(|n| self.seen.ready(list, n, kind, texture));
@@ -9222,5 +9243,48 @@ mod span_set_tests {
             (spans_dirty_ns / 1e3) / PASSES as f64,
             spans_before_ns / spans_dirty_ns.max(1.0),
         );
+    }
+}
+
+#[cfg(test)]
+mod slot_table_reuse_tests {
+    use super::SlotTable;
+
+    #[test]
+    fn returned_slots_are_invalid_in_every_saved_layout() {
+        let mut slot = SlotTable::default();
+        for layout in [1, 2] {
+            slot.select_layout(layout);
+            slot.built.layout = layout;
+            slot.built.made = true;
+            slot.built.words.push(layout as u32);
+        }
+
+        slot.select_layout(1);
+        assert!(slot.built.prior);
+        slot.built.made = true;
+        slot.reuse();
+        slot.select_layout(2);
+        assert!(!slot.built.prior);
+        assert!(slot.built.words.is_empty());
+    }
+
+    /// The empty at a list's end leaves a slot not set or built since the
+    /// last one, and empties one that was.
+    #[test]
+    fn an_empty_skips_a_slot_not_used_since_the_last() {
+        let mut s = SlotTable { used: true, ..Default::default() };
+        s.built.made = true;
+        s.built.words.push(3);
+        s.reuse();
+        assert!(!s.built.made && s.built.words.is_empty());
+        // Untouched since: left as the empty left it.
+        s.built.words.push(7);
+        s.reuse();
+        assert_eq!(s.built.words, [7], "an unused slot's list is not touched");
+        // Used again: emptied at the next.
+        s.used = true;
+        s.reuse();
+        assert!(s.built.words.is_empty());
     }
 }
