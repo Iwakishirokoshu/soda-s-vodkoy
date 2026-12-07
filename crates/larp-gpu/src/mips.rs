@@ -1764,13 +1764,12 @@ impl Store {
     }
 }
 
-/// An explicit launch limit takes precedence over the target-based ceiling,
-/// with a budget for the card's memory (`target`) or without one (then
-/// nothing is kept unless the limit asks for it).
+/// With a card budget, trim by pressure unless the launcher sets a tighter cap.
+/// Without budget data, only an explicit cap allows unused mips to be kept.
 fn kept_limit(target: Option<u64>, cap: Option<u64>) -> u64 {
     match (cap, target) {
-        (Some(cap), _) => cap,
-        (None, Some(target)) => (target / 24).clamp(128 << 20, 512 << 20),
+        (Some(limit), _) => limit,
+        (None, Some(_)) => u64::MAX,
         (None, None) => 0,
     }
 }
@@ -1797,10 +1796,10 @@ mod kept_cap_tests {
     use super::{kept_limit, parse_kept_cap};
 
     #[test]
-    fn the_mip_ceiling_scales_with_the_target_and_honours_explicit_limits() {
-        assert_eq!(kept_limit(Some(0), None), 128 << 20);
-        assert_eq!(kept_limit(Some(7680 << 20), None), 320 << 20);
-        assert_eq!(kept_limit(Some(u64::MAX), None), 512 << 20);
+    fn the_mip_ceiling_is_unbounded_without_an_explicit_cap() {
+        assert_eq!(kept_limit(Some(0), None), u64::MAX);
+        assert_eq!(kept_limit(Some(7680 << 20), None), u64::MAX);
+        assert_eq!(kept_limit(Some(u64::MAX), None), u64::MAX);
         assert_eq!(kept_limit(Some(7680 << 20), Some(0)), 0);
         assert_eq!(kept_limit(Some(7680 << 20), Some(1024 << 20)), 1024 << 20);
     }
