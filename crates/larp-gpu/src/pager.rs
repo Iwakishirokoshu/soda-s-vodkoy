@@ -127,7 +127,7 @@ const CATEGORIES: usize = 10;
 /// Where the title keeps the allocator's lock and counters ([`install`]).
 static TITLE: OnceLock<Title> = OnceLock::new();
 /// The pool budget the launch asked for, in bytes; 0 for the title's own
-/// ([`install`], [`lower_budget`]).
+/// ([`install`], [`apply_budget`]).
 static ASKED: AtomicU64 = AtomicU64::new(0);
 /// Whether a storage read the layer serves, not finished, writes `[at, at +
 /// len)` (`larp_hle` dstorage `destination_in_flight`).
@@ -158,14 +158,14 @@ pub(crate) fn in_arena(at: usize, len: usize) -> bool {
 /// The front end replaced the pager's entry points; `title` is where the
 /// title keeps its lock and counters, `in_flight` whether a storage read
 /// still writes a range, `budget` the pool budget the launch asked for in
-/// place of the title's ([`lower_budget`]). Call before the title runs.
+/// place of the title's ([`apply_budget`]). Call before the title runs.
 pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option<u64>) {
     let _ = TITLE.set(title);
     let _ = IN_FLIGHT.set(in_flight);
     ASKED.store(budget.unwrap_or(0), Relaxed);
 }
 
-/// The pool budget to lower the title's to: the launch's own where it asked
+/// The pool budget to use: the launch's own where it asked
 /// for one, else — on a card whose dedicated memory is under 10 GiB — a
 /// third of the smaller of that and the process's current card budget,
 /// else none (the title's stands). The classification is by the adapter's
@@ -176,7 +176,7 @@ pub fn install(title: Title, in_flight: fn(usize, usize) -> bool, budget: Option
 /// streams past what the card can hold beside the title's other memory
 /// and the layer's own heaps; a third leaves that memory its room while
 /// staying near the 2500 MB the setup guide recommends there.
-/// [`lower_budget`] still only ever lowers.
+/// The automatic choice can only lower the budget.
 fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
     if asked != 0 {
         return asked;
@@ -188,7 +188,7 @@ fn auto_stream_budget(asked: u64, process_budget: u64, physical: u64) -> u64 {
 }
 
 /// Where the title's pool budget came from: [`BUDGET_TITLES`] until
-/// [`lower_budget`] lowers it.
+/// [`apply_budget`] changes it.
 static BUDGET_FROM: AtomicU8 = AtomicU8::new(BUDGET_TITLES);
 const BUDGET_TITLES: u8 = 0;
 const BUDGET_ASKED: u8 = 1;
@@ -203,8 +203,15 @@ fn budget_from(from: u8) -> &'static str {
     }
 }
 
+/// An explicit raise must fit the pager's reserved range and the card's
+/// memory budget. Use physical VRAM when the process budget is unavailable.
+fn can_raise_budget(requested: u64, arena: u64, process: u64, physical: u64) -> bool {
+    let card = if process == 0 { physical } else { process.min(physical) };
+    requested <= arena.min(card)
+}
+
 /// The budget the launch asked for (`larp run --stream-budget`) takes
-/// the place of the title's, with the category budgets lowered in its
+/// the place of the title's, with the category budgets scaled in its
 /// ratio. Where the launch asked for none and the adapter's dedicated
 /// memory is under 10 GiB, a third of the smaller of that and the
 /// process's card budget is asked for instead ([`auto_stream_budget`]).
@@ -224,12 +231,13 @@ fn budget_from(from: u8) -> &'static str {
 /// after it has set the budgets and has read the pool's for nothing but
 /// that call's arguments, and no hand-out comes before it. A budget is a
 /// multiple of 64 KiB, as the title counts its use (a small page is
-/// refused where the use equals the budget). Only lower: one at or above
-/// the title's leaves the title's.
-fn lower_budget() {
+/// refused where the use equals the budget). An explicit increase must fit
+/// the reserved arena and the card's memory budget.
+fn apply_budget(arena: u64) {
     let asked = ASKED.load(Relaxed) & !0xFFFF;
-    let from = if asked != 0 { BUDGET_ASKED } else { BUDGET_AUTO };
-    let source = if asked != 0 { "--stream-budget" } else { "auto for this card's memory" };
+    let explicit = asked != 0;
+    let from = if explicit { BUDGET_ASKED } else { BUDGET_AUTO };
+    let source = if explicit { "--stream-budget" } else { "auto for this card's memory" };
     let physical = crate::host::host().map_or(0, |h| h.adapter_memory());
     let process = crate::cardmem::figures().map_or(0, |f| f.budget);
     let asked = auto_stream_budget(asked, process, physical);
@@ -239,12 +247,17 @@ fn lower_budget() {
     let t = title();
     // SAFETY: the title's pool budget, eight bytes in its mapped image.
     let own = unsafe { (t.budget as *const u64).read_volatile() };
-    if own == 0 || asked >= own {
+    if own == 0 || asked == own || (!explicit && asked > own) {
+        return;
+    }
+    if asked > own && !can_raise_budget(asked, arena, process, physical) {
         tracing::warn!(
             asked_mb = asked >> 20,
             title_mb = own >> 20,
-            "streamed memory: the budget asked for ({}) is not below the title's, which stays",
-            source
+            arena_mb = arena >> 20,
+            card_budget_mb = process >> 20,
+            dedicated_mb = physical >> 20,
+            "streamed memory: explicit increase exceeds the available arena or card budget, keeping the title's limit"
         );
         return;
     }
@@ -265,7 +278,7 @@ fn lower_budget() {
     BUDGET_FROM.store(from, Relaxed);
     let mb = |i: usize| categories.iter().map(|c| format!("{:.1}", c[i] as f64 / 1048576.0)).collect::<Vec<_>>().join(", ");
     tracing::info!(
-        "streamed memory: the title's pool budget lowered from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
+        "streamed memory: the title's pool budget changed from {} MB to {} MB ({}), its category budgets from {} MB to {} MB",
         own >> 20,
         asked >> 20,
         source,
@@ -282,7 +295,7 @@ pub fn open(base: usize, len: usize) {
     ARENA[0].store(base, Relaxed);
     ARENA[1].store(pages as usize * PAGE, Relaxed);
     *state() = Some(State::new(base, pages));
-    lower_budget();
+    apply_budget(pages as u64 * PAGE as u64);
     tracing::debug!(
         base = format_args!("{base:#x}"),
         len = format_args!("{:#x}", pages as usize * PAGE),
@@ -1262,6 +1275,17 @@ pub(crate) fn line(frames: f64) {
 mod tests {
     use super::*;
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn explicit_stream_budget_increase_must_fit_the_arena_and_card() {
+        let requested = 7 << 30;
+        assert!(can_raise_budget(requested, 16 << 30, 28 << 30, 32 << 30));
+        assert!(can_raise_budget(requested, 16 << 30, 0, 32 << 30));
+        assert!(!can_raise_budget(requested, 6 << 30, 28 << 30, 32 << 30));
+        assert!(!can_raise_budget(requested, 16 << 30, 6 << 30, 32 << 30));
+        assert!(!can_raise_budget(requested, 16 << 30, 8 << 30, 6 << 30));
+        assert!(!can_raise_budget(requested, 16 << 30, 0, 0));
+    }
 
     #[test]
     fn auto_stream_budget_only_lowers_small_cards_without_an_asked_budget() {
