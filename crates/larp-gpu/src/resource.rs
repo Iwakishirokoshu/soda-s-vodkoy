@@ -2235,6 +2235,34 @@ pub(crate) fn host_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
     hosted(this, true).map(|made| made.0)
 }
 
+/// Keeps a title texture referenced until dropped.
+pub(crate) struct Held(This);
+
+// SAFETY: `This` is a synchronized refcounted title resource address.
+unsafe impl Send for Held {}
+
+impl Held {
+    pub(crate) fn get(&self) -> This {
+        self.0
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        resource_release(self.0);
+    }
+}
+
+/// Pins a live title texture at `address` if it is still registered in [`TEXTURES`].
+pub(crate) fn held_texture(address: usize) -> Option<Held> {
+    if address == 0 {
+        return None;
+    }
+    let all = textures();
+    let this = address as This;
+    (all.contains(&address) && object::add_ref_alive(this)).then_some(Held(this))
+}
+
 /// A title texture's host copy and twin, made now if this is its first use,
 /// in one ask ([`hosted`]): what a use passes down to the steps that need
 /// either. Asking is a use.

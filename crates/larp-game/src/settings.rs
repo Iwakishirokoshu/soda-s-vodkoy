@@ -39,6 +39,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
+    RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -76,6 +78,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
@@ -100,6 +103,7 @@ impl Target {
             | Target::Sharpening
             | Target::HudPlacement
             | Target::HudScale
+            | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
             | Target::FrameGenerator
@@ -375,6 +379,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
         env: Some("LARP_HUD_SCALE"),
+    },
+    Setting {
+        key: "ray_reconstruction",
+        page: Page::Picture,
+        label: "Ray Reconstruction",
+        about: "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
+        target: Target::RayReconstruction,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_RR"),
     },
     Setting {
         key: "exposure",

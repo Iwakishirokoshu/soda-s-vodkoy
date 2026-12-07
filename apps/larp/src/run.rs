@@ -489,6 +489,8 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         tracing::debug!("hook: {symbol} (LARP_UPSCALER)");
     }
     if crate::hooks::upscaler_mode(image.base(), &mode) {
+        // Apply title spatial denoiser patches when DLSS Ray Reconstruction is ready and enabled.
+        apply_denoiser_patches(hash, image.base(), dlss::rr_available() && larp_hle::rr::asked());
         // Frame generation goes by the upscaler dispatch's inputs.
         crate::hooks::camera_source(hash, image.base());
         // Each generator's answer: NGX's where DLSS's prepare made it
@@ -498,6 +500,36 @@ fn dlss(hash: &str, image: &larp_loader::LoadedImage) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn apply_denoiser_patches(hash: &str, base: usize, rr_active: bool) {
+    let Some(build) = larp_game::identify(hash) else {
+        return;
+    };
+    let setting = std::env::var("LARP_TITLE_DENOISERS").unwrap_or_default();
+    let setting = setting.trim();
+    let (why, lists): (&str, &[&[larp_game::CodePatch]]) = if setting == "1" {
+        ("", &[])
+    } else if setting == "0" {
+        ("LARP_TITLE_DENOISERS=0", &[build.denoiser_filters, build.denoiser_histories])
+    } else if rr_active {
+        ("Ray Reconstruction", &[build.denoiser_filters])
+    } else {
+        ("", &[])
+    };
+    let mut patched = 0usize;
+    for list in lists {
+        for p in *list {
+            // SAFETY: checked `expect` bytes inside the mapped title image before title threads start.
+            match unsafe { larp_loader::patch(base + p.rva, p.expect, p.write) } {
+                Ok(()) => patched += 1,
+                Err(e) => tracing::warn!(patch = p.name, rva = format_args!("{:#x}", p.rva), "{why}: denoiser patch skipped: {e}"),
+            }
+        }
+    }
+    if patched > 0 {
+        println!("dlss           {why}: patched {patched} title denoiser filter(s)");
+    }
 }
 
 /// The debugging aids (README): scheduled stack dumps.

@@ -329,6 +329,8 @@
         "setting.people_texture_limit.label": "Limit tekstur postaci",
         "setting.pom_quality.about": "Jakość mapowania paralaksy z okluzją (POM).",
         "setting.pom_quality.label": "Jakość POM",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Jakość odbić.",
         "setting.reflection_quality.label": "Jakość odbić",
         "setting.reflex.about": "Sterownik rozpoczyna obliczenia gry dla każdej klatki tak późno, jak karta zdąży ją przyjąć, więc efekt sterowania widać szybciej. Boost dodatkowo utrzymuje kartę na najwyższym taktowaniu. Karty NVIDIA.",

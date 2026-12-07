@@ -1,0 +1,384 @@
+//! Compute pass that converts GTA VI's G-buffer targets into the linear guides
+//! expected by DLSS Ray Reconstruction (`NVSDK_NGX_Feature_SuperSamplingDenoising`):
+//! - Diffuse albedo (`RGBA16F`, linearized via sRGB SRV when the backing is typeless)
+//! - Specular albedo (`RGBA16F`, integrated with `EnvBRDFApprox2` from F0 and N·V)
+//! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
+//! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
+
+use std::sync::{Mutex, OnceLock};
+
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::*;
+
+use super::{Map, Normals, Roughness, Specular};
+use crate::barriers::{Texture, record_textures, srv_to_uav_around};
+use crate::host::HostList;
+
+pub(super) const NOV: f32 = 0.5;
+pub(super) const UNWRITTEN: f32 = 0.5;
+const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
+const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+const GROUP: u32 = 8;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Kinds {
+    pub oct24: bool,
+    pub rough_channel: u32,
+    pub gloss: bool,
+    pub specular: u32,
+}
+
+impl Kinds {
+    pub(super) fn of(map: &Map) -> Kinds {
+        Kinds {
+            oct24: map.normals_kind == Normals::Oct24,
+            rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            gloss: matches!(map.roughness, Roughness::Gloss(_)),
+            specular: match map.specular_kind {
+                Specular::Albedo => 0,
+                Specular::F0 => 1,
+                Specular::F0Squared => 2,
+            },
+        }
+    }
+
+    fn defines(&self) -> String {
+        format!(
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            u32::from(self.oct24),
+            self.rough_channel,
+            u32::from(self.gloss),
+            self.specular,
+            UNWRITTEN
+        )
+    }
+}
+
+const SOURCE: &str = r#"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))"
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    float nov;
+    uint camera;
+    float3 right;
+    float scale_x;
+    float3 up;
+    float scale_y;
+    float3 back;
+    uint hit;
+};
+Texture2D<float4> albedo_in : register(t0);
+Texture2D<float4> normals_in : register(t1);
+Texture2D<float4> rough_in : register(t2);
+Texture2D<float4> specular_in : register(t3);
+Texture2D<float> hit_in : register(t4);
+RWTexture2D<float4> albedo_out : register(u0);
+RWTexture2D<float4> specular_out : register(u1);
+RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
+
+float3 oct24(float3 gba) {
+    uint3 b = (uint3)round(saturate(gba) * 255.0);
+    uint p = b.x | (b.y << 8) | (b.z << 16);
+    float2 e = float2((float)((p >> 12) & 0xfff), (float)(p & 0xfff)) / 2047.5 - 1.0;
+    float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = saturate(-n.z);
+    n.x -= n.x >= 0.0 ? t : -t;
+    n.y -= n.y >= 0.0 ? t : -t;
+    return n;
+}
+
+float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
+    NoV = abs(NoV);
+    float4 X;
+    X.x = 1.f;
+    X.y = NoV;
+    X.z = NoV * NoV;
+    X.w = NoV * X.z;
+    float4 Y;
+    Y.x = 1.f;
+    Y.y = alpha;
+    Y.z = alpha * alpha;
+    Y.w = alpha * Y.z;
+    float2x2 M1 = float2x2(0.99044f, -1.28514f, 1.29678f, -0.755907f);
+    float3x3 M2 = float3x3(1.f, 2.92338f, 59.4188f, 20.3225f, -27.0302f, 222.592f, 121.563f, 626.13f, 316.627f);
+    float2x2 M3 = float2x2(0.0365463f, 3.32707f, 9.0632f, -9.04756f);
+    float3x3 M4 = float3x3(1.f, 3.59685f, -1.36772f, 9.04401f, -16.3174f, 9.22949f, 5.56589f, 19.7886f, -20.2123f);
+    float bias = dot(mul(M1, X.xy), Y.xy) * rcp(dot(mul(M2, X.xyw), Y.xyw));
+    float scale = dot(mul(M3, X.xy), Y.xy) * rcp(dot(mul(M4, X.xzw), Y.xyw));
+    bias *= saturate(SpecularColor.g * 50);
+    return mad(SpecularColor, max(0, scale), max(0, bias));
+}
+
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void main(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) {
+        return;
+    }
+    float hit_distance = 0.0;
+    if (hit != 0) {
+        uint2 hit_size;
+        hit_in.GetDimensions(hit_size.x, hit_size.y);
+        hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+    }
+    hit_out[id.xy] = hit_distance;
+    float4 normal_texel = normals_in[id.xy];
+    float3 albedo = albedo_in[id.xy].rgb;
+    float3 specular = specular_in[id.xy].rgb;
+    if (!any(normal_texel.rgb) && !any(albedo) && !any(specular)) {
+        albedo_out[id.xy] = float4(UNWRITTEN, UNWRITTEN, UNWRITTEN, 1.0);
+        specular_out[id.xy] = float4(0.0, 0.0, 0.0, 1.0);
+        normals_out[id.xy] = float4(0.0, 0.0, 0.0, 0.0);
+        return;
+    }
+#if OCT24
+    float3 n = oct24(normal_texel.gba);
+#else
+    float3 n = normal_texel.rgb;
+#endif
+    float length_squared = dot(n, n);
+    n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+    float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#if GLOSS
+    roughness = 1.0 - roughness;
+#endif
+#if SPECULAR == 2
+    float3 x2 = specular * specular;
+    specular = x2 * (2.0 - x2);
+#endif
+    float n_dot_v = nov;
+    if (camera != 0) {
+        float2 ndc = float2(((float)id.x + 0.5) / width * 2.0 - 1.0, 1.0 - ((float)id.y + 0.5) / height * 2.0);
+        float3 ray = normalize(ndc.x / scale_x * right + ndc.y / scale_y * up - back);
+        n_dot_v = saturate(dot(n, -ray));
+    }
+#if SPECULAR != 0
+    specular = EnvBRDFApprox2(specular, roughness * roughness, n_dot_v);
+#endif
+    albedo_out[id.xy] = float4(albedo, 1.0);
+    specular_out[id.xy] = float4(specular, 1.0);
+    normals_out[id.xy] = float4(n, roughness);
+}
+"#;
+
+struct Made {
+    root: ID3D12RootSignature,
+    pso: ID3D12PipelineState,
+}
+
+unsafe impl Send for Made {}
+unsafe impl Sync for Made {}
+
+impl Made {
+    fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
+        let source = format!("{}{SOURCE}", kinds.defines());
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .map_err(|e| format!("HLSL compile: {e}"))?;
+        // SAFETY: valid compiled DXBC blob containing `[RootSignature(RS)]`.
+        unsafe {
+            let root: ID3D12RootSignature = device
+                .CreateRootSignature(0, &code)
+                .map_err(|e| format!("CreateRootSignature: {e}"))?;
+            let pso: ID3D12PipelineState = device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() },
+                    ..Default::default()
+                })
+                .map_err(|e| format!("CreateComputePipelineState: {e}"))?;
+            Ok(Made { root, pso })
+        }
+    }
+}
+
+fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
+    static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
+    let entry = MADE.get_or_init(|| {
+        let res = Made::new(device, kinds).map(|m| (kinds, m));
+        match &res {
+            Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
+            Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
+        }
+        res
+    });
+    match entry {
+        Ok((k, m)) if *k == kinds => Ok(m),
+        Ok((k, _)) => Err(format!("compiled for {k:?}, asked for {kinds:?}")),
+        Err(why) => Err(why.clone()),
+    }
+}
+
+pub(super) struct Input<'a> {
+    pub texture: &'a ID3D12Resource,
+    pub view_format: u32,
+}
+
+pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
+    // SAFETY: live D3D12 resource.
+    let own = unsafe { input.texture.GetDesc() }.Format;
+    if super::typeless(own.0 as u32) { DXGI_FORMAT(input.view_format as i32) } else { own }
+}
+
+struct Targets {
+    size: [u32; 2],
+    textures: [ID3D12Resource; 4],
+}
+
+unsafe impl Send for Targets {}
+static TARGETS: Mutex<Option<Targets>> = Mutex::new(None);
+
+fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> windows::core::Result<ID3D12Resource> {
+    let mut texture: Option<ID3D12Resource> = None;
+    // SAFETY: committed texture created in `D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE` (`LAYOUT_SHADER_RESOURCE`).
+    unsafe {
+        device.CreateCommittedResource(
+            &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+            D3D12_HEAP_FLAG_NONE,
+            &D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(size[0]),
+                Height: size[1],
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                Format: format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+                ..Default::default()
+            },
+            D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE,
+            None,
+            &mut texture,
+        )?;
+    }
+    texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
+}
+
+fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4], String> {
+    let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(t) = guard.as_ref() && t.size == size {
+        return Ok(t.textures.clone());
+    }
+    let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
+        Ok([
+            create_texture(device, size, FORMAT)?,
+            create_texture(device, size, FORMAT)?,
+            create_texture(device, size, FORMAT)?,
+            create_texture(device, size, HIT_FORMAT)?,
+        ])
+    })()
+    .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
+    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F guide textures");
+    *guard = Some(Targets { size, textures: made.clone() });
+    Ok(made)
+}
+
+fn make_views(
+    device: &ID3D12Device,
+    inputs: &[Input<'_>; 4],
+    hit: Option<&ID3D12Resource>,
+    outputs: &[ID3D12Resource; 4],
+) -> windows::core::Result<ID3D12DescriptorHeap> {
+    let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_SRV { MipLevels: 1, ..Default::default() } },
+    };
+    // SAFETY: creates a private shader-visible heap populated with live resources.
+    unsafe {
+        let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+            Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            NumDescriptors: 9,
+            Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+            ..Default::default()
+        })?;
+        let step = device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
+        let start = heap.GetCPUDescriptorHandleForHeapStart();
+        let at = |i: usize| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start.ptr + i * step };
+        for (i, input) in inputs.iter().enumerate() {
+            device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
+        }
+        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+        for (i, output) in outputs.iter().enumerate() {
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: if i == 3 { HIT_FORMAT } else { FORMAT },
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
+            };
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(5 + i));
+        }
+        Ok(heap)
+    }
+}
+
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16] {
+    let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
+    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::from(hit)];
+    if let Some(v) = camera {
+        for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
+            words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
+        }
+        (words[7], words[11]) = (v.scale[0].to_bits(), v.scale[1].to_bits());
+    }
+    words
+}
+
+fn barriers_for(outputs: &[ID3D12Resource; 4]) -> ([Texture; 4], [Texture; 4]) {
+    let pairs: [[Texture; 2]; 4] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
+    let to_uav = std::array::from_fn(|i| pairs[i][0]);
+    let to_srv = std::array::from_fn(|i| pairs[i][1]);
+    (to_uav, to_srv)
+}
+
+pub(super) fn record(
+    list: &HostList,
+    render: [u32; 2],
+    kinds: Kinds,
+    inputs: &[Input<'_>; 4],
+    hit: Option<&ID3D12Resource>,
+    view: Option<super::View>,
+) -> Result<[ID3D12Resource; 4], String> {
+    let Some(host) = crate::host::host() else {
+        return Err("host device unavailable".to_owned());
+    };
+    let made = made(&host.device, kinds)?;
+    let outputs = targets(&host.device, render)?;
+    let heap = make_views(&host.device, inputs, hit, &outputs)
+        .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
+    let words = constants(render, view, hit.is_some());
+    for tex in &outputs {
+        list.keep(tex);
+    }
+    list.keep(&heap);
+
+    let (to_uav, to_srv) = barriers_for(&outputs);
+    record_textures(&list.list, &to_uav);
+    // SAFETY: open command list, private shader-visible heap & compiled root signature/PSO.
+    unsafe {
+        list.list.SetDescriptorHeaps(&[Some(heap.clone())]);
+        list.list.SetComputeRootSignature(&made.root);
+        list.list.SetPipelineState(&made.pso);
+        list.list.SetComputeRoot32BitConstants(0, 16, words.as_ptr().cast(), 0);
+        list.list.SetComputeRootDescriptorTable(1, heap.GetGPUDescriptorHandleForHeapStart());
+        list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
+    }
+    record_textures(&list.list, &to_srv);
+    Ok(outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn convert_hlsl_compiles_for_gta_vi_kinds() {
+        let map = Map::parse(super::super::BUILT_IN).unwrap();
+        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
+        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+            .expect("RR convert HLSL must compile under FXC cs_5_1");
+        assert!(!code.is_empty());
+    }
+}

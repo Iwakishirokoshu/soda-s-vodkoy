@@ -330,6 +330,8 @@
         "setting.people_texture_limit.label": "Karakter doku sınırı",
         "setting.pom_quality.about": "Paralaks oklüzyon haritalama (POM) kalitesi.",
         "setting.pom_quality.label": "POM kalitesi",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
+        "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Yansıma kalitesi.",
         "setting.reflection_quality.label": "Yansıma kalitesi",
         "setting.reflex.about": "Daha düşük giriş gecikmesi için oyun adımını en geç başlatır. Boost en yüksek saat hızını korur (NVIDIA).",

@@ -333,6 +333,8 @@
         "setting.people_texture_limit.label": "行人纹理上限",
         "setting.pom_quality.about": "视差遮蔽贴图品质。",
         "setting.pom_quality.label": "视差遮蔽品质",
+        "setting.ray_reconstruction.about": "DLSS 光线重建：使用 G-buffer 引导纹理接管光追反射与阴影降噪，并关闭游戏自带空间滤波（仅限 NVIDIA 显卡，需开启 HDR）。",
+        "setting.ray_reconstruction.label": "光线重建 (RR)",
         "setting.reflection_quality.about": "反射品质。",
         "setting.reflection_quality.label": "反射品质",
         "setting.reflex.about": "驱动尽量延迟每帧游戏逻辑以降低手柄延迟；增强模式还会锁定显卡高频。仅限 NVIDIA 显卡。",
