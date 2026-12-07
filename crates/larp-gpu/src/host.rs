@@ -8242,8 +8242,11 @@ impl Host {
     /// orders a CPU write into it against that.
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
-    /// `copy_send_refs` submission with zero per-copy COM clones and batched retirement.
-    fn small_and_heap_send(&self, number: u64) {
+    /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
+    /// clones and batched retirement. Returns any readback-object uploads
+    /// (`owned`) for the caller to submit on the GRAPHICS queue in their
+    /// original position after `texture_send` ([`Host::send_readback_owned`]).
+    fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -8328,6 +8331,50 @@ impl Host {
                 retire_release(retired_bytes, (pieces, retired_up, retired_shadows));
             }
         }
+        owned
+    }
+
+    /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
+    /// and returns any pending readback-object uploads for
+    /// [`Host::send_readback_owned`].
+    fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        let _zone = larp_tracy::zone!("small_send");
+        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
+        if owned.is_empty() {
+            return Vec::new();
+        }
+        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        if !up.is_empty() {
+            let copies: Vec<CopyUp> = up
+                .iter()
+                .map(|send| CopyUp {
+                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
+                    to: send.copy.buffer.clone(),
+                    from: send.upload.clone(),
+                    offset: send.offset,
+                    at: 0,
+                    len: send.len,
+                })
+                .collect();
+            self.copy_send(number, &copies);
+            // Until this submission has finished (it is counted started),
+            // whose queue runs behind the copies: the copies they go into,
+            // and the upload buffers of their own (an arena's piece is kept
+            // by its arena until then).
+            for send in up {
+                if send.own_buffer() {
+                    retire(send.upload);
+                }
+                retire(send.copy);
+            }
+        }
+        owned
+    }
+
+    /// Submits pending readback-object uploads on the GRAPHICS queue behind
+    /// prior compute flights and after `texture_send`, preserving graphics
+    /// queue ordering relative to mip/texture uploads.
+    fn send_readback_owned(&self, number: u64, owned: Vec<crate::shadow::OwnedSend>) {
         if owned.is_empty() {
             return;
         }
@@ -8344,10 +8391,12 @@ impl Host {
         // with the list until this one has).
         let sent = unsafe {
             (|| -> windows::core::Result<()> {
+                // What shaders of submissions before wrote, first.
                 list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                     Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                     ..Default::default()
                 }]);
+                // In the order they were made: a later one holds later bytes.
                 for send in &owned {
                     list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
                 }
@@ -8376,80 +8425,6 @@ impl Host {
         }
         if !retired_up.is_empty() {
             retire_release(retired_bytes, retired_up);
-        }
-        keep_small(number, (lease, list), held);
-    }
-
-    fn small_send(&self, number: u64) {
-        let _zone = larp_tracy::zone!("small_send");
-        let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
-        if owned.is_empty() {
-            return;
-        }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
-        if !up.is_empty() {
-            let copies: Vec<CopyUp> = up
-                .iter()
-                .map(|send| CopyUp {
-                    class: if send.copy.uploaded() { CopyClass::Object } else { CopyClass::Taken },
-                    to: send.copy.buffer.clone(),
-                    from: send.upload.clone(),
-                    offset: send.offset,
-                    at: 0,
-                    len: send.len,
-                })
-                .collect();
-            self.copy_send(number, &copies);
-            // Until this submission has finished (it is counted started),
-            // whose queue runs behind the copies: the copies they go into,
-            // and the upload buffers of their own (an arena's piece is kept
-            // by its arena until then).
-            for send in up {
-                if send.own_buffer() {
-                    retire(send.upload);
-                }
-                retire(send.copy);
-            }
-        }
-        if owned.is_empty() {
-            return;
-        }
-        self.graphics_send(crate::queues::SEND_READBACK, |t| owned.iter().any(|send| t.names(std::sync::Arc::as_ptr(&send.copy) as usize)));
-        let Some((lease, list)) = self.small_list() else {
-            fail(format_args!("no host list to send readback objects' bytes up"));
-        };
-        crate::cardzones::layer(&list, true, "layer: readback objects' bytes up");
-        // SAFETY: the list's last submission finished; live buffers (held
-        // with the list until this one has).
-        let sent = unsafe {
-            (|| -> windows::core::Result<()> {
-                // What shaders of submissions before wrote, first.
-                list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER { Type: D3D12_RESOURCE_BARRIER_TYPE_UAV, ..Default::default() }]);
-                // In the order they were made: a later one holds later bytes.
-                for send in &owned {
-                    list.CopyBufferRegion(&send.copy.buffer, 0, &send.upload, send.offset, send.len);
-                }
-                crate::cardzones::layer_close(&list);
-                crate::submitzones::host(|| -> windows::core::Result<()> {
-                    list.Close()?;
-                    self.queues[crate::queues::GRAPHICS].ExecuteCommandLists(&[Some(list.cast()?)]);
-                    Ok(())
-                })?;
-                Ok(())
-            })()
-        };
-        if let Err(e) = sent {
-            fail(format_args!("readback objects' bytes could not be sent up ({e})"));
-        }
-        self.card_sent(crate::queues::GRAPHICS);
-        let mut held: Vec<std::sync::Arc<crate::shadow::Shadow>> = Vec::new();
-        for send in owned {
-            // Until this submission has finished (it is counted started);
-            // an arena's piece is kept by its arena until then.
-            if send.own_buffer() {
-                retire(send.upload);
-            }
-            held.push(send.copy);
         }
         keep_small(number, (lease, list), held);
     }
@@ -11386,26 +11361,12 @@ impl Host {
             self.settle(&mut submitted, WHY_MOST);
             settled += settling.elapsed();
         }
-        // The pieces' uploads (`crate::pieces`): ahead of everything of
-        // this submission (merged into `small_and_heap_send` when copy batching is ON).
-        if !crate::perf_flags::opt_copy_batch() {
-            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
-            self.pieces_send(this_submission);
-        }
-        // Textures of the title's events (`crate::texevents`): their copies
-        // ahead of this submission's lists, then the slots the events wrote.
-        crate::submitzones::to(crate::submitzones::Place::TextureSend);
-        self.texture_send(this_submission);
-        // Buffer objects (`crate::bufobj`, diagnostics): the lists that used
-        // one while a write lock on it was open, against the lock now; and
-        // the check's sweep, once a frame.
-        // An object a list used under an open write lock: the title wrote
-        // the bytes the list reads before it recorded the use, and the
-        // close that would send them up has not come or comes later. Its
-        // bytes as they are now go up ahead of this submission, as the
-        // console's GPU reads them when the list runs.
-        // Each object goes up once a submission however many of its lists used it: every
-        // upload lands ahead of all of them and reads the same title memory.
+        // Buffer objects (`crate::bufobj`, diagnostics): flush any object a list
+        // used under an open write lock BEFORE kicking off the copy queue so
+        // `small_and_heap_send` (and the non-batched copy paths) can submit and
+        // signal all buffer/piece/heap uploads ahead of `texture_send`,
+        // overlapping copy-queue PCIe DMA with `texture_send`'s CPU & graphics
+        // work instead of serializing graphics behind a late copy fence.
         let mut sent_objects = std::collections::HashSet::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
@@ -11429,26 +11390,43 @@ impl Host {
         }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
-        // Taken buffers' and buffer objects' bytes
-        // (`crate::shadow::owned_sends`): up ahead of everything.
-        crate::submitzones::to(crate::submitzones::Place::SmallSend);
-        if crate::perf_flags::opt_copy_batch() {
-            self.small_and_heap_send(this_submission);
+        // Pieces, taken buffers, buffer objects, and the fed heap: kick off all
+        // COPY-queue uploads and signal the copy fence BEFORE `texture_send` so
+        // PCIe transfers run concurrently with `texture_send`, `sparse`,
+        // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
+        // are returned and submitted after `texture_send` so mip/texture
+        // uploads keep their original graphics-queue ordering.
+        let readback_owned = if crate::perf_flags::opt_copy_batch() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.small_and_heap_send(this_submission)
         } else {
-            if crate::shadow::owned_sends_waiting() {
-                self.small_send(this_submission);
-            }
+            crate::submitzones::to(crate::submitzones::Place::PiecesSend);
+            self.pieces_send(this_submission);
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            let readback_owned = if crate::shadow::owned_sends_waiting() {
+                self.small_send(this_submission)
+            } else {
+                Vec::new()
+            };
             // The fed heap's copies (`crate::heapfeed`), whichever threads
             // queued them: to the copy queue, and this submission's lists behind
             // them where they are sent ([`Host::behind_copies`]).
             if crate::heapfeed::queued() {
                 crate::heapfeed::send(self, this_submission);
             }
-        }
-        // Signal the copy fence immediately after all copy uploads for this
-        // submission are sent so the copy queue completes and signals
-        // concurrently with sparse/card_before/Touch::of prep work.
+            readback_owned
+        };
         self.signal_copies();
+        // Textures of the title's events (`crate::texevents`): their copies
+        // ahead of this submission's lists, then the slots the events wrote.
+        crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        self.texture_send(this_submission);
+        // Readback objects stay on the GRAPHICS queue after `texture_send`,
+        // preserving their original ordering relative to mip/texture uploads.
+        if !readback_owned.is_empty() {
+            crate::submitzones::to(crate::submitzones::Place::SmallSend);
+            self.send_readback_owned(this_submission, readback_owned);
+        }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
         // graphics queue ahead of them.
