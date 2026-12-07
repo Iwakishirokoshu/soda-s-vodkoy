@@ -1749,6 +1749,20 @@ impl Store {
         }
     }
 
+    /// Drops every kept texture at once: the store is only a cache, and the
+    /// title's frame reset is about to allocate its new render targets /
+    /// upscaler-context resources in a burst that the once-a-frame
+    /// `trim()` (sized from the *previous* frame's card figures) does not
+    /// see coming. Without this, the kept store is still sitting near
+    /// `cardmem::Figures::target()` when that burst lands, use overshoots
+    /// the DXGI budget, the kernel evicts hot resources to GTT, and (with
+    /// the store refilling back to the target right after) there is never
+    /// again enough headroom for the driver to place them back in VRAM.
+    fn empty(&mut self, frame: u64) {
+        self.limit = 0;
+        self.trim_to_limit(frame);
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
@@ -1834,6 +1848,16 @@ pub(crate) fn kept_bytes() -> u64 {
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
     with_mips(|m| m.store.trim());
+}
+
+/// The title's frame reset begins (`crate::dlss::resetting`): the kept-mips
+/// store is emptied right away rather than left to the next once-a-frame
+/// `trim()`, so the renderer rebuild's new render targets / upscaler
+/// context land with headroom under the card's budget instead of on top
+/// of a cache still holding what `Figures::target()` allows.
+pub(crate) fn frame_reset() {
+    let frame = crate::frame::current();
+    with_mips(|m| m.store.empty(frame));
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
