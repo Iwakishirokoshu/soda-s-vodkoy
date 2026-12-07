@@ -36,6 +36,16 @@
     // 0x7b90).
     (0xbc76_c37f_9fa3_672b, Rule::WaveWide),
     (0x12b0_005a_30bc_18a9, Rule::WaveWide),
+    // shadowmask:CS_RTConstantCostShadowsTileClassificationNormalCones (15 x 9 groups over the
+    // 120 x 68 grid of 16 x 16-pixel tiles, one console wave an 8 x 8 block of tiles). It decides
+    // per tile whether the local shadow is traced or taken flat, builds the trace passes' tile
+    // lists and writes the per-light grid (11520 x 136, R32) they and the light passes read.
+    // Without a rule it was taken last of all, as two host waves each with its own results (not
+    // the allocation idiom), so each 8 x 4 half of the block decided for itself: flat 16 px
+    // blocks in horizontal bands in the per-light grid and the lit picture (frame capture on an
+    // RTX 4070 Ti). With this rule it is the program as the console runs it, the host waves
+    // exchanging.
+    (0x2620_6188_6907_2a85, Rule::WaveWide),
     // The tiled shadow programs (`CS_ShadowRenderTiled*_9945271c`). A thread group is one
     // tile of the tile list (8 x 16 or 16 x 16 threads: two or four console waves); the code
     // steers the filtering of a wave's block of pixels by what its 64 lanes hold together,
