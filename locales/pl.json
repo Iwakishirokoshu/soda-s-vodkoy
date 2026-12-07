@@ -329,7 +329,7 @@
         "setting.people_texture_limit.label": "Limit tekstur postaci",
         "setting.pom_quality.about": "Jakość mapowania paralaksy z okluzją (POM).",
         "setting.pom_quality.label": "Jakość POM",
-        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
         "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Jakość odbić.",
         "setting.reflection_quality.label": "Jakość odbić",

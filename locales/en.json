@@ -330,7 +330,7 @@
         "setting.people_texture_limit.label": "People texture limit",
         "setting.pom_quality.about": "Quality of parallax occlusion mapping.",
         "setting.pom_quality.label": "Parallax occlusion quality",
-        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (needs HDR).",
+        "setting.ray_reconstruction.about": "DLSS Ray Reconstruction denoises ray-traced reflections and shadows in place of the title's own spatial filters using G-buffer guides. NVIDIA cards (requires nvngx_dlssd.dll).",
         "setting.ray_reconstruction.label": "Ray Reconstruction",
         "setting.reflection_quality.about": "Quality of reflections.",
         "setting.reflection_quality.label": "Reflection quality",
