@@ -5174,6 +5174,57 @@ struct Deferred {
     ends_at_write: bool,
 }
 
+/// Batched handle for deferring multiple buffer refreshes / owned holds under one
+/// [`HostList::deferred`] lock acquisition.
+pub(crate) struct DeferredRefreshBatch<'a> {
+    deferred: &'a mut Deferred,
+    list_id: u64,
+    refresh_epoch: u64,
+    held_lately: &'a [std::sync::atomic::AtomicUsize; HELD_LATELY],
+}
+
+impl DeferredRefreshBatch<'_> {
+    #[inline]
+    pub(crate) fn refresh(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: u64, len: u64, ask: Ask) {
+        let len = len.min(shadow.left(address)) as usize;
+        let address = address as usize;
+        let key = (std::sync::Arc::as_ptr(shadow) as usize, address, len);
+        // The list's deferred lock keeps the epoch stable for the whole batch.
+        if refresh_cache_hit(self.list_id, self.refresh_epoch, key.0, address, len) {
+            return;
+        }
+        if self.deferred.refreshed.insert(key) {
+            self.deferred.copies.push(Step::Refresh(shadow.clone(), address, len, ask));
+        }
+        refresh_cache_put(self.list_id, self.refresh_epoch, key.0, address, len);
+    }
+
+    #[inline]
+    pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
+        let copy = std::sync::Arc::as_ptr(shadow) as usize;
+        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        if lately.load(Ordering::Relaxed) == copy {
+            #[cfg(feature = "diagnostics")]
+            crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
+            return;
+        }
+        let first = match self.deferred.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        lately.store(copy, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(if first { drawstat::COPIES_HELD } else { drawstat::COPIES_HELD_AGAIN }, 1);
+        }
+        let _ = first;
+    }
+}
+
 impl Deferred {
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
@@ -13354,6 +13405,18 @@ impl HostList {
         let cur_id = self.id.load(Ordering::Acquire);
         let cur_epoch = self.refresh_epoch.load(Ordering::Acquire);
         refresh_cache_put(cur_id, cur_epoch, ptr, address, len);
+    }
+
+    /// Runs `f` with a [`DeferredRefreshBatch`] holding `self`'s deferred lock once.
+    pub(crate) fn defer_refresh_batch(&self, f: impl FnOnce(&mut DeferredRefreshBatch<'_>)) {
+        let mut deferred = self.deferred();
+        let mut batch = DeferredRefreshBatch {
+            deferred: &mut deferred,
+            list_id: self.id.load(Ordering::Acquire),
+            refresh_epoch: self.refresh_epoch.load(Ordering::Acquire),
+            held_lately: &self.held_lately,
+        };
+        f(&mut batch);
     }
 
     /// Brings exactly `[address, address + len)` of a buffer's host copy up

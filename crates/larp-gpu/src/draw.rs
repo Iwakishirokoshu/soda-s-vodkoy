@@ -1822,11 +1822,9 @@ struct Picks {
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
-    /// they read of it ([`Span`]). Kept as slots are taken and put: a pass
-    /// refreshes each copy over the span its views cover, and working the
-    /// spans out from every slot at every pass was most of the pass (some
-    /// 80,000 slots for 6,400 copies, each hashed into a map made anew).
-    spans: crate::host::FastMap<usize, Span>,
+    /// they read of it ([`Span`]), with a cached flattened slice rebuilt only
+    /// when `take`/`put` mutates `spans`.
+    spans: SpanSet<crate::shadow::Shadow>,
     /// The slots whose view reads a copy.
     views: u32,
 }
@@ -1834,10 +1832,69 @@ struct Picks {
 /// The views of [`Picks`]' slots that read one host copy: where they begin
 /// and end in title memory, each with the number of views there. The span
 /// they cover is from the lowest beginning to the highest end.
-struct Span {
-    shadow: std::sync::Arc<crate::shadow::Shadow>,
+struct Span<T> {
+    shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+}
+
+type SpanSnapshot<T> = std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>;
+
+struct SpanSet<T> {
+    spans: crate::host::FastMap<usize, Span<T>>,
+    flat: Option<SpanSnapshot<T>>,
+}
+
+impl<T> Default for SpanSet<T> {
+    fn default() -> Self {
+        Self { spans: Default::default(), flat: None }
+    }
+}
+
+impl<T> SpanSet<T> {
+    fn add(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) {
+        let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
+            shadow: shadow.clone(),
+            from: Default::default(),
+            to: Default::default(),
+        });
+        *span.from.entry(from).or_default() += 1;
+        *span.to.entry(to).or_default() += 1;
+        self.flat = None;
+    }
+
+    fn remove(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) -> bool {
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let Some(span) = self.spans.get_mut(&key) else {
+            return false;
+        };
+        for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
+            if let Some(n) = ends.get_mut(&at) {
+                *n -= 1;
+                if *n == 0 {
+                    ends.remove(&at);
+                }
+            }
+        }
+        if span.from.is_empty() {
+            self.spans.remove(&key);
+        }
+        self.flat = None;
+        true
+    }
+
+    fn snapshot(&mut self) -> &SpanSnapshot<T> {
+        self.flat.get_or_insert_with(|| {
+            self.spans.values().filter_map(|s| {
+                Some((s.shadow.clone(), *s.from.keys().next()?, *s.to.keys().next_back()?))
+            }).collect()
+        })
+    }
+
+    #[cfg(test)]
+    fn is_dirty(&self) -> bool {
+        self.flat.is_none()
+    }
 }
 
 /// Per host view heap: what each slot's buffer view reads, kept from pass to
@@ -1873,22 +1930,10 @@ impl Picks {
         if let Some(entry) = was.entry {
             self.by_entry.remove(&(entry, slot));
         }
-        if let Some((shadow, from, to)) = &was.copy {
-            let key = std::sync::Arc::as_ptr(shadow) as usize;
-            if let Some(span) = self.spans.get_mut(&key) {
-                for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-                    if let Some(n) = ends.get_mut(at) {
-                        *n -= 1;
-                        if *n == 0 {
-                            ends.remove(at);
-                        }
-                    }
-                }
-                if span.from.is_empty() {
-                    self.spans.remove(&key);
-                }
-                self.views -= 1;
-            }
+        if let Some((shadow, from, to)) = &was.copy
+            && self.spans.remove(shadow, *from, *to)
+        {
+            self.views -= 1;
         }
         if let Some(at) = self.by_watch.get_mut(&was.watch) {
             at.remove(&slot);
@@ -1904,13 +1949,7 @@ impl Picks {
             self.by_entry.insert((entry, slot));
         }
         if let Some((shadow, from, to)) = &picked.copy {
-            let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-                shadow: shadow.clone(),
-                from: Default::default(),
-                to: Default::default(),
-            });
-            *span.from.entry(*from).or_default() += 1;
-            *span.to.entry(*to).or_default() += 1;
+            self.spans.add(shadow, *from, *to);
             self.views += 1;
         }
         self.by_watch.entry(picked.watch).or_default().insert(slot);
@@ -4129,12 +4168,10 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
-        let spans: Vec<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)> = picks
-            .spans
-            .values()
-            .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
-            .collect();
+        // Each recording holds its own reference while other lists update the heap.
+        let flat = picks.spans.snapshot().clone();
         drop(kept);
+        let spans_len = flat.len();
         // Memory that is not write-watched is copied whole by every refresh.
         // It was once refreshed only every 120 frames (unmapped pages read
         // one by one cost 14 GB a frame in one run, before they were
@@ -4143,38 +4180,57 @@ impl State {
         // into the opening cutscene; with every frame it ran on). The pass
         // costs some 30 ms a frame this way.
         static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole.get_or_insert_with(Default::default);
-        for (shadow, from, to) in &spans {
-            if shadow.unwatched() {
-                // By the copy's number: a copy made where one let go was
-                // (`shadow::let_go_idle`) has never been refreshed.
-                let key = shadow.id() as usize;
-                // At most one whole refresh of it a frame.
-                const EVERY: u64 = 1;
-                match whole.get(&key) {
-                    Some(&last) if frame < last + EVERY => continue,
-                    _ => {
-                        whole.insert(key, frame);
+        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
+        let whole = whole_guard.get_or_insert_with(Default::default);
+        let mut deferred_holds = Vec::new();
+        list.defer_refresh_batch(|batch| {
+            for (shadow, from, to) in flat.iter() {
+                if shadow.unwatched() {
+                    // By the copy's number: a copy made where one let go was
+                    // (`shadow::let_go_idle`) has never been refreshed.
+                    let key = shadow.id() as usize;
+                    // At most one whole refresh of it a frame.
+                    const EVERY: u64 = 1;
+                    match whole.get(&key) {
+                        Some(&last) if frame < last + EVERY => continue,
+                        _ => {
+                            whole.insert(key, frame);
+                        }
                     }
                 }
+                if shadow.only_held() {
+                    if cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded() {
+                        deferred_holds.push((shadow, *from, to - from));
+                    } else {
+                        batch.hold_plain(shadow);
+                    }
+                } else {
+                    let len = to - from;
+                    batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
+                }
             }
-            shadow.refresh(list, *from, to - from, Ask::sized(Who::HeapViews, to - from));
+        });
+        drop(whole_guard);
+        for (shadow, from, len) in deferred_holds {
+            shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
         }
-        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
-        HEAP_PASS_VIEWS[1].fetch_add(spans.len() as u64, Ordering::Relaxed);
-        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
-        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
-        if u64::from(views) > seen + seen / 2 {
+        let log_mb = (u64::from(views) > seen + seen / 2).then(|| {
             LOGGED.store(u64::from(views), Ordering::Relaxed);
+            flat.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20
+        });
+        HEAP_PASS_VIEWS[0].fetch_add(slots.len() as u64, Ordering::Relaxed);
+        HEAP_PASS_VIEWS[1].fetch_add(spans_len as u64, Ordering::Relaxed);
+        HEAP_BUFFER_PASSES.fetch_add(1, Ordering::Relaxed);
+        HEAP_BUFFER_MICROS.fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
+        if let Some(mb) = log_mb {
             tracing::debug!(
                 slots = slots.len(),
                 views,
-                copies = spans.len(),
-                mb = spans.iter().map(|s| s.2 - s.1).sum::<u64>() >> 20,
+                copies = spans_len,
+                mb,
                 ms = started.elapsed().as_millis(),
                 "buffer views picked by index: those of the heap made ready"
             );
@@ -8686,6 +8742,154 @@ mod lasts_tests {
             "record_from_words ({DECODES} iters): {:.2} ms ({:.2} ns/decode)",
             dec_ns / 1e6,
             dec_ns / DECODES as f64,
+        );
+    }
+}
+
+#[cfg(test)]
+mod span_set_tests {
+    use super::SpanSet;
+    use std::sync::Arc;
+
+    #[test]
+    fn heap_recordings_share_snapshots_until_the_ranges_change() {
+        let shadow = Arc::new(1u64);
+        let mut spans = SpanSet::default();
+        spans.add(&shadow, 16, 32);
+        let recording = spans.snapshot().clone();
+        assert!(Arc::ptr_eq(&recording, spans.snapshot()));
+        std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                assert_eq!(recording.as_ref(), &[(Arc::clone(&shadow), 16, 32)]);
+            });
+            assert!(spans.remove(&shadow, 16, 32));
+            assert!(spans.snapshot().is_empty());
+            reader.join().unwrap();
+        });
+        assert_eq!(Arc::strong_count(&shadow), 2);
+        drop(recording);
+        assert_eq!(Arc::strong_count(&shadow), 1);
+    }
+
+    #[test]
+    fn span_set_invalidates_and_drops_removed_arc_immediately() {
+        let a = Arc::new(1u64);
+        let b = Arc::new(2u64);
+        let mut set = SpanSet::default();
+
+        set.add(&a, 100, 200);
+        assert!(set.is_dirty());
+        assert_eq!(set.snapshot().as_ref(), &[(Arc::clone(&a), 100, 200)]);
+        assert!(!set.is_dirty());
+
+        set.add(&a, 50, 300);
+        assert!(set.is_dirty());
+        assert_eq!(set.snapshot().as_ref(), &[(Arc::clone(&a), 50, 300)]);
+        assert!(!set.is_dirty());
+
+        set.add(&b, 0, 64);
+        assert!(set.is_dirty());
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 50 && *t == 300));
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &b) && *f == 0 && *t == 64));
+
+        assert!(set.remove(&a, 50, 300));
+        assert!(set.is_dirty());
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, f, t)| Arc::ptr_eq(s, &a) && *f == 100 && *t == 200));
+
+        assert!(set.remove(&a, 100, 200));
+        assert!(set.is_dirty());
+        assert_eq!(Arc::strong_count(&a), 1);
+
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 1);
+        assert!(Arc::ptr_eq(&flat[0].0, &b));
+        assert_eq!((flat[0].1, flat[0].2), (0, 64));
+    }
+
+    #[test]
+    #[ignore = "benchmark"]
+    fn benchmark_heap_pass_span_flatten() {
+        use std::collections::BTreeMap;
+        use std::hint::black_box;
+        use std::time::Instant;
+
+        // Heap-pass SpanSet flatten: 6,400 distinct copies over 200 passes,
+        // comparing baseline per-pass Vec rebuild against both steady-state cache hit
+        // and dirty-rebuild after a single add+remove mutation per pass.
+        const COPIES: u64 = 6_400;
+        const PASSES: u64 = 200;
+        struct RawSpan {
+            shadow: Arc<u64>,
+            from: BTreeMap<u64, u32>,
+            to: BTreeMap<u64, u32>,
+        }
+        let mut raw_map: crate::host::FastMap<usize, RawSpan> = Default::default();
+        let mut span_set = SpanSet::default();
+        let shadows: Vec<Arc<u64>> = (0..COPIES).map(Arc::new).collect();
+        for (idx, s) in shadows.iter().enumerate() {
+            let from = (idx as u64) * 64;
+            let to = from + 256;
+            span_set.add(s, from, to);
+            span_set.add(s, from + 16, to + 64);
+            let mut fm = BTreeMap::new();
+            fm.insert(from, 1);
+            fm.insert(from + 16, 1);
+            let mut tm = BTreeMap::new();
+            tm.insert(to, 1);
+            tm.insert(to + 64, 1);
+            raw_map.insert(Arc::as_ptr(s) as usize, RawSpan { shadow: Arc::clone(s), from: fm, to: tm });
+        }
+        assert_eq!(span_set.snapshot().len(), COPIES as usize);
+
+        let ts_before = Instant::now();
+        let mut sum_before = 0u64;
+        for _ in 0..PASSES {
+            let flat: Vec<(Arc<u64>, u64, u64)> = raw_map
+                .values()
+                .filter_map(|span| Some((span.shadow.clone(), *span.from.keys().next()?, *span.to.keys().next_back()?)))
+                .collect();
+            sum_before = sum_before.wrapping_add(flat.len() as u64);
+            black_box(&flat);
+        }
+        let spans_before_ns = ts_before.elapsed().as_nanos() as f64;
+        black_box(sum_before);
+
+        let ts_steady = Instant::now();
+        let mut sum_steady = 0u64;
+        for _ in 0..PASSES {
+            let flat = span_set.snapshot();
+            sum_steady = sum_steady.wrapping_add(flat.len() as u64);
+            black_box(flat);
+        }
+        let spans_steady_ns = ts_steady.elapsed().as_nanos() as f64;
+        black_box(sum_steady);
+
+        let ts_dirty = Instant::now();
+        let mut sum_dirty = 0u64;
+        for _ in 0..PASSES {
+            span_set.add(&shadows[0], 0, 512);
+            span_set.remove(&shadows[0], 0, 512);
+            let flat = span_set.snapshot();
+            sum_dirty = sum_dirty.wrapping_add(flat.len() as u64);
+            black_box(flat);
+        }
+        let spans_dirty_ns = ts_dirty.elapsed().as_nanos() as f64;
+        black_box(sum_dirty);
+
+        println!(
+            "heap_pass_span_flatten ({PASSES} passes x {COPIES} copies): before={:.2} ms ({:.2} us/pass), after_steady={:.4} ms ({:.2} ns/pass, {:.0}x), after_dirty_rebuild={:.2} ms ({:.2} us/pass, {:.2}x)",
+            spans_before_ns / 1e6,
+            (spans_before_ns / 1e3) / PASSES as f64,
+            spans_steady_ns / 1e6,
+            spans_steady_ns / PASSES as f64,
+            spans_before_ns / spans_steady_ns.max(1.0),
+            spans_dirty_ns / 1e6,
+            (spans_dirty_ns / 1e3) / PASSES as f64,
+            spans_before_ns / spans_dirty_ns.max(1.0),
         );
     }
 }
