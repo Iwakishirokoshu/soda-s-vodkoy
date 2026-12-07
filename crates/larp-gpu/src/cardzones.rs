@@ -833,12 +833,17 @@ struct Sum {
     longest: u64,
 }
 
-/// [`Sum`]s by mark name, per host queue.
-static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
+/// Per-mark and per-render-phase [`Sum`]s collected together for one host queue
+/// since the last report, kept under one lock so updates and report snapshots
+/// always cover the same completed lists.
+#[derive(Default)]
+struct QueueSums {
+    marks: std::collections::HashMap<String, Sum>,
+    phases: std::collections::HashMap<&'static str, Sum>,
+}
 
-/// [`Sum`]s by render-phase scope (`title_records`), per host queue.
-static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] =
-    [const { Mutex::new(None) }; 2];
+/// [`QueueSums`] per host queue.
+static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
 
 const OUTSIDE_PHASES: &str = "outside render phases";
 
@@ -864,24 +869,26 @@ fn accumulate_phase_spans(
     }
 }
 
-/// Adds a landed list's stretches to the sums of `queue`.
+/// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    {
-        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-        let sums = sums.get_or_insert_with(Default::default);
-        for (k, mark) in marks.iter().enumerate() {
-            let ticks = t[k + 1].saturating_sub(t[k]);
-            let s = match sums.get_mut(mark.name.as_ref()) {
-                Some(s) => s,
-                None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-            };
-            s.stretches += 1;
-            s.ticks += ticks;
-            s.longest = s.longest.max(ticks);
-        }
+    let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    let entry = guard.get_or_insert_with(Default::default);
+    for (k, mark) in marks.iter().enumerate() {
+        let ticks = t[k + 1].saturating_sub(t[k]);
+        let s = match entry.marks.get_mut(mark.name.as_ref()) {
+            Some(s) => s,
+            None => entry.marks.entry(mark.name.as_ref().to_owned()).or_default(),
+        };
+        s.stretches += 1;
+        s.ticks += ticks;
+        s.longest = s.longest.max(ticks);
     }
-    let mut phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    accumulate_phase_spans(phase_sums.get_or_insert_with(Default::default), marks, t);
+    accumulate_phase_spans(&mut entry.phases, marks, t);
+}
+
+/// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
+fn take_sums(queue: usize) -> Option<QueueSums> {
+    SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take()
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -1031,8 +1038,7 @@ pub(crate) fn report() {
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
-        let phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
-        let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
+        let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
             continue;
         };
         let Some(hz) = hz else {
@@ -1041,13 +1047,11 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
-        if let Some(phase_sums) = phase_sums {
-            phases_all.extend(
-                phase_sums
-                    .into_iter()
-                    .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
-            );
-        }
+        phases_all.extend(
+            phase_sums
+                .into_iter()
+                .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
+        );
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1275,7 +1279,7 @@ mod owner_landed_tests {
     /// The sum under `name` on the graphics queue, if a list landed one.
     fn summed(name: &str) -> Option<Sum> {
         let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
-        sums.as_ref().and_then(|sums| sums.get(name).copied())
+        sums.as_ref().and_then(|sums| sums.marks.get(name).copied())
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
@@ -1391,9 +1395,10 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod phase_tests {
-    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans};
+    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, sum, take_sums};
     use std::borrow::Cow;
     use std::collections::HashMap;
+    use std::sync::Arc;
 
     #[test]
     fn phase_spans_coalesce_contiguous_marks_and_bucket_unscoped() {
@@ -1422,5 +1427,63 @@ mod phase_tests {
         let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
         assert_eq!(out.stretches, 1);
         assert_eq!(out.ticks, 20);
+    }
+
+    #[test]
+    fn report_snapshot_matches_mark_and_phase_totals_under_concurrent_updates() {
+        const P21: &str = "phase 21: paraboloid shadows";
+        const P35: &str = "phase 35: gbuffer";
+        const ITERS: u64 = 2_048;
+        const EVERY: u64 = 256;
+        let queue = crate::queues::COMPUTE;
+
+        // Clear any prior state on this queue before exercising the report boundary.
+        let _ = take_sums(queue);
+
+        // Both threads rendezvous every `EVERY` updates, so each drain provably
+        // interleaves with the writer instead of racing to run before or after it.
+        let step = Arc::new(std::sync::Barrier::new(2));
+        let writer_step = Arc::clone(&step);
+        let writer = std::thread::spawn(move || {
+            let marks = [
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+                Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+                Mark { scope: None, name: Cow::Borrowed("barriers") },
+                Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+            ];
+            let t = [100u64, 140, 210, 230, 530];
+            for i in 0..ITERS {
+                sum(queue, &marks, &t);
+                if i % EVERY == EVERY - 1 {
+                    writer_step.wait();
+                }
+            }
+        });
+
+        let mut total_mark_ticks = 0u64;
+        let mut total_phase_ticks = 0u64;
+        let mut drain_once = || {
+            if let Some(snapshot) = take_sums(queue) {
+                let mark_ticks: u64 = snapshot.marks.values().map(|s| s.ticks).sum();
+                let phase_ticks: u64 = snapshot.phases.values().map(|s| s.ticks).sum();
+                assert_eq!(
+                    mark_ticks, phase_ticks,
+                    "per-mark and per-phase totals diverged across a report snapshot boundary"
+                );
+                total_mark_ticks += mark_ticks;
+                total_phase_ticks += phase_ticks;
+            }
+        };
+
+        for _ in 0..ITERS / EVERY {
+            step.wait();
+            drain_once();
+        }
+        writer.join().expect("writer thread panicked");
+        drain_once();
+
+        let expected_ticks = ITERS * (530 - 100);
+        assert_eq!(total_mark_ticks, expected_ticks);
+        assert_eq!(total_phase_ticks, expected_ticks);
     }
 }
