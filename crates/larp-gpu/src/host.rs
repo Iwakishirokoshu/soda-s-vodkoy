@@ -3389,6 +3389,13 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
+        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
+        let native_fp16 = device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS4,
+            (&raw mut options4).cast(),
+            std::mem::size_of_val(&options4) as u32,
+        ).is_ok() && options4.Native16BitShaderOpsSupported.as_bool();
+        larp_shader::emit::set_host_native_fp16(native_fp16);
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
