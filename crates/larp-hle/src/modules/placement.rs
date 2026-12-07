@@ -270,26 +270,54 @@ pub fn start() {
     }
 }
 
+/// Minimum non-frame logical processors required before isolating background
+/// workers (`dstorage` decompression and XMA audio decoding) away from
+/// [`bound_to`].
+const BG_MIN_CPUS: u32 = 4;
+
+fn background_mask_for(allowed: u64, wanted: u64, bg_free: bool) -> Option<usize> {
+    if bg_free || wanted == 0 || wanted == allowed {
+        return None;
+    }
+    let other = allowed & !wanted;
+    (other.count_ones() >= BG_MIN_CPUS).then_some(other as usize)
+}
+
+/// The processors for frame-critical threads (`0`) and background worker
+/// threads (`1`), computed once in [`Mode::Fast`].
+fn masks() -> (Option<usize>, Option<usize>) {
+    static MASKS: OnceLock<(Option<usize>, Option<usize>)> = OnceLock::new();
+    *MASKS.get_or_init(|| if mode() == Mode::Fast { chosen() } else { (None, None) })
+}
+
 /// The processors the title's threads and the layer's frame threads are
 /// bound to (the module's text): in [`Mode::Fast`] the host's better cores
 /// within the process's processors, where they are fewer than those;
 /// otherwise none, and nothing is bound.
 fn bound_to() -> Option<usize> {
-    static BOUND: OnceLock<Option<usize>> = OnceLock::new();
-    *BOUND.get_or_init(|| if mode() == Mode::Fast { chosen() } else { None })
+    masks().0
 }
 
-fn chosen() -> Option<usize> {
+/// The non-frame processors (E-cores on hybrid Intel CPUs, or the secondary
+/// CCD on dual-CCD AMD CPUs) reserved for heavy background workers
+/// (`dstorage` decompression and XMA audio decoding) when at least
+/// [`BG_MIN_CPUS`] logical processors remain outside [`bound_to`]. Opt out
+/// with `LARP_BG_CORES=free`.
+fn bg_bound_to() -> Option<usize> {
+    masks().1
+}
+
+fn chosen() -> (Option<usize>, Option<usize>) {
     let process = host!("kernel32.dll", "GetCurrentProcess": extern "system" fn() -> *mut c_void)();
     let get = host!("kernel32.dll", "GetProcessAffinityMask": extern "system" fn(*mut c_void, *mut usize, *mut usize) -> i32);
     let (mut allowed, mut system) = (0usize, 0usize);
     if get(process, &mut allowed, &mut system) == 0 {
         tracing::warn!("thread placement: the host would not say the process's processors; nothing is bound");
-        return None;
+        return (None, None);
     }
     let Some(better) = better() else {
         tracing::info!("thread placement: the host does not describe its cores in one group; nothing is bound");
-        return None;
+        return (None, None);
     };
     // (Inside what the process was started with.)
     let wanted = better & allowed as u64;
@@ -298,16 +326,21 @@ fn chosen() -> Option<usize> {
             processors = listed(allowed as u64),
             "thread placement: the host's cores are all alike to the process; nothing is bound"
         );
-        return None;
+        return (None, None);
     }
+    let bg_free = std::env::var("LARP_BG_CORES")
+        .ok()
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("free"));
+    let bg = background_mask_for(allowed as u64, wanted, bg_free);
+    let bg_desc = bg.map_or_else(|| "free".to_string(), |m| listed(m as u64));
     tracing::info!(
         bound = listed(wanted),
+        bg = bg_desc,
         free = listed(allowed as u64),
         "thread placement: the title's threads and the layer's frame threads are bound to the host's better cores \
-         as each starts; every other thread (pipeline compiles, the layer's writers, storage and XMA, the host \
-         libraries' threads) runs on all of the process's processors"
+         as each starts; background storage/XMA workers use bg when isolated, and all other threads run on free"
     );
-    Some(wanted as usize)
+    (Some(wanted as usize), bg)
 }
 
 /// Whose a bound thread is.
@@ -351,6 +384,27 @@ pub fn title_thread() {
 /// (`larp_gpu::on_frame_thread`).
 fn frame_thread() {
     bind(current_thread(), Side::Layer);
+}
+
+/// Logical processor count reserved for isolated background workers
+/// (`bg_bound_to`), if background core isolation is active.
+pub(crate) fn background_cpus() -> Option<usize> {
+    bg_bound_to().map(|mask| mask.count_ones() as usize)
+}
+
+/// Binds the calling background worker thread (storage decompression, XMA
+/// audio decoding) to the non-frame cores (E-cores / secondary CCD) when
+/// isolated, keeping the primary frame cores exclusive to the title and GPU
+/// recording/submission threads.
+pub(crate) fn background_thread() {
+    let Some(mask) = bg_bound_to() else { return };
+    let set = host!("kernel32.dll", "SetThreadAffinityMask": extern "system" fn(*mut c_void, usize) -> usize);
+    if set(current_thread(), mask) == 0 {
+        tracing::debug!(
+            error = %std::io::Error::last_os_error(),
+            "thread placement: failed to bind background thread; running on process mask"
+        );
+    }
 }
 
 /// The report's line, when threads were bound since the last one.
@@ -646,5 +700,26 @@ mod tests {
     #[test]
     fn no_l3_cache_data_returns_an_empty_mask() {
         assert_eq!(largest_cache_mask(&[], u64::MAX), 0);
+    }
+
+    #[test]
+    fn background_mask_isolates_hybrid_and_dual_ccd_but_skips_tiny_or_free() {
+        use super::background_mask_for;
+        let p_cores = 0x0000_ffffu64; // 0..15 (8P/16T)
+        let e_cores = 0x00ff_0000u64; // 16..23 (8E)
+        assert_eq!(background_mask_for(p_cores | e_cores, p_cores, false), Some(e_cores as usize));
+        assert_eq!(background_mask_for(p_cores | e_cores, p_cores, true), None);
+
+        // Dual-CCD (16T + 16T)
+        let ccd0 = 0x0000_ffffu64;
+        let ccd1 = 0xffff_0000u64;
+        assert_eq!(background_mask_for(ccd0 | ccd1, ccd0, false), Some(ccd1 as usize));
+
+        // Too few non-frame cores (< 4) -> leave free
+        let two_e = 0x0003_0000u64;
+        assert_eq!(background_mask_for(p_cores | two_e, p_cores, false), None);
+
+        // Homogeneous CPU (allowed == wanted) -> None
+        assert_eq!(background_mask_for(p_cores, p_cores, false), None);
     }
 }

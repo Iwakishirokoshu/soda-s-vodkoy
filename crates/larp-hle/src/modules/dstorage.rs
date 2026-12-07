@@ -504,7 +504,10 @@ fn scheduler() -> Option<&'static Scheduler> {
         .as_ref()?;
     STARTED.call_once(|| {
         let parallelism = std::thread::available_parallelism().map_or(4, |n| n.get());
-        let default_workers = dstorage_workers_for(total_ram_gib(), parallelism);
+        let default_workers = match crate::modules::placement::background_cpus() {
+            Some(bg) => dstorage_workers_for(total_ram_gib(), parallelism).min(bg),
+            None => dstorage_workers_for(total_ram_gib(), parallelism),
+        };
         let workers = std::env::var("LARP_DSTORAGE_WORKERS")
             .or_else(|_| std::env::var("DARNER_DSTORAGE_WORKERS"))
             .ok()
@@ -515,7 +518,10 @@ fn scheduler() -> Option<&'static Scheduler> {
             .filter(|i| {
                 std::thread::Builder::new()
                     .name(format!("dstorage {i}"))
-                    .spawn(|| work(scheduler))
+                    .spawn(|| {
+                        crate::modules::placement::background_thread();
+                        work(scheduler);
+                    })
                     .is_ok()
             })
             .count();
