@@ -81,7 +81,7 @@ RWTexture2D<float> hit_out : register(u3);
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8) | (b.z << 16);
-    float2 e = float2((float)((p >> 12) & 0xfff), (float)(p & 0xfff)) / 2047.5 - 1.0;
+    float2 e = float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff)) / 2047.5 - 1.0;
     float3 n = float3(e, 1.0 - abs(e.x) - abs(e.y));
     float t = saturate(-n.z);
     n.x -= n.x >= 0.0 ? t : -t;
@@ -380,5 +380,27 @@ mod tests {
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
+    }
+
+    #[test]
+    fn oct24_extracts_x_from_low_12_bits_and_y_from_high_12_bits() {
+        assert!(SOURCE.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
+        let decode = |gba: [u8; 3]| -> [f32; 3] {
+            let p = u32::from(gba[0]) | (u32::from(gba[1]) << 8) | (u32::from(gba[2]) << 16);
+            let ex = (p & 0xfff) as f32 / 2047.5 - 1.0;
+            let ey = ((p >> 12) & 0xfff) as f32 / 2047.5 - 1.0;
+            let mut n = [ex, ey, 1.0 - ex.abs() - ey.abs()];
+            let t = (-n[2]).clamp(0.0, 1.0);
+            n[0] -= if n[0] >= 0.0 { t } else { -t };
+            n[1] -= if n[1] >= 0.0 { t } else { -t };
+            let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+            [n[0] / len, n[1] / len, n[2] / len]
+        };
+        let xq = 3071u32; // ~+0.5 in [0, 4095]
+        let yq = 1024u32; // ~-0.5 in [0, 4095]
+        let p = xq | (yq << 12);
+        let gba = [(p & 0xff) as u8, ((p >> 8) & 0xff) as u8, ((p >> 16) & 0xff) as u8];
+        let n = decode(gba);
+        assert!(n[0] > 0.4 && n[1] < -0.4 && n[2] < 0.1);
     }
 }
