@@ -51,6 +51,7 @@ pub use larp_gpu::dlssfg;
 pub use larp_gpu::mfg;
 pub use larp_gpu::rr;
 pub use larp_gpu::ffx;
+pub use larp_gpu::list::thin_drain;
 pub use larp_gpu::fsr;
 pub use larp_gpu::sharpen;
 pub use larp_gpu::slfg;
