@@ -710,10 +710,15 @@ fn constant_words(address: u64, size: u32) -> Option<[u32; 2]> {
 
 /// The constant buffer view [`constant_words`] named.
 fn constant_of(i: u32, generation: u32) -> View {
+    let (address, size) = constant_parts(i, generation);
+    View::Constant(address, size)
+}
+
+fn constant_parts(i: u32, generation: u32) -> (u64, u32) {
     let payload = payload(i, generation);
     let code = (payload >> CONSTANT_ADDRESS_BITS) as u32;
     let size = if code >> 14 == 0 { code } else { (code & 0x3fff) << 8 };
-    View::Constant(payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
+    (payload & ((1 << CONSTANT_ADDRESS_BITS) - 1), size)
 }
 
 /// Zeroes struct padding and unused union tail words in a placed view
@@ -1512,39 +1517,31 @@ pub(crate) fn staged_record(handle: u64) -> Option<Record> {
     (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
 }
 
-/// Decodes a [`Record`] directly from 32 already-loaded slot bytes (`[u64; 4]`),
-/// avoiding redundant reads of the descriptor slot in hot loops.
-#[inline]
-pub(crate) fn staged_record_from_raw(raw: [u64; 4]) -> Option<Record> {
-    let tag = raw[0] as u32;
-    let i = (raw[0] >> 32) as u32;
-    let generation = raw[1] as u32;
-    if tag != VIEW_TAG || generation >> KIND_SHIFT == CONSTANT {
-        return None;
-    }
-    Some(Record {
-        i,
-        generation,
-        carried: [
-            (raw[1] >> 32) as u32,
-            raw[2] as u32,
-            (raw[2] >> 32) as u32,
-            raw[3] as u32,
-            (raw[3] >> 32) as u32,
-        ],
-    })
+/// Decoded 32-byte slot record from pre-read `[u64; 4]` words, covering both
+/// staged records and inline constant buffer views without re-reading the slot.
+#[derive(Clone, Copy)]
+pub(crate) enum DecodedRecord {
+    Staged(Record),
+    Constant(u64, u32),
 }
 
-/// Decodes a [`View`] directly from 32 already-loaded slot bytes (`[u64; 4]`).
-#[inline]
-pub(crate) fn view_from_raw(raw: [u64; 4]) -> Option<View> {
-    let tag = raw[0] as u32;
+/// Decodes a valid view slot record from 4 pre-read `u64` words.
+pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
     if tag != VIEW_TAG {
         return None;
     }
-    let i = (raw[0] >> 32) as u32;
-    let generation = raw[1] as u32;
-    view_at(i, generation)
+    if generation >> KIND_SHIFT == CONSTANT {
+        let (address, size) = constant_parts(i, generation);
+        return Some(DecodedRecord::Constant(address, size));
+    }
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
+}
+
+/// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
+pub(crate) fn view_of_record(r: &Record) -> Option<View> {
+    view_at(r.i, r.generation)
 }
 
 /// A description of `N` words, if the title passes one.
