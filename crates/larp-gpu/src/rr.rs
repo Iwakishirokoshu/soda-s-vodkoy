@@ -378,6 +378,7 @@ pub(crate) struct Guides {
     pub normals: ID3D12Resource,
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
+    pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
     pub converted: bool,
@@ -422,7 +423,12 @@ fn prepared_texture(
     Ok(tex.clone())
 }
 
-pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Guides> {
+pub(crate) fn gather(
+    list: &HostList,
+    render: [u32; 2],
+    flags: u32,
+    color: Option<&ID3D12Resource>,
+) -> Option<Guides> {
     if !ready() {
         return None;
     }
@@ -504,17 +510,19 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
             .specular_motion
             .and_then(|slot| slot_tex(slot, "specular motion vectors").ok())
             .filter(|t| matches!(unsafe { t.GetDesc() }.Format.0, 16 | 34));
-        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), view()) {
+        let reactive_color = color.filter(|tex| convert::reactive_enabled() && convert::usable_color(tex, render));
+        let made = match convert::record(list, render, convert::Kinds::of(map), &inputs, hit_tex.as_ref(), reactive_color, view()) {
             Ok(m) => m,
             Err(why) => return fallback(&why),
         };
-        let [albedo, specular, normals, hit_out] = made;
+        let [albedo, specular, normals, hit_out, reactive_out] = made;
         return Some(Guides {
             albedo,
             specular,
             normals,
             roughness: None,
             hit: hit_tex.map(|_| hit_out),
+            reactive: reactive_color.map(|_| reactive_out),
             specular_mv,
             packed: true,
             converted: true,
@@ -552,6 +560,7 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
         normals,
         roughness,
         hit,
+        reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
         converted: false,

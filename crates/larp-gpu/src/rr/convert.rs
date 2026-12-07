@@ -19,7 +19,17 @@ pub(super) const NOV: f32 = 0.5;
 pub(super) const UNWRITTEN: f32 = 0.5;
 const FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16G16B16A16_FLOAT;
 const HIT_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R16_FLOAT;
+const REACTIVE_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8_UNORM;
 const GROUP: u32 = 8;
+
+pub(super) fn reactive_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        super::env_flag("LARP_RR_REACTIVE")
+            .or_else(|| super::env_flag("DARNER_RR_REACTIVE"))
+            .unwrap_or(true)
+    })
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Kinds {
@@ -59,7 +69,7 @@ impl Kinds {
 }
 
 const SOURCE: &str = r#"
-#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=5), UAV(u0, numDescriptors=4))"
+#define RS "RootConstants(num32BitConstants=16, b0), DescriptorTable(SRV(t0, numDescriptors=6), UAV(u0, numDescriptors=5))"
 cbuffer Constants : register(b0) {
     uint width;
     uint height;
@@ -70,17 +80,19 @@ cbuffer Constants : register(b0) {
     float3 up;
     float scale_y;
     float3 back;
-    uint hit;
+    uint flags;
 };
 Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
 Texture2D<float> hit_in : register(t4);
+Texture2D<float4> color_in : register(t5);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
 RWTexture2D<float4> normals_out : register(u2);
 RWTexture2D<float> hit_out : register(u3);
+RWTexture2D<unorm float> reactive_out : register(u4);
 
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
@@ -121,10 +133,16 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    if (hit != 0) {
+    if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
         hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+    }
+    if ((flags & 2u) != 0u) {
+        float3 c = color_in[id.xy].rgb;
+        float3 safe = all(isfinite(c)) ? max(c, 0.0) : float3(0.0, 0.0, 0.0);
+        float luma = dot(safe, float3(0.2126, 0.7152, 0.0722));
+        reactive_out[id.xy] = saturate((luma - 4.0) / 12.0) * 0.85;
     }
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
@@ -203,9 +221,10 @@ fn made(device: &ID3D12Device, kinds: Kinds) -> Result<&'static Made, String> {
     static MADE: OnceLock<Result<(Kinds, Made), String>> = OnceLock::new();
     let entry = MADE.get_or_init(|| {
         let res = Made::new(device, kinds).map(|m| (kinds, m));
+        let reactive_mask = reactive_enabled();
         match &res {
-            Ok(_) => tracing::info!(?kinds, "Ray Reconstruction: G-buffer conversion pass ready"),
-            Err(why) => tracing::warn!("Ray Reconstruction: conversion pass failed: {why}"),
+            Ok(_) => tracing::info!(?kinds, reactive_mask, "Ray Reconstruction: G-buffer conversion pass ready"),
+            Err(why) => tracing::warn!(reactive_mask, "Ray Reconstruction: conversion pass failed: {why}"),
         }
         res
     });
@@ -229,7 +248,7 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
 
 struct Targets {
     size: [u32; 2],
-    textures: [ID3D12Resource; 4],
+    textures: [ID3D12Resource; 5],
     views: VecDeque<Arc<Views>>,
 }
 
@@ -238,6 +257,7 @@ struct Views {
     inputs: [ID3D12Resource; 4],
     formats: [u32; 4],
     hit: Option<ID3D12Resource>,
+    color: Option<ID3D12Resource>,
     heap: ID3D12DescriptorHeap,
 }
 
@@ -271,38 +291,39 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
 }
 
 fn new_targets(device: &ID3D12Device, size: [u32; 2]) -> Result<Targets, String> {
-    let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
+    let made = (|| -> windows::core::Result<[ID3D12Resource; 5]> {
         Ok([
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, FORMAT)?,
             create_texture(device, size, HIT_FORMAT)?,
+            create_texture(device, size, REACTIVE_FORMAT)?,
         ])
     })()
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
-    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F guide textures");
+    tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F + R8 guide textures");
     Ok(Targets { size, textures: made, views: VecDeque::new() })
 }
 
 impl Targets {
-    fn views(&mut self, device: &ID3D12Device, inputs: &[Input<'_>; 4], hit: Option<&ID3D12Resource>) -> Result<Arc<Views>, String> {
+    fn views(&mut self, device: &ID3D12Device, inputs: &[Input<'_>; 4], hit: Option<&ID3D12Resource>, color: Option<&ID3D12Resource>) -> Result<Arc<Views>, String> {
         let formats = inputs.each_ref().map(|input| input.view_format);
         if let Some(views) = self.views.iter().find(|views| {
-            views.hit.as_ref() == hit
+            views.hit.as_ref() == hit && views.color.as_ref() == color
                 && views.formats == formats
                 && views.inputs.iter().zip(inputs).all(|(texture, input)| texture == input.texture)
         }) {
             static FIRST_REUSE: std::sync::Once = std::sync::Once::new();
             FIRST_REUSE.call_once(|| tracing::info!(
-                target: "larp_gpu::host", hit_distance = hit.is_some(), "RR guide descriptors reused"
+                target: "larp_gpu::host", hit_distance = hit.is_some(), reactive = color.is_some(), "RR guide descriptors reused"
             ));
             return Ok(Arc::clone(views));
         }
-        let heap = make_views(device, inputs, hit, &self.textures)
+        let heap = make_views(device, inputs, hit, color, &self.textures)
             .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
         let views = Arc::new(Views {
             inputs: inputs.each_ref().map(|input| input.texture.clone()),
-            formats, hit: hit.cloned(), heap,
+            formats, hit: hit.cloned(), color: color.cloned(), heap,
         });
         if self.views.len() == 4 {
             self.views.pop_front();
@@ -312,11 +333,28 @@ impl Targets {
     }
 }
 
+fn hdr_srv_format(format: DXGI_FORMAT) -> Option<DXGI_FORMAT> {
+    match format {
+        DXGI_FORMAT_R16G16B16A16_FLOAT | DXGI_FORMAT_R16G16B16A16_TYPELESS => Some(DXGI_FORMAT_R16G16B16A16_FLOAT),
+        DXGI_FORMAT_R11G11B10_FLOAT => Some(format),
+        DXGI_FORMAT_R32G32B32A32_FLOAT | DXGI_FORMAT_R32G32B32A32_TYPELESS => Some(DXGI_FORMAT_R32G32B32A32_FLOAT),
+        _ => None,
+    }
+}
+
+pub(super) fn usable_color(tex: &ID3D12Resource, render: [u32; 2]) -> bool {
+    // SAFETY: the live color input is held by the dispatch.
+    let d = unsafe { tex.GetDesc() };
+    d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+        && d.Width >= u64::from(render[0]) && d.Height >= render[1] && hdr_srv_format(d.Format).is_some()
+}
+
 fn make_views(
     device: &ID3D12Device,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
-    outputs: &[ID3D12Resource; 4],
+    color: Option<&ID3D12Resource>,
+    outputs: &[ID3D12Resource; 5],
 ) -> windows::core::Result<ID3D12DescriptorHeap> {
     let srv = |format: DXGI_FORMAT| D3D12_SHADER_RESOURCE_VIEW_DESC {
         Format: format,
@@ -328,7 +366,7 @@ fn make_views(
     unsafe {
         let heap: ID3D12DescriptorHeap = device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
             Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            NumDescriptors: 9,
+            NumDescriptors: 11,
             Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
             ..Default::default()
         })?;
@@ -340,21 +378,29 @@ fn make_views(
         }
         let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
+        let color_format = color.and_then(|c| hdr_srv_format(c.GetDesc().Format)).unwrap_or(FORMAT);
+        device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
         for (i, output) in outputs.iter().enumerate() {
+            let format = match i {
+                3 => HIT_FORMAT,
+                4 => REACTIVE_FORMAT,
+                _ => FORMAT,
+            };
             let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: if i == 3 { HIT_FORMAT } else { FORMAT },
+                Format: format,
                 ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
                 Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV::default() },
             };
-            device.CreateUnorderedAccessView(output, None, Some(&desc), at(5 + i));
+            device.CreateUnorderedAccessView(output, None, Some(&desc), at(6 + i));
         }
         Ok(heap)
     }
 }
 
-fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16] {
+fn constants(render: [u32; 2], view: Option<super::View>, hit: bool, reactive: bool) -> [u32; 16] {
     let camera = view.filter(|v| v.scale[0] > 0.0 && v.scale[1] > 0.0);
-    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, u32::from(hit)];
+    let flags = u32::from(hit) | (u32::from(reactive) << 1);
+    let mut words = [render[0], render[1], NOV.to_bits(), u32::from(camera.is_some()), 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, flags];
     if let Some(v) = camera {
         for (row, axis) in v.view_to_world.iter().take(3).enumerate() {
             words[4 + row * 4..7 + row * 4].copy_from_slice(&[axis[0], axis[1], axis[2]].map(f32::to_bits));
@@ -364,8 +410,8 @@ fn constants(render: [u32; 2], view: Option<super::View>, hit: bool) -> [u32; 16
     words
 }
 
-fn barriers_for(outputs: &[ID3D12Resource; 4]) -> ([Texture; 4], [Texture; 4]) {
-    let pairs: [[Texture; 2]; 4] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
+fn barriers_for(outputs: &[ID3D12Resource; 5]) -> ([Texture; 5], [Texture; 5]) {
+    let pairs: [[Texture; 2]; 5] = std::array::from_fn(|i| srv_to_uav_around(&outputs[i]));
     let to_uav = std::array::from_fn(|i| pairs[i][0]);
     let to_srv = std::array::from_fn(|i| pairs[i][1]);
     (to_uav, to_srv)
@@ -377,8 +423,9 @@ pub(super) fn record(
     kinds: Kinds,
     inputs: &[Input<'_>; 4],
     hit: Option<&ID3D12Resource>,
+    color: Option<&ID3D12Resource>,
     view: Option<super::View>,
-) -> Result<[ID3D12Resource; 4], String> {
+) -> Result<[ID3D12Resource; 5], String> {
     let Some(host) = crate::host::host() else {
         return Err("host device unavailable".to_owned());
     };
@@ -389,9 +436,9 @@ pub(super) fn record(
             Some(targets) if targets.size == render => targets,
             _ => guard.insert(new_targets(&host.device, render)?),
         };
-        (targets.textures.clone(), targets.views(&host.device, inputs, hit)?)
+        (targets.textures.clone(), targets.views(&host.device, inputs, hit, color)?)
     };
-    let words = constants(render, view, hit.is_some());
+    let words = constants(render, view, hit.is_some(), color.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
@@ -444,21 +491,25 @@ mod tests {
         let mut targets = new_targets(&device, [16, 16]).unwrap();
         let texture = create_texture(&device, [16, 16], FORMAT).unwrap();
         let mut inputs = std::array::from_fn(|_| Input { texture: &texture, view_format: FORMAT.0 as u32 });
-        let first = targets.views(&device, &inputs, None).unwrap();
-        assert!(Arc::ptr_eq(&first, &targets.views(&device, &inputs, None).unwrap()));
+        let first = targets.views(&device, &inputs, None, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &targets.views(&device, &inputs, None, None).unwrap()));
+        let color = create_texture(&device, [16, 16], FORMAT).unwrap();
+        let with_color = targets.views(&device, &inputs, None, Some(&color)).unwrap();
+        assert!(!Arc::ptr_eq(&first, &with_color));
+        assert!(Arc::ptr_eq(&with_color, &targets.views(&device, &inputs, None, Some(&color)).unwrap()));
         let hit = create_texture(&device, [8, 8], HIT_FORMAT).unwrap();
-        assert!(!Arc::ptr_eq(&first, &targets.views(&device, &inputs, Some(&hit)).unwrap()));
+        assert!(!Arc::ptr_eq(&first, &targets.views(&device, &inputs, Some(&hit), None).unwrap()));
         for _ in 0..4 {
             let other = create_texture(&device, [16, 16], FORMAT).unwrap();
             let changed = std::array::from_fn(|_| Input { texture: &other, view_format: FORMAT.0 as u32 });
-            let next = targets.views(&device, &changed, None).unwrap();
+            let next = targets.views(&device, &changed, None, None).unwrap();
             assert!(!Arc::ptr_eq(&first, &next));
         }
         assert_eq!(targets.views.len(), 4);
-        let again = targets.views(&device, &inputs, None).unwrap();
+        let again = targets.views(&device, &inputs, None, None).unwrap();
         assert_ne!(again.heap, first.heap);
         inputs[0].view_format = DXGI_FORMAT_UNKNOWN.0 as u32;
-        assert!(!Arc::ptr_eq(&again, &targets.views(&device, &inputs, None).unwrap()));
+        assert!(!Arc::ptr_eq(&again, &targets.views(&device, &inputs, None, None).unwrap()));
     }
 
     #[test]

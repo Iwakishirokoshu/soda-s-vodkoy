@@ -62,6 +62,7 @@ The bundled `series-s.cmd` / `series-x.cmd` launchers clear inherited `LARP_*` v
 | `LARP_RR` | `0`, `1` | `0` | Enables DLSS Ray Reconstruction (`NGX_FEATURE_SUPER_SAMPLING_DENOISING`) in place of DLSS SR (requires HDR & `nvngx_dlssd.dll`), replacing title spatial reflection/shadow denoisers while keeping temporal history. |
 | `LARP_RR_PRESET` | `default`, `d`, `e`, `f` | `f` | DLSS Ray Reconstruction render preset (`Preset F` second-gen transformer by default). |
 | `LARP_RR_HIT` | `0`, `1` | `1` | Enables `SpecularHitDistance` input for Ray Reconstruction (`0` disables it). |
+| `LARP_RR_REACTIVE` | `0`, `1` | `1` | Generates a synthetic HDR emissive reactive mask (`R8_UNORM`) for `DLSS.Input.Bias.Current.Color.Mask` (`0` disables it). |
 | `LARP_RR_TRANSLATION` | `0`, `1` | `1` | Includes camera translation in `WorldToViewMatrix` for Ray Reconstruction (`0` uses rotation only). |
 | `LARP_RR_GBUFFER` | `<spec>` / `none` | built-in | Override G-buffer MRT layout (`pass:...`) or set `LARP_RR_PROBE=<frames>` to dump MRT bindings. |
 | `LARP_TITLE_DENOISERS` | `0`, `1` | auto | `0` disables both spatial filters & temporal history; `1` leaves all title denoisers intact even with RR enabled. |
