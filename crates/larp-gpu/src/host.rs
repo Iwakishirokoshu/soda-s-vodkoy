@@ -7410,21 +7410,45 @@ fn late_helper() {
     }
 }
 
+/// Sets the current thread's Windows scheduling priority relative to normal
+/// (`+2` = `THREAD_PRIORITY_HIGHEST`, `+1` = `THREAD_PRIORITY_ABOVE_NORMAL`,
+/// `-1` = `THREAD_PRIORITY_BELOW_NORMAL`), unless `LARP_THREAD_PRIORITY=0`.
+pub(crate) fn set_thread_priority(delta: i32) {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    if !*ENABLED.get_or_init(|| std::env::var_os("LARP_THREAD_PRIORITY").is_none_or(|v| v != "0")) {
+        return;
+    }
+    use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY};
+    // SAFETY: plain current-thread scheduling hint.
+    unsafe {
+        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY(delta));
+    }
+}
+
 /// Starts the threads of [`late`], once: the one that looks at what
 /// queues hold, the lander, and the one that lands flights.
 fn late_threads() {
     static HELPER: std::sync::Once = std::sync::Once::new();
     HELPER.call_once(|| {
-        if let Err(e) = std::thread::Builder::new().name("larp-late-wait".into()).spawn(late_helper) {
+        if let Err(e) = std::thread::Builder::new().name("larp-late-wait".into()).spawn(|| {
+            set_thread_priority(2);
+            late_helper();
+        }) {
             tracing::warn!(error = %e, "submissions: no thread to look at what queues hold once flights land");
         }
         // Without it landed lists would never come back for reuse.
-        if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(lander) {
+        if let Err(e) = std::thread::Builder::new().name("larp-land".into()).spawn(|| {
+            set_thread_priority(2);
+            lander();
+        }) {
             fail(format_args!("no thread to reset the lists of landed submissions: {e}"));
         }
         tracing::debug!("submissions: sent to the card without a wait for each, landed by a thread of their own");
         // Without it nothing would ever land.
-        if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(relay_worker) {
+        if let Err(e) = std::thread::Builder::new().name("larp-relay".into()).spawn(|| {
+            set_thread_priority(2);
+            relay_worker();
+        }) {
             fail(format_args!("no thread to land submissions sent ahead: {e}"));
         }
     });
@@ -12997,7 +13021,7 @@ impl HostList {
     pub(crate) fn pix_end_event(&self) {
         if self
             .pix_depth
-            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| d.checked_sub(1))
             .is_ok()
         {
             // SAFETY: an open host list with a matching open BeginEvent on this list.
