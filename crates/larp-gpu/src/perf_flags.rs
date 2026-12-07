@@ -67,6 +67,18 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
+/// An announcement's bytes are taken with the fed heap's lock let go
+/// (`crate::heapfeed`, `Feed`), not under it.
+#[inline]
+pub(crate) fn opt_feed_unlocked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(
+        &ON,
+        "LARP_OPT_FEED_UNLOCKED",
+        "heap bytes taken with the feed's lock let go",
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::flag_on;
