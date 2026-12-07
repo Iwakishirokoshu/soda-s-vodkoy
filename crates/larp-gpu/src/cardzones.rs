@@ -129,7 +129,7 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
-fn on() -> bool {
+pub fn on() -> bool {
     larp_tracy::ON || times()
 }
 
@@ -836,20 +836,52 @@ struct Sum {
 /// [`Sum`]s by mark name, per host queue.
 static SUMS: [Mutex<Option<std::collections::HashMap<String, Sum>>>; 2] = [const { Mutex::new(None) }; 2];
 
-/// Adds a landed list's stretches to the sums of `queue`.
-fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
-    let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let sums = sums.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match sums.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
+/// [`Sum`]s by render-phase scope (`title_records`), per host queue.
+static PHASE_SUMS: [Mutex<Option<std::collections::HashMap<&'static str, Sum>>>; 2] =
+    [const { Mutex::new(None) }; 2];
+
+const OUTSIDE_PHASES: &str = "outside render phases";
+
+fn accumulate_phase_spans(
+    phase_sums: &mut std::collections::HashMap<&'static str, Sum>,
+    marks: &[Mark],
+    t: &[u64],
+) {
+    let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
+    let mut i = 0;
+    while i < marks.len() {
+        let scope = marks[i].scope;
+        let end = (i + 1..marks.len())
+            .find(|&j| !same(marks[j].scope, scope))
+            .unwrap_or(marks.len());
+        let ticks = t[end].saturating_sub(t[i]);
+        let key = scope.unwrap_or(OUTSIDE_PHASES);
+        let s = phase_sums.entry(key).or_default();
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        i = end;
     }
+}
+
+/// Adds a landed list's stretches to the sums of `queue`.
+fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
+    {
+        let mut sums = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+        let sums = sums.get_or_insert_with(Default::default);
+        for (k, mark) in marks.iter().enumerate() {
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            let s = match sums.get_mut(mark.name.as_ref()) {
+                Some(s) => s,
+                None => sums.entry(mark.name.as_ref().to_owned()).or_default(),
+            };
+            s.stretches += 1;
+            s.ticks += ticks;
+            s.longest = s.longest.max(ticks);
+        }
+    }
+    let mut phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
+    accumulate_phase_spans(phase_sums.get_or_insert_with(Default::default), marks, t);
 }
 
 /// The name of the time on a queue between its lists ([`between`]).
@@ -992,12 +1024,14 @@ pub(crate) fn report() {
     let mut last_stage: std::collections::HashMap<String, f64> = Default::default();
     // Per queue, by the waits put on it: how its submissions stood.
     let mut stood: Vec<String> = Vec::new();
+    let mut phases_all: Vec<(f64, f64, f64, String)> = Vec::new();
     for queue in 0..2 {
         let hz = crate::host::host_if_initialized()
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
         let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let phase_sums = PHASE_SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take();
         let Some(sums) = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner()).take() else {
             continue;
         };
@@ -1007,6 +1041,13 @@ pub(crate) fn report() {
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
         queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        if let Some(phase_sums) = phase_sums {
+            phases_all.extend(
+                phase_sums
+                    .into_iter()
+                    .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
+            );
+        }
         for (name, s) in &sums {
             if let Some(programs) = name.strip_prefix(DRAWS) {
                 let last = programs.rsplit(" + ").next().unwrap_or(programs);
@@ -1078,6 +1119,18 @@ pub(crate) fn report() {
         last_stage.len(),
         draws.join("; ")
     );
+    if !phases_all.is_empty() {
+        phases_all.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let by_phase: Vec<String> = phases_all
+            .iter()
+            .map(|(ms, n, longest, name)| format!("{name} {ms:.3} ({n:.1}, {longest:.3})"))
+            .collect();
+        tracing::info!(
+            "the card's time by render phase (LARP_CARD_TIMES), per frame over {frames:.0} frames as ms a frame \
+             (stretches a frame, the longest stretch in ms): {}",
+            by_phase.join("; ")
+        );
+    }
     crate::framewaits::report(frames);
     crate::tablefill::report(frames);
     crate::descriptor::stage::ways::report(frames);
@@ -1333,5 +1386,41 @@ mod owner_landed_tests {
         for name in [REFUSED, UNSENT, UNLANDED] {
             assert!(summed(name).is_none(), "{name}");
         }
+    }
+}
+
+#[cfg(test)]
+mod phase_tests {
+    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans};
+    use std::borrow::Cow;
+    use std::collections::HashMap;
+
+    #[test]
+    fn phase_spans_coalesce_contiguous_marks_and_bucket_unscoped() {
+        const P21: &str = "phase 21: paraboloid shadows";
+        const P35: &str = "phase 35: gbuffer";
+        let marks = vec![
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs c + ps d") },
+            Mark { scope: None, name: Cow::Borrowed("barriers") },
+            Mark { scope: Some(P35), name: Cow::Borrowed("draws: vs e + ps f") },
+            Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
+        ];
+        let t = [100u64, 140, 210, 230, 530, 590];
+        let mut sums = HashMap::new();
+        accumulate_phase_spans(&mut sums, &marks, &t);
+
+        let s21 = sums.get(P21).copied().expect("phase 21 present");
+        assert_eq!(s21.stretches, 2);
+        assert_eq!(s21.ticks, (210 - 100) + (590 - 530));
+        assert_eq!(s21.longest, 110);
+
+        let s35 = sums.get(P35).copied().expect("phase 35 present");
+        assert_eq!(s35.stretches, 1);
+        assert_eq!(s35.ticks, 300);
+
+        let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
+        assert_eq!(out.stretches, 1);
+        assert_eq!(out.ticks, 20);
     }
 }
