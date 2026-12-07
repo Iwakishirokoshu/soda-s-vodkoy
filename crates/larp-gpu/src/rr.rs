@@ -435,7 +435,8 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
         return fallback("colour input is not HDR");
     }
     let now = crate::queue::presented() + 1;
-    let bound = if let Some(bound) = gbuffer::latest_for(render) {
+    let epoch = gbuffer::dispatch_epoch();
+    let bound = if let Some(bound) = gbuffer::latest_for_epoch(render, epoch).or_else(|| gbuffer::latest_for(render)) {
         bound
     } else if let Some(other) = gbuffer::latest() {
         return fallback(&format!(
@@ -461,7 +462,7 @@ pub(crate) fn gather(list: &HostList, render: [u32; 2], flags: u32) -> Option<Gu
         }
     }
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
-        let &addr = bound.slots.get(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
+        let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
     };
     if map.converts() {
