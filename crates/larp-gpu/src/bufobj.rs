@@ -978,6 +978,20 @@ pub(crate) fn sent(object: &Object, why: Sent, bytes: &[u8]) {
     let _ = object;
 }
 
+/// Like [`sent`] for [`Sent::Close`] when an incremental upload queued only
+/// `uploaded_len` dirty bytes of `full_bytes` (`0` skips the upload counters
+/// while still advancing the diagnostics hash check against `full_bytes`).
+pub(crate) fn sent_partial(object: &Object, full_bytes: &[u8], uploaded_len: u64) {
+    if uploaded_len > 0 {
+        add(CLOSES, 1);
+        add(CLOSE_BYTES, uploaded_len);
+    }
+    #[cfg(feature = "diagnostics")]
+    check::sent(object, full_bytes);
+    #[cfg(not(feature = "diagnostics"))]
+    let _ = (object, full_bytes);
+}
+
 /// A list of a program that stores by address declared every copy in the
 /// by-address directory written, and one is an object's (`crate::memory`):
 /// not acted on, counted.

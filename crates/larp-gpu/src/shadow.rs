@@ -128,6 +128,11 @@ pub(crate) struct Shadow {
     /// but its truth is title memory, whose bytes go up to it at its first
     /// use and at each close of a write lock on it.
     uploaded: Option<Arc<crate::bufobj::Object>>,
+    /// CPU-side mirror of the bytes last queued to the card for a dynamically
+    /// updated `bufobj` shadow (`uploaded.is_some()`), lazily allocated on its
+    /// first `Upload::Written` so static buffer objects pay zero RAM. Accessed
+    /// only under `OWNED_SENDS` so updates stay strictly serialized with sends.
+    bufobj_mirror: Mutex<Option<Vec<u8>>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -1489,6 +1494,9 @@ impl Drop for Shadow {
         if self.uploaded.is_some() {
             UPLOADED_LIVE[0].fetch_sub(1, Ordering::Relaxed);
             UPLOADED_LIVE[1].fetch_sub(self.len.next_multiple_of(1 << 16), Ordering::Relaxed);
+            if let Some(mirror) = self.bufobj_mirror.get_mut().unwrap_or_else(|e| e.into_inner()).take() {
+                release_bufobj_mirror_bytes(mirror.len() as u64);
+            }
         } else if self.fed {
             // Not among the copies of memory the GPU owns.
         } else if self.owned {
@@ -1984,6 +1992,7 @@ impl Shadow {
             fed: false,
             lines: None,
             uploaded: None,
+            bufobj_mirror: Mutex::new(None),
             readback: None,
             held: Default::default(),
             slab: None,
@@ -3838,15 +3847,49 @@ pub(crate) enum Upload {
     Readback,
 }
 
+/// Byte ranges of an [`OwnedSend`] packed into one staging cut.
+pub(crate) enum OwnedSpans {
+    /// One contiguous span: destination offset `at`, upload offset `offset`, `len` bytes.
+    Single { at: u64, offset: u64, len: u64 },
+    /// Multiple disjoint destination spans `(at, offset, len)` sharing one staging cut.
+    Parts(Vec<(u64, u64, u64)>),
+}
+
+impl OwnedSpans {
+    pub(crate) fn copy_count(&self) -> usize {
+        match self {
+            OwnedSpans::Single { .. } => 1,
+            OwnedSpans::Parts(parts) => parts.len(),
+        }
+    }
+
+    pub(crate) fn total_len(&self) -> u64 {
+        match self {
+            OwnedSpans::Single { len, .. } => *len,
+            OwnedSpans::Parts(parts) => parts.iter().map(|&(_, _, len)| len).sum(),
+        }
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(u64, u64, u64)) {
+        match self {
+            OwnedSpans::Single { at, offset, len } => f(*at, *offset, *len),
+            OwnedSpans::Parts(parts) => {
+                for &(at, offset, len) in parts {
+                    f(at, offset, len);
+                }
+            }
+        }
+    }
+}
+
 /// An upload of title memory to a copy in the card's memory, waiting for
-/// the next submission ([`owned_sends`]): the caller copies `len` bytes
-/// from `offset` in `upload` to the start of `copy` ahead of the
-/// submission's lists.
+/// the next submission ([`owned_sends`]): the caller copies each span of
+/// [`OwnedSend::spans`] from `upload` to `copy` ahead of the submission's
+/// lists.
 pub(crate) struct OwnedSend {
     pub(crate) copy: Arc<Shadow>,
     pub(crate) upload: ID3D12Resource,
-    pub(crate) offset: u64,
-    pub(crate) len: u64,
+    pub(crate) spans: OwnedSpans,
     /// The upload arena it was cut from (`crate::staging::Piece`); none for
     /// a buffer of its own, which the caller retires once it is on the queue.
     arena: Option<usize>,
@@ -3856,6 +3899,79 @@ impl OwnedSend {
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()
+    }
+}
+
+/// Minimum buffer-object size worth diffing against a CPU mirror.
+const BUFOBJ_DIFF_MIN: u64 = 256;
+/// Maximum single buffer-object size mirrored for incremental diffing.
+const BUFOBJ_DIFF_MAX: u64 = 8 << 20;
+/// Global RAM budget across all live dynamic buffer-object CPU mirrors.
+const BUFOBJ_MIRROR_BUDGET: u64 = 64 << 20;
+/// Block size (bytes) for vectorized slice comparison and gap coalescing.
+const BUFOBJ_DIFF_BLOCK: usize = 256;
+/// Maximum disjoint dirty spans before collapsing to one covering span.
+const BUFOBJ_MAX_SPANS: usize = 32;
+
+static BUFOBJ_MIRROR_BYTES: AtomicU64 = AtomicU64::new(0);
+
+fn try_reserve_mirror_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |cur| {
+            let next = cur.checked_add(bytes)?;
+            (next <= budget).then_some(next)
+        })
+        .is_ok()
+}
+
+fn try_reserve_bufobj_mirror_bytes(bytes: u64) -> bool {
+    try_reserve_mirror_in(&BUFOBJ_MIRROR_BYTES, BUFOBJ_MIRROR_BUDGET, bytes)
+}
+
+fn release_bufobj_mirror_bytes(bytes: u64) {
+    BUFOBJ_MIRROR_BYTES.fetch_sub(bytes, Ordering::Relaxed);
+}
+
+fn clear_bufobj_mirror(shadow: &Shadow) {
+    if let Some(old) = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner()).take() {
+        release_bufobj_mirror_bytes(old.len() as u64);
+    }
+}
+
+/// Computes sorted, disjoint, 256-byte-coalesced dirty byte spans `[a, b)`
+/// where `prev` and `cur` differ. Returns an empty `out` when `prev == cur`.
+/// If more than [`BUFOBJ_MAX_SPANS`] disjoint spans or >= 75% of the buffer
+/// changed, collapses to a single covering span `(first.0, last.1)` so copy-queue
+/// command overhead stays bounded.
+fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
+    debug_assert_eq!(prev.len(), cur.len());
+    out.clear();
+    if prev == cur {
+        return;
+    }
+    let len = cur.len();
+    let mut pos = 0usize;
+    while pos < len {
+        let end = (pos + BUFOBJ_DIFF_BLOCK).min(len);
+        if prev[pos..end] != cur[pos..end] {
+            if let Some(last) = out.last_mut()
+                && pos <= last.1 + BUFOBJ_DIFF_BLOCK
+            {
+                last.1 = end;
+            } else {
+                out.push((pos, end));
+            }
+        }
+        pos = end;
+    }
+    if out.len() > 1 {
+        let dirty_bytes: usize = out.iter().map(|&(a, b)| b - a).sum();
+        if out.len() > BUFOBJ_MAX_SPANS || dirty_bytes.saturating_mul(4) >= len.saturating_mul(3) {
+            let first = out[0].0;
+            let last = out[out.len() - 1].1;
+            out.clear();
+            out.push((first, last));
+        }
     }
 }
 
@@ -3936,6 +4052,15 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    if matches!(why, Upload::Written)
+        && let Some(object) = &shadow.uploaded
+    {
+        if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
+            owned_upload_bufobj_written(shadow, object);
+            return;
+        }
+        clear_bufobj_mirror(shadow);
+    }
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
@@ -3952,6 +4077,130 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
+                        no_upload(shadow);
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Incremental upload for a GPU-read-only `bufobj` shadow on `Upload::Written`.
+///
+/// The first `Upload::Written` after `Upload::First` uploads the full buffer
+/// and lazily caches a CPU mirror under the global [`BUFOBJ_MIRROR_BUDGET`].
+/// Subsequent `Upload::Written` calls diff current title memory against the
+/// mirror in 256-byte blocks and queue only modified byte spans (skipping the
+/// upload completely when zero bytes changed). Both the mirror update and the
+/// `OWNED_SENDS` push happen under the same `OWNED_SENDS` lock section, so
+/// concurrent uploads remain strictly ordered. Any read or staging failure
+/// clears the mirror so the next upload falls back to a full resync.
+fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) {
+    thread_local! {
+        static DIFF_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
+            const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
+    }
+    let len = shadow.len as usize;
+    let mut made: Option<crate::staging::Made> = None;
+    loop {
+        let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        let outcome = DIFF_SCRATCH.with(|cell| {
+            let (cur, spans) = &mut *cell.borrow_mut();
+            cur.resize(len, 0);
+            let readable = crate::host::read_title(shadow.start as *const u8, cur);
+            let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
+            if !readable {
+                if let Some(old) = mirror.take() {
+                    release_bufobj_mirror_bytes(old.len() as u64);
+                }
+                cur.fill(0);
+                spans.clear();
+                spans.push((0, len));
+            } else if let Some(prev) = mirror.as_deref()
+                && prev.len() == len
+            {
+                bufobj_dirty_spans(prev, cur, spans);
+                if spans.is_empty() {
+                    crate::bufobj::sent_partial(object, cur, 0);
+                    if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
+                        cur.clear();
+                        cur.shrink_to_fit();
+                    }
+                    return Ok(false);
+                }
+            } else {
+                spans.clear();
+                spans.push((0, len));
+            }
+            let dirty_len: usize = spans.iter().map(|&(a, b)| b - a).sum();
+            let piece = match sends.staging.cut_from(dirty_len as u64, &mut made) {
+                Ok(piece) => piece,
+                Err(want) => return Err(want),
+            };
+            let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
+            // SAFETY: `data` points to mapped upload memory of at least `dirty_len` bytes.
+            let into = unsafe { std::slice::from_raw_parts_mut(data, dirty_len) };
+            let mut cursor = 0usize;
+            if readable {
+                if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
+                    for &(a, b) in spans.iter() {
+                        let n = b - a;
+                        prev[a..b].copy_from_slice(&cur[a..b]);
+                        into[cursor..cursor + n].copy_from_slice(&cur[a..b]);
+                        cursor += n;
+                    }
+                } else {
+                    into.copy_from_slice(cur);
+                    if let Some(old) = mirror.take() {
+                        release_bufobj_mirror_bytes(old.len() as u64);
+                    }
+                    if try_reserve_bufobj_mirror_bytes(len as u64) {
+                        *mirror = Some(cur.clone());
+                    }
+                }
+            } else {
+                into.fill(0);
+            }
+            let owned_spans = if spans.len() == 1 {
+                OwnedSpans::Single { at: spans[0].0 as u64, offset, len: dirty_len as u64 }
+            } else {
+                let mut parts = Vec::with_capacity(spans.len());
+                let mut off = offset;
+                for &(a, b) in spans.iter() {
+                    let n = (b - a) as u64;
+                    parts.push((a as u64, off, n));
+                    off += n;
+                }
+                OwnedSpans::Parts(parts)
+            };
+            crate::bufobj::sent_partial(object, cur, dirty_len as u64);
+            sends.sends.push(OwnedSend {
+                copy: shadow.clone(),
+                upload,
+                spans: owned_spans,
+                arena,
+            });
+            OWNED_WAITING.store(true, Ordering::Release);
+            if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
+                cur.clear();
+                cur.shrink_to_fit();
+            }
+            Ok(true)
+        });
+        match outcome {
+            Ok(_) => {
+                drop(sends);
+                drop(made);
+                return;
+            }
+            Err(want) => {
+                drop(sends);
+                drop(made.take());
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        clear_bufobj_mirror(shadow);
                         no_upload(shadow);
                         return;
                     }
@@ -4034,7 +4283,12 @@ fn owned_upload_held(
             }
         }
     }
-    sends.sends.push(OwnedSend { copy: shadow.clone(), upload, offset, len, arena });
+    sends.sends.push(OwnedSend {
+        copy: shadow.clone(),
+        upload,
+        spans: OwnedSpans::Single { at: 0, offset, len },
+        arena,
+    });
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -5274,5 +5528,120 @@ mod grid_start_tests {
     #[test]
     fn no_element_no_grid() {
         assert_eq!(grid_start(100, 0, LEAD), None);
+    }
+}
+
+#[cfg(test)]
+mod bufobj_diff_tests {
+    use super::{BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, bufobj_dirty_spans, try_reserve_mirror_in};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn mirror_budget_is_enforced_and_released() {
+        let used = AtomicU64::new(0);
+        let budget = 1024;
+        assert!(try_reserve_mirror_in(&used, budget, 600));
+        assert_eq!(used.load(Ordering::Relaxed), 600);
+        assert!(!try_reserve_mirror_in(&used, budget, 425));
+        assert_eq!(used.load(Ordering::Relaxed), 600);
+        assert!(try_reserve_mirror_in(&used, budget, 424));
+        assert_eq!(used.load(Ordering::Relaxed), 1024);
+        assert!(!try_reserve_mirror_in(&used, budget, 1));
+        assert!(!try_reserve_mirror_in(&used, budget, u64::MAX));
+        used.fetch_sub(600, Ordering::Relaxed);
+        assert!(try_reserve_mirror_in(&used, budget, 512));
+        assert_eq!(used.load(Ordering::Relaxed), 936);
+    }
+
+    fn apply_spans(dst: &mut [u8], src: &[u8], spans: &[(usize, usize)]) {
+        for &(a, b) in spans {
+            dst[a..b].copy_from_slice(&src[a..b]);
+        }
+    }
+
+    #[test]
+    fn unchanged_buffer_produces_zero_spans() {
+        let buf: Vec<u8> = (0..8192u32).map(|i| (i * 31) as u8).collect();
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(&buf, &buf, &mut spans);
+        assert!(spans.is_empty());
+    }
+
+    #[test]
+    fn single_tail_modification_uploads_only_that_block() {
+        let prev = vec![0xAAu8; 4096];
+        let mut cur = prev.clone();
+        cur[3000] = 0x55;
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans, vec![(2816, 3072)]);
+        let mut rebuilt = prev;
+        apply_spans(&mut rebuilt, &cur, &spans);
+        assert_eq!(rebuilt, cur);
+    }
+
+    #[test]
+    fn adjacent_and_close_blocks_coalesce_while_distant_stay_separate() {
+        let prev = vec![0u8; 8192];
+        let mut cur = prev.clone();
+        cur[10] = 1; // block 0 [0..256)
+        cur[520] = 2; // block 2 [512..768) -> gap is 256 (<= BLOCK) -> merges with block 0
+        cur[4096] = 3; // block 16 [4096..4352) -> far away -> separate span
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans, vec![(0, 768), (4096, 4352)]);
+        let mut rebuilt = prev;
+        apply_spans(&mut rebuilt, &cur, &spans);
+        assert_eq!(rebuilt, cur);
+    }
+
+    #[test]
+    fn many_scattered_writes_collapse_to_single_covering_span() {
+        let len = (BUFOBJ_MAX_SPANS + 10) * 4 * BUFOBJ_DIFF_BLOCK;
+        let prev = vec![0u8; len];
+        let mut cur = prev.clone();
+        for i in 0..BUFOBJ_MAX_SPANS + 5 {
+            cur[512 + i * 4 * BUFOBJ_DIFF_BLOCK] = (i + 1) as u8;
+        }
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].0, 512);
+        let mut rebuilt = prev;
+        apply_spans(&mut rebuilt, &cur, &spans);
+        assert_eq!(rebuilt, cur);
+    }
+
+    #[test]
+    fn randomized_diff_reconstructs_exact_bytes() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut spans = Vec::new();
+        for case in 0..200 {
+            let len = 256 + (next() % 16384) as usize;
+            let prev: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+            let mut cur = prev.clone();
+            let mutations = (next() % 40) as usize;
+            for _ in 0..mutations {
+                let at = (next() as usize) % len;
+                let n = (1 + (next() as usize) % 512).min(len - at);
+                for b in &mut cur[at..at + n] {
+                    *b ^= (next() as u8) | 1;
+                }
+            }
+            bufobj_dirty_spans(&prev, &cur, &mut spans);
+            assert!(spans.len() <= BUFOBJ_MAX_SPANS, "case {case}");
+            for w in spans.windows(2) {
+                assert!(w[0].1 < w[1].0, "spans must be strictly disjoint and sorted: {spans:?}");
+            }
+            let mut rebuilt = prev;
+            apply_spans(&mut rebuilt, &cur, &spans);
+            assert_eq!(rebuilt, cur, "reconstructed bytes mismatch on case {case}");
+        }
     }
 }
