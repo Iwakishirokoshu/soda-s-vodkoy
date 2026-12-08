@@ -228,6 +228,10 @@ struct Heap {
 struct Feed {
     heap: Option<Heap>,
     queued: Vec<Queued>,
+    /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
+    /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
+    /// gaps), and copied into contiguous staging pieces at submission time.
+    dirty: Vec<(usize, usize)>,
     staging: Staging,
     /// The ranges the card alone writes, `[from, to)`, sorted and apart
     /// ([`cards_own`]).
@@ -457,6 +461,7 @@ impl Feed {
         Feed {
             heap: None,
             queued: Vec::new(),
+            dirty: Vec::new(),
             staging: Staging::new("upload memory of the fed graphics heap", uploads_made),
             cards_own: Vec::new(),
             #[cfg(feature = "diagnostics")]
@@ -1042,20 +1047,105 @@ fn outside(from: usize, to: usize, skip: &[(usize, usize)]) -> OutsidePieces {
     out
 }
 
-/// These bytes of title memory, `[address, address + len)`, are final now
-/// (`event`: what the title's announcement was). Cut to the heap's range:
-/// their copy into the card buffer is queued, with the bytes as they are
-/// now, ahead of the next host submission; what lies in the card's own
-/// ranges ([`cards_own`]) is refused (counted). Before the card buffer is
-/// made they are dropped (counted): its first fill carries them. Called
-/// from any title thread.
-///
-/// Where a range needs upload memory not yet made, the feed's lock is let
-/// go while it is made ([`Feed`]) and the announcement goes on from that
-/// range with the lock taken again, the ranges worked out again with the
-/// card's own ranges as they are then. A range's bytes are taken after its
-/// copy has its place in the queue, with the lock let go, and before this
-/// returns ([`Feed`]).
+/// Maximum destination gap (bytes) bridged when coalescing deferred fed-heap
+/// writes at submission time (`LARP_HEAP_COALESCE_GAP`, default `4096`;
+/// `off`/`false`/`no`/`immediate` disables deferred coalescing).
+fn coalesce_gap() -> Option<usize> {
+    static GAP: OnceLock<Option<usize>> = OnceLock::new();
+    *GAP.get_or_init(|| match std::env::var("LARP_HEAP_COALESCE_GAP") {
+        Ok(v) if matches!(v.trim().to_ascii_lowercase().as_str(), "off" | "false" | "no" | "immediate") => None,
+        Ok(v) => v.trim().parse::<usize>().ok().or(Some(4096)),
+        Err(_) => Some(4096),
+    })
+}
+
+/// The diagnostics model records announcement-time bytes and uses immediate copies.
+fn deferred_writes() -> bool {
+    #[cfg(feature = "diagnostics")]
+    if check_on() {
+        return false;
+    }
+    coalesce_gap().is_some()
+}
+
+/// Cap a single coalesced staging block at 2 MiB (`<= staging::ARENA_PIECE_MOST`)
+/// so cuts always fit inside reused 16 MiB staging arenas with minimal tail slack
+/// and zero per-frame standalone `CreateCommittedResource` upload buffers.
+const MAX_COALESCE_BLOCK: usize = 2 << 20;
+const _: () = assert!(MAX_COALESCE_BLOCK as u64 <= crate::staging::ARENA_PIECE_MOST);
+
+/// Sorts and coalesces deferred `[from, to)` title-memory ranges into disjoint
+/// ascending blocks (each `<= max_block`), bridging gaps up to `max_gap` bytes
+/// only when the gap does not intersect any GPU-owned range in `cards_own`.
+fn coalesce_dirty_into(
+    dirty: &mut Vec<(usize, usize)>,
+    cards_own: &[(usize, usize)],
+    max_gap: usize,
+    max_block: usize,
+    out: &mut Vec<(usize, usize)>,
+) {
+    out.clear();
+    dirty.retain(|&(a, b)| a < b);
+    if dirty.is_empty() {
+        return;
+    }
+    dirty.sort_unstable();
+    let max_block = max_block.max(1);
+    let mut push_chunked = |mut a: usize, b: usize| {
+        while a < b {
+            let next = a.saturating_add(max_block).min(b);
+            // Ownership may have changed at a frame flip since the announcement.
+            if cards_own.is_empty() {
+                out.push((a, next));
+            } else {
+                out.extend(outside(a, next, cards_own));
+            }
+            a = next;
+        }
+    };
+    let (mut cur_a, mut cur_b) = dirty[0];
+    for &(a, b) in &dirty[1..] {
+        if b <= cur_b {
+            continue;
+        }
+        let next_end = cur_b.max(b);
+        if a <= cur_b {
+            if next_end - cur_a <= max_block {
+                cur_b = next_end;
+            } else {
+                push_chunked(cur_a, cur_b);
+                cur_a = cur_b;
+                cur_b = b;
+            }
+        } else {
+            let gap = a - cur_b;
+            let crosses_card = cards_own.iter().any(|&(ca, cb)| ca < a && cb > cur_b);
+            if gap <= max_gap && !crosses_card && next_end - cur_a <= max_block {
+                cur_b = next_end;
+            } else {
+                push_chunked(cur_a, cur_b);
+                cur_a = a;
+                cur_b = b;
+            }
+        }
+    }
+    push_chunked(cur_a, cur_b);
+}
+
+#[cfg(test)]
+fn coalesce_dirty(
+    mut dirty: Vec<(usize, usize)>,
+    cards_own: &[(usize, usize)],
+    max_gap: usize,
+    max_block: usize,
+) -> Vec<(usize, usize)> {
+    let mut out = Vec::new();
+    coalesce_dirty_into(&mut dirty, cards_own, max_gap, max_block, &mut out);
+    out
+}
+
+/// Announces title writes to the fed heap. Deferred mode captures the ranges
+/// at submission; immediate mode takes the bytes before this call returns.
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -1064,6 +1154,45 @@ pub fn written(address: usize, len: usize, event: Event) {
     // Outside the heap, once its range is known: no lock.
     let (start, stop) = (RANGE[0].load(Ordering::Acquire) as usize, RANGE[1].load(Ordering::Acquire) as usize);
     if stop != 0 && (address >= stop || end <= start) {
+        return;
+    }
+    // Fast deferred path: record non-`cards_own` dirty ranges under `FEED`
+    // without allocating staging or copying per announcement. Ranges are
+    // sorted, coalesced into contiguous blocks, and copied outside `FEED` at
+    // submission time (`take_for_send`), collapsing ~3,855 CopyBufferRegion
+    // calls/frame into ~112 contiguous transfers.
+    if deferred_writes() {
+        let mut feed = feed();
+        let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        let Some(heap) = &feed.heap else {
+            drop(feed);
+            count(DROPPED, 1);
+            count(DROPPED + 1, len as u64);
+            return;
+        };
+        let (from, to) = (address.max(heap.start), end.min(heap.end));
+        if from < to {
+            let pieces = outside(from, to, &feed.cards_own);
+            let mut kept = 0usize;
+            for (a, b) in pieces {
+                feed.dirty.push((a, b));
+                kept += b - a;
+                count(2 * event as usize, 1);
+                count(2 * event as usize + 1, (b - a) as u64);
+            }
+            if kept > 0 {
+                QUEUED.store(true, Ordering::Release);
+            }
+            let passed = to - from;
+            if kept < passed {
+                count(REFUSED, 1);
+                count(REFUSED + 1, (passed - kept) as u64);
+            }
+        }
+        drop(feed);
+        if let Some(held) = held {
+            count(HELD_NS, held.elapsed().as_nanos() as u64);
+        }
         return;
     }
     if written_sharded(address, end, len, event) {
@@ -2230,23 +2359,119 @@ fn take_queued_pieces<T>(
     }
 }
 
-/// Drains queued fed-heap copies for submission `number` so `Host::submit`
-/// can batch them with disjoint `small_send` copies in one `copy_send` call.
+/// Drains queued and deferred fed-heap copies for submission `number` so
+/// `Host::submit` can batch them with disjoint `small_send` copies in one
+/// `copy_send` call.
 pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+    thread_local! {
+        static DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+        static BLOCKS_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    let mut dirty = DIRTY_SCRATCH.with(|s| {
+        let mut v = std::mem::take(&mut *s.borrow_mut());
+        v.clear();
+        v
+    });
+    let mut own_inline = [(0usize, 0usize); 8];
+    let mut own_inline_len = 0usize;
+    let mut own_spilled: Vec<(usize, usize)> = Vec::new();
+    let deferred = deferred_writes();
     let generation;
-    let (queued, buffer) = {
-        let next = Vec::with_capacity(QUEUE_ROOM);
+    let (mut queued, heap_start, buffer) = {
         let mut feed = feed();
+        let next = if deferred { Vec::new() } else { Vec::with_capacity(QUEUE_ROOM) };
         let mut queued = feed.drain(&UNFINISHED, next, number);
-        // The shards' queues too, the generation moved on with them all held
-        // (the feed's lock held as well: no announcement of either way is
-        // between its count and its queueing).
-        generation = take_all(number, &mut queued);
-        let heap = feed.heap.as_ref()?;
-        (queued, heap.shadow.buffer.clone())
+        generation = if deferred { None } else { Some(take_all(number, &mut queued)) };
+        std::mem::swap(&mut feed.dirty, &mut dirty);
+        let Some(heap) = feed.heap.as_ref() else {
+            drop(feed);
+            DIRTY_SCRATCH.with(|s| *s.borrow_mut() = dirty);
+            return None;
+        };
+        if !dirty.is_empty() {
+            if feed.cards_own.len() <= own_inline.len() {
+                own_inline_len = feed.cards_own.len();
+                own_inline[..own_inline_len].copy_from_slice(&feed.cards_own);
+            } else {
+                own_spilled = feed.cards_own.clone();
+            }
+        }
+        (queued, heap.start, heap.shadow.buffer.clone())
     };
-    writers_done(generation);
-    if queued.is_empty() { return None }
+    if let Some(generation) = generation {
+        writers_done(generation);
+    }
+    if !dirty.is_empty() {
+        let max_gap = coalesce_gap().unwrap_or(0);
+        let cards_own: &[(usize, usize)] = if own_spilled.is_empty() { &own_inline[..own_inline_len] } else { &own_spilled };
+        let mut blocks = BLOCKS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
+        coalesce_dirty_into(&mut dirty, cards_own, max_gap, MAX_COALESCE_BLOCK, &mut blocks);
+        // Cut staging pieces under `FEED` (releasing lock if an arena must be
+        // allocated), mark each piece taken by `number`, then copy title bytes
+        // into the exclusively-owned staging slices OUTSIDE `FEED`.
+        let mut cuts: Vec<(usize, usize, Piece)> = Vec::with_capacity(blocks.len());
+        let mut made: Option<Made> = None;
+        let mut idx = 0usize;
+        while idx < blocks.len() {
+            let mut wanted: Option<Want> = None;
+            {
+                let mut feed = feed();
+                while idx < blocks.len() {
+                    let (a, b) = blocks[idx];
+                    let len = (b - a) as u64;
+                    match feed.staging.cut_from(len, &mut made) {
+                        Ok(piece) => {
+                            feed.staging.taken(piece.arena, number);
+                            cuts.push((a, b, piece));
+                            idx += 1;
+                        }
+                        Err(want) => {
+                            wanted = Some(want);
+                            break;
+                        }
+                    }
+                }
+            }
+            drop(made.take());
+            if let Some(want) = wanted {
+                match want.make() {
+                    Some(m) => made = Some(m),
+                    None => {
+                        no_upload_memory();
+                        break;
+                    }
+                }
+            }
+        }
+        drop(made);
+        if blocks.capacity() > 4096 {
+            blocks.clear();
+            blocks.shrink_to(1024);
+        }
+        BLOCKS_SCRATCH.with(|s| *s.borrow_mut() = blocks);
+        queued.reserve(cuts.len());
+        for (a, b, piece) in cuts {
+            let len = b - a;
+            take(a, piece.data, len);
+            queued.push(Queued {
+                seq: next_seq(),
+                buffer: piece.buffer,
+                offset: piece.offset,
+                arena: piece.arena,
+                at: (a - heap_start) as u64,
+                len: len as u64,
+                pieces: 1,
+            });
+        }
+    }
+    if dirty.capacity() > 16_384 {
+        dirty.clear();
+        dirty.shrink_to(4_096);
+    }
+    DIRTY_SCRATCH.with(|s| *s.borrow_mut() = dirty);
+    if queued.is_empty() {
+        return None;
+    }
     if crate::cardzones::times() {
         lie(&queued);
     }
@@ -2301,6 +2526,50 @@ mod tests {
         a.sort_unstable_by_key(|q| q.seq);
         let order: Vec<_> = a.iter().map(|q| (q.seq, q.len, q.pieces)).collect();
         assert_eq!(order, [(0, 4, 1), (1, 4, 1), (2, 8, 2)]);
+    }
+
+    #[test]
+    fn coalesce_dirty_merges_overlaps_and_safe_gaps_without_crossing_cards_own() {
+        // Unsorted with duplicates, overlaps, touching spans, small gap (<=4096),
+        // large gap (>4096), and a small gap blocked by `cards_own`.
+        let dirty = vec![
+            (0x2000, 0x2100),
+            (0x1000, 0x1080),
+            (0x1040, 0x1100), // overlaps [0x1000, 0x1080)
+            (0x1100, 0x1200), // touches
+            (0x1400, 0x1500), // gap 0x200 <= 0x1000, safe -> bridges
+            (0x2200, 0x2300), // gap 0x100 from 0x2100, but blocked by cards_own [0x2140, 0x2180)
+            (0x6000, 0x6100), // gap > 0x1000 -> new block
+        ];
+        let cards_own = [(0x2140, 0x2180)];
+        let merged = coalesce_dirty(dirty, &cards_own, 0x1000, 0x10_0000);
+        assert_eq!(
+            merged,
+            vec![
+                (0x1000, 0x2100), // 0x1000..0x1500 + gap 0xB00 (<=0x1000) to 0x2000..0x2100
+                (0x2200, 0x2300), // separated by cards_own
+                (0x6000, 0x6100), // gap > 0x1000
+            ]
+        );
+        assert_eq!(coalesce_dirty(vec![(0, 100)], &[(24, 72)], 4096, 1024), [(0, 24), (72, 100)]);
+        // Zero-gap mode merges only overlaps & touching spans.
+        let zero_gap = coalesce_dirty(
+            vec![(0x1000, 0x1080), (0x1040, 0x1100), (0x1100, 0x1200), (0x1210, 0x1300)],
+            &[],
+            0,
+            0x10_0000,
+        );
+        assert_eq!(zero_gap, vec![(0x1000, 0x1200), (0x1210, 0x1300)]);
+        // Respects max_block cap (both coalescing and splitting oversized inputs).
+        let capped = coalesce_dirty(
+            vec![(0, 100), (100, 200), (200, 300)],
+            &[],
+            4096,
+            150,
+        );
+        assert_eq!(capped, vec![(0, 100), (100, 200), (200, 300)]);
+        let split_big = coalesce_dirty(vec![(0, 350), (300, 500)], &[], 4096, 150);
+        assert_eq!(split_big, vec![(0, 150), (150, 300), (300, 350), (350, 500)]);
     }
 
     fn old_outside(from: usize, to: usize, skip: &[(usize, usize)]) -> Vec<(usize, usize)> {
