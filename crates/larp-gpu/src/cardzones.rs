@@ -98,6 +98,7 @@
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
@@ -854,8 +855,16 @@ struct Sum {
 /// always cover the same completed lists.
 #[derive(Default)]
 struct QueueSums {
-    marks: std::collections::HashMap<String, Sum>,
-    phases: std::collections::HashMap<&'static str, Sum>,
+    marks: HashMap<String, MarkSum>,
+    phases: HashMap<&'static str, Sum>,
+}
+
+const DETAIL_PHASES: [&str; 4] = ["phase 1", "phase 11", "phase 15", "phase 17"];
+
+#[derive(Default)]
+struct MarkSum {
+    all: Sum,
+    phase_ticks: [u64; DETAIL_PHASES.len()],
 }
 
 /// [`QueueSums`] per host queue.
@@ -863,11 +872,7 @@ static SUMS: [Mutex<Option<QueueSums>>; 2] = [const { Mutex::new(None) }; 2];
 
 const OUTSIDE_PHASES: &str = "outside render phases";
 
-fn accumulate_phase_spans(
-    phase_sums: &mut std::collections::HashMap<&'static str, Sum>,
-    marks: &[Mark],
-    t: &[u64],
-) {
+fn accumulate(sums: &mut QueueSums, marks: &[Mark], t: &[u64]) {
     let same = |a: Option<&str>, b: Option<&str>| a.map(str::as_ptr) == b.map(str::as_ptr);
     let mut i = 0;
     while i < marks.len() {
@@ -877,10 +882,28 @@ fn accumulate_phase_spans(
             .unwrap_or(marks.len());
         let ticks = t[end].saturating_sub(t[i]);
         let key = scope.unwrap_or(OUTSIDE_PHASES);
-        let s = phase_sums.entry(key).or_default();
+        let s = sums.phases.entry(key).or_default();
         s.stretches += 1;
         s.ticks += ticks;
         s.longest = s.longest.max(ticks);
+        // Resolve the phase once per span. Reuse the mark lookup and the two
+        // existing timestamps even when the same pipeline runs in many phases.
+        let id = key.split_once(':').map_or(key, |(id, _)| id);
+        let detail = DETAIL_PHASES.iter().position(|&phase| phase == id);
+        for k in i..end {
+            let name = marks[k].name.as_ref();
+            let mark = match sums.marks.get_mut(name) {
+                Some(mark) => mark,
+                None => sums.marks.entry(name.to_owned()).or_default(),
+            };
+            let ticks = t[k + 1].saturating_sub(t[k]);
+            mark.all.stretches += 1;
+            mark.all.ticks += ticks;
+            mark.all.longest = mark.all.longest.max(ticks);
+            if let Some(slot) = detail {
+                mark.phase_ticks[slot] += ticks;
+            }
+        }
         i = end;
     }
 }
@@ -888,18 +911,57 @@ fn accumulate_phase_spans(
 /// Adds a landed list's per-mark and per-phase stretches to `queue` atomically.
 fn sum(queue: usize, marks: &[Mark], t: &[u64]) {
     let mut guard = SUMS[queue].lock().unwrap_or_else(|e| e.into_inner());
-    let entry = guard.get_or_insert_with(Default::default);
-    for (k, mark) in marks.iter().enumerate() {
-        let ticks = t[k + 1].saturating_sub(t[k]);
-        let s = match entry.marks.get_mut(mark.name.as_ref()) {
-            Some(s) => s,
-            None => entry.marks.entry(mark.name.as_ref().to_owned()).or_default(),
-        };
-        s.stretches += 1;
-        s.ticks += ticks;
-        s.longest = s.longest.max(ticks);
+    accumulate(guard.get_or_insert_with(Default::default), marks, t);
+}
+
+fn last_draw_stage(name: &str) -> Option<&str> {
+    name.strip_prefix(DRAWS)?.rsplit(" + ").next()
+}
+
+/// Draw intervals are grouped by their last stage, dispatches by compute
+/// program. All other marks (including DLSS) are reported as operations.
+fn phase_detail(sums: &HashMap<String, MarkSum>, slot: usize, ms_per_tick: f64) -> Option<String> {
+    let mut shaders = HashMap::<&str, u64>::new();
+    let mut operations = Vec::new();
+    let mut total = 0;
+    for (name, mark) in sums {
+        let ticks = mark.phase_ticks[slot];
+        if ticks == 0 {
+            continue;
+        }
+        total += ticks;
+        if let Some(shader) = last_draw_stage(name) {
+            *shaders.entry(shader).or_default() += ticks;
+        } else if name.starts_with("compute ")
+            || name.rsplit_once(" [").is_some_and(|(_, stage)| stage.starts_with("compute ") && stage.ends_with(']'))
+        {
+            // `program` may format a dispatch as "friendly name [compute hash]".
+            *shaders.entry(name).or_default() += ticks;
+        } else {
+            operations.push((name.as_str(), ticks));
+        }
     }
-    accumulate_phase_spans(&mut entry.phases, marks, t);
+    if total == 0 {
+        return None;
+    }
+    let top = |mut entries: Vec<(&str, u64)>| {
+        if entries.is_empty() {
+            return String::from("none");
+        }
+        entries.sort_unstable_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+        let mut names: Vec<_> = entries.iter().take(8)
+            .map(|(name, ticks)| format!("{name} {:.3}", *ticks as f64 * ms_per_tick))
+            .collect();
+        if entries.len() > 8 {
+            let rest: u64 = entries[8..].iter().map(|(_, ticks)| ticks).sum();
+            names.push(format!("other ({}) {:.3}", entries.len() - 8, rest as f64 * ms_per_tick));
+        }
+        names.join("; ")
+    };
+    Some(format!(
+        "total {:.3}; shaders (draws by last stage, dispatches by program): {}; operations: {}",
+        total as f64 * ms_per_tick, top(shaders.into_iter().collect()), top(operations)
+    ))
 }
 
 /// Drains a queue's per-mark and per-phase sums in one atomic snapshot.
@@ -1061,22 +1123,27 @@ pub(crate) fn report() {
             continue;
         };
         let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
-        queues[queue] = (sums.values().map(|s| ms(s.ticks)).sum::<f64>() / frames, sums.len());
+        queues[queue] = (sums.values().map(|s| ms(s.all.ticks)).sum::<f64>() / frames, sums.len());
         let tag = ["", " (compute queue)"][queue];
+        for (slot, phase) in DETAIL_PHASES.iter().enumerate() {
+            if let Some(detail) = phase_detail(&sums, slot, ms(1) / frames) {
+                let queue_name = ["graphics", "compute"][queue];
+                tracing::info!("GPU phase detail (LARP_CARD_TIMES), {phase}, {queue_name} queue, {frames:.0} frames, ms/frame: {detail}");
+            }
+        }
         phases_all.extend(
             phase_sums
                 .into_iter()
                 .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
         );
         for (name, s) in &sums {
-            if let Some(programs) = name.strip_prefix(DRAWS) {
-                let last = programs.rsplit(" + ").next().unwrap_or(programs);
-                *last_stage.entry(last.to_owned()).or_default() += ms(s.ticks) / frames;
+            if let Some(last) = last_draw_stage(name) {
+                *last_stage.entry(last.to_owned()).or_default() += ms(s.all.ticks) / frames;
             }
         }
         all.extend(
             sums.into_iter()
-                .map(|(name, s)| (ms(s.ticks) / frames, s.stretches as f64 / frames, ms(s.longest), format!("{name}{tag}"))),
+                .map(|(name, s)| (ms(s.all.ticks) / frames, s.all.stretches as f64 / frames, ms(s.all.longest), format!("{name}{tag}"))),
         );
         let mut gap = |s: Sum, name: String| {
             if s.stretches > 0 {
@@ -1295,7 +1362,7 @@ mod owner_landed_tests {
     /// The sum under `name` on the graphics queue, if a list landed one.
     fn summed(name: &str) -> Option<Sum> {
         let sums = SUMS[crate::queues::GRAPHICS].lock().unwrap();
-        sums.as_ref().and_then(|sums| sums.marks.get(name).copied())
+        sums.as_ref().and_then(|sums| sums.marks.get(name).map(|s| s.all))
     }
 
     /// With a D3D12 device and the sums on (the switch is read once, so it
@@ -1411,9 +1478,8 @@ mod owner_landed_tests {
 
 #[cfg(test)]
 mod phase_tests {
-    use super::{Mark, OUTSIDE_PHASES, accumulate_phase_spans, sum, take_sums};
+    use super::{Mark, QueueSums, OUTSIDE_PHASES, accumulate, phase_detail, sum, take_sums};
     use std::borrow::Cow;
-    use std::collections::HashMap;
     use std::sync::Arc;
 
     #[test]
@@ -1428,8 +1494,9 @@ mod phase_tests {
             Mark { scope: Some(P21), name: Cow::Borrowed("draws: vs a + ps b") },
         ];
         let t = [100u64, 140, 210, 230, 530, 590];
-        let mut sums = HashMap::new();
-        accumulate_phase_spans(&mut sums, &marks, &t);
+        let mut snapshot = QueueSums::default();
+        accumulate(&mut snapshot, &marks, &t);
+        let sums = snapshot.phases;
 
         let s21 = sums.get(P21).copied().expect("phase 21 present");
         assert_eq!(s21.stretches, 2);
@@ -1443,6 +1510,43 @@ mod phase_tests {
         let out = sums.get(OUTSIDE_PHASES).copied().expect("outside present");
         assert_eq!(out.stretches, 1);
         assert_eq!(out.ticks, 20);
+    }
+
+    #[test]
+    fn phase_detail_ranks_shared_shaders_and_operations_in_their_own_phase() {
+        let light = Some("phase 1: lighting");
+        let water = Some("phase 11: scene, water");
+        let marks = [
+            (light, "draws: mesh a + pixel p"), (light, "compute c"),
+            (water, "draws: mesh a + pixel p"), (Some("phase 10: scene"), "compute c"),
+            (light, "draws: mesh b + pixel p"), (light, "layer: copy"),
+            (light, "water tiles [compute b]"), (None, "layer: copy"),
+            (Some("phase 15: scene, post effects"), "layer: DLSS upscaling"),
+            (Some("phase 17: water surface"), "compute c"),
+        ].map(|(scope, name)| Mark { scope, name: Cow::Borrowed(name) });
+        let mut sums = QueueSums::default();
+        accumulate(&mut sums, &marks, &[0, 3, 5, 15, 70, 76, 80, 81, 200, 202, 205]);
+        let lighting = phase_detail(&sums.marks, 0, 0.5).unwrap();
+        assert!(lighting.contains("total 8.000"));
+        assert!(lighting.ends_with("pixel p 4.500; compute c 1.000; water tiles [compute b] 0.500; operations: layer: copy 2.000"));
+        assert!(phase_detail(&sums.marks, 1, 0.5).unwrap().ends_with("pixel p 5.000; operations: none"));
+        assert!(phase_detail(&sums.marks, 2, 0.5).unwrap().ends_with("none; operations: layer: DLSS upscaling 1.000"));
+        assert!(phase_detail(&sums.marks, 3, 0.5).unwrap().ends_with("compute c 1.500; operations: none"));
+    }
+
+    #[test]
+    fn phase_detail_keeps_the_unlisted_time_and_skips_empty_phases() {
+        let marks: Vec<_> = (0..10).map(|id| Mark {
+            scope: Some("phase 1"),
+            name: Cow::Owned(format!("compute {id}")),
+        }).collect();
+        let timestamps: Vec<_> = (0..=10).collect();
+        let mut sums = QueueSums::default();
+        accumulate(&mut sums, &marks, &timestamps);
+        let line = phase_detail(&sums.marks, 0, 1.0).unwrap();
+        assert!(line.starts_with("total 10.000;"));
+        assert!(line.ends_with("compute 7 1.000; other (2) 2.000; operations: none"));
+        assert!(phase_detail(&sums.marks, 1, 1.0).is_none());
     }
 
     #[test]
@@ -1480,7 +1584,7 @@ mod phase_tests {
         let mut total_phase_ticks = 0u64;
         let mut drain_once = || {
             if let Some(snapshot) = take_sums(queue) {
-                let mark_ticks: u64 = snapshot.marks.values().map(|s| s.ticks).sum();
+                let mark_ticks: u64 = snapshot.marks.values().map(|s| s.all.ticks).sum();
                 let phase_ticks: u64 = snapshot.phases.values().map(|s| s.ticks).sum();
                 assert_eq!(
                     mark_ticks, phase_ticks,
