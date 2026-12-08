@@ -885,8 +885,16 @@ impl Layout {
             for z in 0..depth {
                 let (s, _) = self.split(first + z);
                 let base = u64::from(s) * self.slice_size + m.offset;
+                let linear_z = z as usize * depth_pitch;
+                // Batching small surfaces avoids one memcpy per row. Keep large
+                // copies row-wise: bulk memcpy regressed the 1080p benchmark.
+                const MAX_BATCH: usize = 64 * 1024;
+                if m.pitch == m.width && row_pitch == bytes && slice_len <= MAX_BATCH {
+                    copy_run::<DETILE>(src, dst, base as usize, linear_z, slice_len);
+                    continue;
+                }
                 for y in 0..m.height {
-                    let linear_row = z as usize * depth_pitch + y as usize * row_pitch;
+                    let linear_row = linear_z + y as usize * row_pitch;
                     let tiled_row = (base + u64::from(y) * u64::from(m.pitch) * n as u64) as usize;
                     copy_run::<DETILE>(src, dst, tiled_row, linear_row, bytes);
                 }
@@ -1564,6 +1572,34 @@ mod tests {
             let mut mip = [0];
             layout.detile(&tiled, 1, 0, &mut mip, 1, 0).unwrap();
             assert_eq!(mip, [42]);
+        }
+    }
+
+    #[test]
+    fn linear_copies_match_rows_across_slice_and_row_padding() {
+        // Mip 1 has a nonzero base and spans two depth slices with other mips between them.
+        let cases = [(128, 512, 256), (128, 514, 256), (128, 8, 263), (126, 8, 252), (126, 8, 256)];
+        for (width, height, row_pitch) in cases {
+            let d = desc(Dimension::Tex3d, [width, height, 4], 3, 4, 1, Swizzle::LINEAR);
+            let layout = Layout::new(&d).unwrap();
+            let mip = &layout.mips[1];
+            let depth_pitch = row_pitch * mip.height as usize + 11;
+            let mut tiled = vec![0; layout.size as usize];
+            fill_pattern(&mut tiled, 17);
+            let mut linear = vec![0xab; depth_pitch * mip.depth as usize];
+            let mut expected = linear.clone();
+            reference_walk::<true>(&layout, &tiled, &mut expected, 1, 0, row_pitch, depth_pitch).unwrap();
+            layout.detile(&tiled, 1, 0, &mut linear, row_pitch, depth_pitch).unwrap();
+            assert_eq!(linear, expected);
+
+            tiled.fill(0xcd);
+            let mut expected = tiled.clone();
+            reference_walk::<false>(&layout, &linear, &mut expected, 1, 0, row_pitch, depth_pitch)
+                .unwrap();
+            layout
+                .tile(&mut tiled, 1, 0, &linear, row_pitch, depth_pitch)
+                .unwrap();
+            assert_eq!(tiled, expected);
         }
     }
 
