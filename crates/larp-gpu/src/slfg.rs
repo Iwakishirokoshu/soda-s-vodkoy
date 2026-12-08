@@ -16,6 +16,8 @@
 //!   [`crate::dlssfg`] takes at the title's upscaler dispatch, and with
 //!   constants made from the same camera. Reflex's sleep and PCL markers
 //!   ([`crate::reflex`]) go through Streamline (DLSS-G needs them).
+//! - `streamline-parallel` (opt-in): the same Streamline SDK with a separate
+//!   presentation queue, input ownership and HUD-aware composition.
 //! - `ngx` (the default, on Windows and under Wine alike): larp's own path, NGX's frame generation
 //!   evaluated by the layer and paced by its own thread ([`crate::dlssfg`]).
 //!
@@ -284,6 +286,8 @@ macro_rules! once {
     }};
 }
 
+pub(crate) mod parallel;
+
 /// Whether DLSS frame generation goes through Streamline: only with
 /// `LARP_FG_BACKEND=streamline` (or `sl`), or when `larp run` picked it for
 /// MFG Unlocker ([`prefer`]). Else larp's own NGX path, on Windows and
@@ -302,9 +306,9 @@ pub fn backend_streamline() -> bool {
 /// `LARP_FG_BACKEND` names Streamline (`streamline` or `sl`), as
 /// [`larp_core::switch::word`] reads it.
 fn asks_streamline(value: Option<&std::ffi::OsStr>) -> bool {
-    let backends = ["ngx", "streamline", "sl"];
+    let backends = ["ngx", "streamline", "sl", "streamline-parallel"];
     let backend = larp_core::switch::word_in("LARP_FG_BACKEND", value, &backends);
-    matches!(backend, Some("streamline" | "sl"))
+    matches!(backend, Some("streamline" | "sl" | "streamline-parallel"))
 }
 
 /// [`prefer`] was called.
@@ -1366,6 +1370,7 @@ mod tests {
         let asks = |v: &str| asks_streamline(Some(std::ffi::OsStr::new(v)));
         assert!(asks("streamline"));
         assert!(asks("sl"));
+        assert!(asks("streamline-parallel"));
         assert!(asks("SL"));
         assert!(asks(" Streamline\r"));
         assert!(!asks_streamline(None), "unset");

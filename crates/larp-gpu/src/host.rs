@@ -6,6 +6,8 @@
 //! in the timing run every submission is waited for, so CPU and GPU never
 //! overlap there.
 
+pub(crate) mod parallel_streamline;
+
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
@@ -3390,7 +3392,7 @@ fn create() -> windows::core::Result<Host> {
         // With Streamline's frame generation the direct queue is made through
         // its device proxy (the native queue behind it is ours to submit on).
         let queue: ID3D12CommandQueue = match crate::slfg::device_made(&device) {
-            Some(queue) => queue,
+            Some(queue) => parallel_streamline::render_queue(&device, queue),
             None => device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: D3D12_COMMAND_LIST_TYPE_DIRECT,
                 ..Default::default()
@@ -12001,6 +12003,9 @@ impl Host {
             }
             self.graphics_lists(&touch, 0);
         }
+        if parallel_streamline::configured() {
+            parallel_streamline::before_copy(self, list);
+        }
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
@@ -12009,6 +12014,9 @@ impl Host {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
         };
+        if parallel_streamline::configured() {
+            parallel_streamline::after_copy(list, fence);
+        }
         let layers = crate::cardzones::layers_sent(1, crate::queues::GRAPHICS);
         let sent_at = crate::cardzones::sent_at();
         submitting(0, 0);
@@ -12343,6 +12351,7 @@ impl Host {
             // title list submitted again with no reset) is not run: its
             // allocator may have been reset since.
             if list.released() {
+                if parallel_streamline::configured() { parallel_streamline::discard(list); }
                 crate::allocators::skipped();
             } else if crate::perf_flags::opt_skip_untouched_lists()
                 && !crate::pix::capturing()
@@ -12358,6 +12367,7 @@ impl Host {
                 #[cfg(feature = "diagnostics")]
                 crate::allocators::skipped_untouched();
                 crate::cardzones::discard(list);
+                if parallel_streamline::configured() { parallel_streamline::discard(list); }
                 crate::hudless::submitted(list.take_hudless());
             } else {
                 // Its title barriers run, in this order: the layouts they
@@ -12597,6 +12607,9 @@ impl Host {
                 }
                 // Each write counts from the signal behind its list's group.
                 let mark = marks.get(group).copied().unwrap_or(fence);
+                if parallel_streamline::configured() {
+                    parallel_streamline::submitted(list, queue, mark);
+                }
                 let deferred = list.deferred();
                 for &(_, at, [row, rows, pitch]) in &deferred.backs {
                     if row > 0 && rows > 0 {
@@ -12646,6 +12659,9 @@ impl Host {
         crate::vmcalls::set(crate::vmcalls::Phase::Card);
         // Behind every copy the copy queue was sent so far, as above.
         self.behind_copies(crate::queues::GRAPHICS);
+        if parallel_streamline::configured() {
+            for &list in runs { parallel_streamline::before_copy(self, list); }
+        }
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -12730,6 +12746,9 @@ impl Host {
                 }
             }
             let _ = (i, started);
+        }
+        if parallel_streamline::configured() {
+            for &list in runs { parallel_streamline::submitted(list, crate::queues::GRAPHICS, 0); }
         }
         let _ = &firsts;
         crate::cardzones::layers_unread();
@@ -16472,6 +16491,9 @@ impl Meter {
             }
             crate::reflex::line();
             crate::list::record_priority_line();
+            if parallel_streamline::configured() {
+                crate::slfg::parallel::line(line_frames);
+            }
             crate::cardzones::report();
             crate::shadow::memory_line();
             crate::descriptor::fill_line();
@@ -18356,6 +18378,9 @@ impl Host {
         over: &[std::sync::Arc<crate::resource::HostTexture>],
         frame: u64,
     ) -> Option<bool> {
+        if parallel_streamline::configured() {
+            return self.present_parallel(shown, over, frame);
+        }
         let _zone = larp_tracy::zone!("present: copy and Present");
         let texture = &shown.texture;
         // SAFETY: a live resource.

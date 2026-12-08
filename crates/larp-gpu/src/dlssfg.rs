@@ -76,6 +76,8 @@
 //! for the same picture, render size and flags; it steps aside meanwhile,
 //! and the other does not take over.
 
+pub(crate) mod parallel;
+
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
@@ -827,14 +829,20 @@ fn describe(texture: &ID3D12Resource) -> (D3D12_RESOURCE_DESC, (u64, u32, i32)) 
 
 /// A texture of ours like `desc`, in `state`.
 pub(crate) fn texture(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<ID3D12Resource> {
+    texture_with_size(desc, state).map(|(texture, _)| texture)
+}
+
+/// Create the same texture and return its existing memory-account size.
+fn texture_with_size(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> Option<(ID3D12Resource, Option<u64>)> {
     let host = crate::host::host()?;
     let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a texture.
     match unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) } {
-        Ok(()) => made.inspect(|t| {
-            crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, t);
-            crate::residency::set_resource(&host.device, t, crate::residency::Priority::Critical);
+        Ok(()) => made.map(|t| {
+            let bytes = crate::hostmem::committed_with_size(crate::hostmem::Pool::FrameGen, &heap, &t);
+            crate::residency::set_resource(&host.device, &t, crate::residency::Priority::Critical);
+            (t, bytes)
         }),
         Err(e) => {
             static SAID: AtomicBool = AtomicBool::new(false);
@@ -891,6 +899,10 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
+    if crate::host::parallel_streamline::configured() {
+        parallel::dispatched(list, d);
+        return;
+    }
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
     if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;

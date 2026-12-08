@@ -474,7 +474,9 @@ pub(crate) fn present_begin() -> u64 {
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
-    mark(api, frame, Kind::PresentStart);
+    if !crate::host::parallel_streamline::configured() {
+        mark(api, frame, Kind::PresentStart);
+    }
     PRESENTING.store(frame, Relaxed);
     frame
 }
@@ -489,9 +491,21 @@ pub(crate) fn presenting() -> u64 {
 
 /// The present [`present_begin`] opened has been made.
 pub(crate) fn present_end(frame: u64) {
-    if frame != 0
+    if !crate::host::parallel_streamline::configured() && frame != 0
         && let Some(api) = api()
     {
+        mark(api, frame, Kind::PresentEnd);
+    }
+}
+
+pub(crate) fn parallel_present_begin(frame: u64) {
+    if frame != 0 && let Some(api) = api() {
+        mark(api, frame, Kind::PresentStart);
+    }
+}
+
+pub(crate) fn parallel_present_end(frame: u64) {
+    if frame != 0 && let Some(api) = api() {
         mark(api, frame, Kind::PresentEnd);
     }
 }
