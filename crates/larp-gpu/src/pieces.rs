@@ -112,7 +112,7 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering, Ordering::Relaxed};
-use std::sync::{Arc, Condvar, Mutex, RwLock};
+use std::sync::{Arc, Condvar, Mutex, RwLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 
@@ -358,12 +358,12 @@ impl ObjectFilter {
 
     #[inline]
     fn inc(&self, object: usize) {
-        self.counts[Self::bucket(object)].fetch_add(1, Ordering::Release);
+        self.counts[Self::bucket(object)].fetch_add(1, Ordering::AcqRel);
     }
 
     #[inline]
     fn dec(&self, object: usize) {
-        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::Release);
+        let prev = self.counts[Self::bucket(object)].fetch_sub(1, Ordering::AcqRel);
         debug_assert!(prev > 0);
     }
 
@@ -375,6 +375,50 @@ impl ObjectFilter {
 
 static OBJECT_FILTER: ObjectFilter = ObjectFilter::new();
 
+/// Publishes `object -> address` in `map` while maintaining `filter`'s
+/// conservative bucket counts: increments `filter` *before* inserting a new
+/// key so lock-free `may_contain` readers can never observe `false` once the
+/// entry is visible.
+fn by_object_publish(
+    map: &mut crate::host::FastMap<usize, u64>,
+    filter: &ObjectFilter,
+    object: usize,
+    address: u64,
+) {
+    match map.entry(object) {
+        std::collections::hash_map::Entry::Occupied(mut e) => {
+            e.insert(address);
+        }
+        std::collections::hash_map::Entry::Vacant(e) => {
+            filter.inc(object);
+            e.insert(address);
+        }
+    }
+}
+
+/// Removes `object` from `map` (when `expected` is `None` or matches the
+/// current address) and decrements `filter` only after removal so lock-free
+/// readers never see a zero bucket while the entry is still present.
+fn by_object_remove_if(
+    map: &mut crate::host::FastMap<usize, u64>,
+    filter: &ObjectFilter,
+    object: usize,
+    expected: Option<u64>,
+) -> bool {
+    let matches = match (expected, map.get(&object)) {
+        (Some(addr), Some(&cur)) => cur == addr,
+        (None, Some(_)) => true,
+        _ => false,
+    };
+    if matches {
+        map.remove(&object);
+        filter.dec(object);
+        true
+    } else {
+        false
+    }
+}
+
 #[derive(Clone)]
 struct ShadowSlot {
     shadow: Arc<Shadow>,
@@ -384,24 +428,59 @@ struct ShadowSlot {
     large: bool,
 }
 
-/// Generation bumped whenever [`open`] resets [`SHADOWS`].
+/// Generation counter governing the lifetime of [`LOCAL_SHADOWS`] TLS caches.
+///
+/// Lifetime & invalidation invariant:
+/// - Only [`open`] resets/replaces [`SHADOWS`], and it increments `SHADOWS_EPOCH`
+///   with `Ordering::Release` while holding `SHADOWS.write()`.
+/// - Within an epoch, `large` (256 MiB) slots are write-once and remain installed
+///   for the full lifetime of that epoch (`Rest::Own` buffers have `large == false`
+///   and are never stored in [`LOCAL_SHADOWS`]).
+/// - [`LOCAL_SHADOWS`] holds only `Weak<Shadow>` references, so an idle worker
+///   thread never pins an old 256 MiB buffer after [`open`] drops the previous
+///   epoch's strong `Arc<Shadow>` entries.
+/// - Readers load `epoch = SHADOWS_EPOCH.load(Ordering::Acquire)` before consulting
+///   [`LOCAL_SHADOWS`]: a mismatch clears all cached slots before lookup, and on
+///   a TLS miss the reader re-checks `SHADOWS_EPOCH` (`Acquire`) before storing a
+///   downgraded `Weak<Shadow>` so a slot fetched before a concurrent [`open`] can
+///   never be cached under the new epoch.
 static SHADOWS_EPOCH: AtomicU64 = AtomicU64::new(0);
 
 /// The host copy object of each slot (an own buffer's in each of its
 /// slots), read at every bind without the state's lock.
 static SHADOWS: RwLock<Vec<Option<ShadowSlot>>> = RwLock::new(Vec::new());
 
-struct LocalShadows {
+struct LocalShadows<T = Shadow> {
     epoch: u64,
-    slots: Vec<Option<Arc<Shadow>>>,
+    slots: Vec<Option<Weak<T>>>,
 }
 
-impl LocalShadows {
+impl<T> LocalShadows<T> {
     const fn new() -> Self {
         Self {
             epoch: 0,
             slots: Vec::new(),
         }
+    }
+
+    fn get_or_reset(&mut self, epoch: u64, slot: usize) -> Option<Arc<T>> {
+        if self.epoch != epoch {
+            self.slots.clear();
+            self.epoch = epoch;
+            return None;
+        }
+        self.slots.get(slot).and_then(|s| s.as_ref()).and_then(Weak::upgrade)
+    }
+
+    fn store(&mut self, epoch: u64, slot: usize, shadow: &Arc<T>) {
+        if self.epoch != epoch {
+            self.slots.clear();
+            self.epoch = epoch;
+        }
+        if self.slots.len() <= slot {
+            self.slots.resize(slot + 1, None);
+        }
+        self.slots[slot] = Some(Arc::downgrade(shadow));
     }
 }
 
@@ -427,16 +506,12 @@ impl State {
     /// Live pieces whose system range meets `[a, b)`, by address.
     fn meeting(&self, a: usize, b: usize) -> Vec<u64> {
         let mut found = Vec::new();
-        let first = a / REACH;
-        let last = (b.max(a + 1) - 1) / REACH;
-        for part in first..=last {
+        for part in a / REACH..=(b.max(a + 1) - 1) / REACH {
             let Some(there) = self.by_system.get(&part) else { continue };
             found.extend(there.iter().copied().filter(|address| self.pieces.get(address).is_some_and(|p| p.meets(a, b))));
         }
-        if first != last && found.len() > 1 {
-            found.sort_unstable();
-            found.dedup();
-        }
+        found.sort_unstable();
+        found.dedup();
         found
     }
 
@@ -622,18 +697,13 @@ impl State {
         crate::descriptor::stage::left(address, address + p.len.max(1));
         for part in p.system / REACH..=(p.system + p.used.max(1) - 1) / REACH {
             if let Some(there) = self.by_system.get_mut(&part) {
-                if let Some(pos) = there.iter().position(|&a| a == address) {
-                    there.swap_remove(pos);
-                }
+                there.retain(|&a| a != address);
                 if there.is_empty() {
                     self.by_system.remove(&part);
                 }
             }
         }
-        if self.by_object.get(&p.object) == Some(&address) {
-            self.by_object.remove(&p.object);
-            OBJECT_FILTER.dec(p.object);
-        }
+        by_object_remove_if(&mut self.by_object, &OBJECT_FILTER, p.object, Some(address));
         let started = crate::host::submissions().0;
         let own = self.buffers.get(&p.slot).is_some_and(|b| b.free.is_none());
         let rest = if own { Rest::Own(p.slot) } else { Rest::Units(p.slot, (p.offset / UNIT) as u32, (p.len / UNIT) as u32, p.span) };
@@ -865,9 +935,7 @@ pub fn make(object: usize, vtable: usize, system: usize, len: usize, bind: u16) 
         for part in system / REACH..=(system + len.max(1) - 1) / REACH {
             s.by_system.entry(part).or_default().push(address);
         }
-        if s.by_object.insert(object, address).is_none() {
-            OBJECT_FILTER.inc(object);
-        }
+        by_object_publish(&mut s.by_object, &OBJECT_FILTER, object, address);
         (address, id)
     };
     if !settled_drop.is_empty() {
@@ -1070,15 +1138,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
     let slot = slot_of(address) as usize;
     let epoch = SHADOWS_EPOCH.load(Ordering::Acquire);
     let cached = LOCAL_SHADOWS
-        .try_with(|cell| {
-            let mut local = cell.try_borrow_mut().ok()?;
-            if local.epoch != epoch {
-                local.slots.clear();
-                local.epoch = epoch;
-                return None;
-            }
-            local.slots.get(slot).and_then(|s| s.as_ref()).cloned()
-        })
+        .try_with(|cell| cell.try_borrow_mut().ok()?.get_or_reset(epoch, slot))
         .ok()
         .flatten();
     let shadow = match cached {
@@ -1093,14 +1153,7 @@ pub(crate) fn answer(address: u64) -> Option<Arc<Shadow>> {
             if entry.large && SHADOWS_EPOCH.load(Ordering::Acquire) == epoch {
                 let _ = LOCAL_SHADOWS.try_with(|cell| {
                     if let Ok(mut local) = cell.try_borrow_mut() {
-                        if local.epoch != epoch {
-                            local.slots.clear();
-                            local.epoch = epoch;
-                        }
-                        if local.slots.len() <= slot {
-                            local.slots.resize(slot + 1, None);
-                        }
-                        local.slots[slot] = Some(entry.shadow.clone());
+                        local.store(epoch, slot, &entry.shadow);
                     }
                 });
             }
@@ -1761,6 +1814,166 @@ mod tests {
     }
 
     #[test]
+    fn by_object_publish_and_remove_maintain_filter_ordering_under_concurrency() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize};
+
+        let map = Arc::new(Mutex::new(crate::host::FastMap::<usize, u64>::default()));
+        let filter = Arc::new(ObjectFilter::new());
+
+        // 1. Replace-in-place keeps bucket count balanced, mismatched address
+        //    leaves the entry and filter intact, and colliding removals never
+        //    drop a live key's bucket to 0.
+        let k0 = 0x1_0000_0040usize;
+        let b0 = ObjectFilter::bucket(k0);
+        let collider = (1..1_000_000usize)
+            .map(|i| 0x4_0000_0000 + i * 0x40)
+            .find(|&c| c != k0 && ObjectFilter::bucket(c) == b0)
+            .expect("pigeonhole guarantees bucket collision");
+
+        {
+            let mut m = map.lock().unwrap();
+            by_object_publish(&mut m, &filter, k0, 0x100);
+            by_object_publish(&mut m, &filter, k0, 0x200);
+            by_object_publish(&mut m, &filter, collider, 0x300);
+            assert!(!by_object_remove_if(&mut m, &filter, k0, Some(0x100)));
+            assert!(filter.may_contain(k0));
+            assert!(by_object_remove_if(&mut m, &filter, collider, Some(0x300)));
+            assert!(filter.may_contain(k0));
+            assert!(by_object_remove_if(&mut m, &filter, k0, Some(0x200)));
+            assert!(!filter.may_contain(k0));
+        }
+
+        // 2. Concurrent first-time `by_object_publish` on fresh zero buckets
+        //    vs. a map-observer thread: whenever a key is present in `map`,
+        //    `filter.may_contain(key)` must already be true.
+        let mut used = vec![false; OBJECT_FILTER_BUCKETS];
+        let mut keys = Vec::with_capacity(1_500);
+        let mut cand = 0x9_0000_0000usize;
+        while keys.len() < 1_500 {
+            let b = ObjectFilter::bucket(cand);
+            if !used[b] {
+                used[b] = true;
+                keys.push(cand);
+            }
+            cand += 0x80;
+        }
+        let inflight = Arc::new(AtomicUsize::new(0));
+        let stop = Arc::new(AtomicBool::new(false));
+        let start = Arc::new(std::sync::Barrier::new(2));
+
+        let observer = {
+            let map = Arc::clone(&map);
+            let filter = Arc::clone(&filter);
+            let inflight = Arc::clone(&inflight);
+            let stop = Arc::clone(&stop);
+            let start = Arc::clone(&start);
+            std::thread::spawn(move || {
+                start.wait();
+                let mut seen = 0u64;
+                while !stop.load(Ordering::Acquire) || seen == 0 {
+                    let k = inflight.load(Ordering::Acquire);
+                    if k == 0 {
+                        std::thread::yield_now();
+                        continue;
+                    }
+                    if map.lock().unwrap().contains_key(&k) {
+                        assert!(filter.may_contain(k), "key {k:#x} visible in by_object while filter reported 0");
+                        seen += 1;
+                    }
+                }
+                seen
+            })
+        };
+
+        start.wait();
+        for (idx, &k) in keys.iter().enumerate() {
+            assert!(!filter.may_contain(k));
+            inflight.store(k, Ordering::Release);
+            by_object_publish(&mut map.lock().unwrap(), &filter, k, 0x10_0000 + idx as u64);
+            if idx % 128 == 0 {
+                std::thread::yield_now();
+            }
+        }
+        stop.store(true, Ordering::Release);
+        assert!(observer.join().unwrap() > 0);
+
+        {
+            let mut m = map.lock().unwrap();
+            for &k in &keys {
+                assert!(filter.may_contain(k));
+                assert!(by_object_remove_if(&mut m, &filter, k, None));
+            }
+            assert!(m.is_empty());
+        }
+        assert!(filter.counts.iter().all(|c| c.load(Ordering::Acquire) == 0));
+    }
+
+    #[test]
+    fn local_shadows_epoch_mismatch_clears_stale_slots() {
+        let mut local: LocalShadows<u32> = LocalShadows::new();
+        let live = Arc::new(42u32);
+        local.store(1, 2, &live);
+        assert_eq!(local.get_or_reset(1, 2).as_deref(), Some(&42));
+        assert!(local.get_or_reset(2, 2).is_none());
+        assert!(local.slots.is_empty());
+        assert_eq!(local.epoch, 2);
+    }
+
+    #[test]
+    fn local_shadows_idle_worker_does_not_pin_dropped_epoch_shadow() {
+        use std::sync::Barrier;
+
+        struct DropWatch(Arc<AtomicBool>);
+        impl Drop for DropWatch {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::Release);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let global_slot = Arc::new(Mutex::new(Some(Arc::new(DropWatch(Arc::clone(&dropped))))));
+        let cached_ready = Arc::new(Barrier::new(2));
+        let allow_exit = Arc::new(Barrier::new(2));
+
+        let worker = {
+            let global_slot = Arc::clone(&global_slot);
+            let cached_ready = Arc::clone(&cached_ready);
+            let allow_exit = Arc::clone(&allow_exit);
+            std::thread::spawn(move || {
+                let mut local: LocalShadows<DropWatch> = LocalShadows::new();
+                {
+                    let guard = global_slot.lock().unwrap();
+                    let s = guard.as_ref().unwrap();
+                    local.store(1, 0, s);
+                    assert!(local.get_or_reset(1, 0).is_some());
+                }
+                // Signal main thread that slot 0 is cached in this worker's TLS,
+                // then remain idle with `local` still alive (no further lookup).
+                cached_ready.wait();
+                allow_exit.wait();
+                // Even within the same epoch, upgrading the Weak returns None once
+                // the global strong Arc was dropped.
+                assert!(local.get_or_reset(1, 0).is_none());
+            })
+        };
+
+        cached_ready.wait();
+        assert!(!dropped.load(Ordering::Acquire));
+
+        // Simulate `open()` replacing/dropping the global `SHADOWS` table while
+        // the worker thread stays idle and never calls `answer()` again.
+        *global_slot.lock().unwrap() = None;
+        assert!(
+            dropped.load(Ordering::Acquire),
+            "idle worker's LocalShadows pinned dropped epoch shadow"
+        );
+
+        allow_exit.wait();
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn take_units_and_give_preserve_first_fit_and_max_free_bound() {
         let mut free: BTreeMap<u32, u32> = BTreeMap::from([(0, 1024)]);
         let mut ref_free: BTreeMap<u32, u32> = free.clone();
@@ -1834,64 +2047,5 @@ mod tests {
         assert_eq!(take_units(&mut free, &mut max_free, 1024), Some(0));
         assert!(free.is_empty());
         assert_eq!(max_free, 0);
-    }
-
-    #[test]
-    #[ignore = "benchmark"]
-    fn benchmark_object_filter_vs_mutex() {
-        use std::time::Instant;
-
-        let filter = ObjectFilter::new();
-        let mut map = crate::host::FastMap::default();
-        for i in 0..2_000usize {
-            let obj = 0x1_0000_0000 + i * 0x80;
-            map.insert(obj, 0x8_0000_0000 + (i as u64) * 0x100);
-            filter.inc(obj);
-        }
-        let guarded = Mutex::new(map);
-        let probes: [usize; 4] = [0x3_0000_1000, 0x3_0000_2040, 0x3_0000_3080, 0x3_0000_40C0];
-        let threads = 8usize;
-        let iters = 1_000_000usize;
-
-        let t0 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut hits = 0usize;
-                    for i in 0..iters {
-                        let obj = probes[i & 3];
-                        let g = guarded.lock().unwrap();
-                        hits += usize::from(g.contains_key(&obj));
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let old_dt = t0.elapsed();
-
-        let t1 = Instant::now();
-        std::thread::scope(|s| {
-            for _ in 0..threads {
-                s.spawn(|| {
-                    let mut hits = 0usize;
-                    for i in 0..iters {
-                        let obj = probes[i & 3];
-                        if filter.may_contain(obj) {
-                            let g = guarded.lock().unwrap();
-                            hits += usize::from(g.contains_key(&obj));
-                        }
-                    }
-                    std::hint::black_box(hits);
-                });
-            }
-        });
-        let new_dt = t1.elapsed();
-
-        eprintln!(
-            "8T x {iters} non-arena by_object misses (2000 live pieces): old(Mutex<FastMap>)={:.2} ms -> new(ObjectFilter)={:.2} ms, speedup={:.2}x",
-            old_dt.as_secs_f64() * 1e3,
-            new_dt.as_secs_f64() * 1e3,
-            old_dt.as_secs_f64() / new_dt.as_secs_f64(),
-        );
     }
 }
