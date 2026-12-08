@@ -5,7 +5,8 @@
 //! - Normals + packed roughness (`RGBA16F`, `oct24` decoded + normalized, `1 - gloss`)
 //! - Optional hit distance (`R16F`, resampled from half-res reflection hit distance)
 
-use std::sync::{Mutex, OnceLock};
+use std::collections::VecDeque;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -24,6 +25,7 @@ const GROUP: u32 = 8;
 pub(super) struct Kinds {
     pub oct24: bool,
     pub rough_channel: u32,
+    pub rough_from_normals: bool,
     pub gloss: bool,
     pub specular: u32,
 }
@@ -33,6 +35,7 @@ impl Kinds {
         Kinds {
             oct24: map.normals_kind == Normals::Oct24,
             rough_channel: if map.roughness == Roughness::Packed { 3 } else { 0 },
+            rough_from_normals: map.roughness_slot() == map.normals,
             gloss: matches!(map.roughness, Roughness::Gloss(_)),
             specular: match map.specular_kind {
                 Specular::Albedo => 0,
@@ -44,9 +47,10 @@ impl Kinds {
 
     fn defines(&self) -> String {
         format!(
-            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
+            "#define OCT24 {}\n#define ROUGH_CHANNEL {}\n#define ROUGH_FROM_NORMALS {}\n#define GLOSS {}\n#define SPECULAR {}\n#define UNWRITTEN {:?}\n",
             u32::from(self.oct24),
             self.rough_channel,
+            u32::from(self.rough_from_normals),
             u32::from(self.gloss),
             self.specular,
             UNWRITTEN
@@ -117,13 +121,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if (id.x >= width || id.y >= height) {
         return;
     }
-    float hit_distance = 0.0;
     if (hit != 0) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_distance = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
     }
-    hit_out[id.xy] = hit_distance;
     float4 normal_texel = normals_in[id.xy];
     float3 albedo = albedo_in[id.xy].rgb;
     float3 specular = specular_in[id.xy].rgb;
@@ -140,7 +142,11 @@ void main(uint3 id : SV_DispatchThreadID) {
 #endif
     float length_squared = dot(n, n);
     n = length_squared > 1e-12 ? n * rsqrt(length_squared) : float3(0.0, 0.0, 1.0);
+#if ROUGH_FROM_NORMALS
+    float roughness = saturate(normal_texel[ROUGH_CHANNEL]);
+#else
     float roughness = saturate(rough_in[id.xy][ROUGH_CHANNEL]);
+#endif
 #if GLOSS
     roughness = 1.0 - roughness;
 #endif
@@ -224,6 +230,15 @@ pub(super) fn view_format(input: &Input<'_>) -> DXGI_FORMAT {
 struct Targets {
     size: [u32; 2],
     textures: [ID3D12Resource; 4],
+    views: VecDeque<Arc<Views>>,
+}
+
+// Immutable after creation. Keeping the input resources also prevents COM address reuse.
+struct Views {
+    inputs: [ID3D12Resource; 4],
+    formats: [u32; 4],
+    hit: Option<ID3D12Resource>,
+    heap: ID3D12DescriptorHeap,
 }
 
 unsafe impl Send for Targets {}
@@ -255,11 +270,7 @@ fn create_texture(device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) ->
     texture.ok_or_else(|| windows::core::Error::from(windows::Win32::Foundation::E_FAIL))
 }
 
-fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4], String> {
-    let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = guard.as_ref() && t.size == size {
-        return Ok(t.textures.clone());
-    }
+fn new_targets(device: &ID3D12Device, size: [u32; 2]) -> Result<Targets, String> {
     let made = (|| -> windows::core::Result<[ID3D12Resource; 4]> {
         Ok([
             create_texture(device, size, FORMAT)?,
@@ -270,8 +281,35 @@ fn targets(device: &ID3D12Device, size: [u32; 2]) -> Result<[ID3D12Resource; 4],
     })()
     .map_err(|e| format!("failed creating {}x{} RR guide textures: {e}", size[0], size[1]))?;
     tracing::info!(?size, "Ray Reconstruction: created 3x RGBA16F + R16F guide textures");
-    *guard = Some(Targets { size, textures: made.clone() });
-    Ok(made)
+    Ok(Targets { size, textures: made, views: VecDeque::new() })
+}
+
+impl Targets {
+    fn views(&mut self, device: &ID3D12Device, inputs: &[Input<'_>; 4], hit: Option<&ID3D12Resource>) -> Result<Arc<Views>, String> {
+        let formats = inputs.each_ref().map(|input| input.view_format);
+        if let Some(views) = self.views.iter().find(|views| {
+            views.hit.as_ref() == hit
+                && views.formats == formats
+                && views.inputs.iter().zip(inputs).all(|(texture, input)| texture == input.texture)
+        }) {
+            static FIRST_REUSE: std::sync::Once = std::sync::Once::new();
+            FIRST_REUSE.call_once(|| tracing::info!(
+                target: "larp_gpu::host", hit_distance = hit.is_some(), "RR guide descriptors reused"
+            ));
+            return Ok(Arc::clone(views));
+        }
+        let heap = make_views(device, inputs, hit, &self.textures)
+            .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
+        let views = Arc::new(Views {
+            inputs: inputs.each_ref().map(|input| input.texture.clone()),
+            formats, hit: hit.cloned(), heap,
+        });
+        if self.views.len() == 4 {
+            self.views.pop_front();
+        }
+        self.views.push_back(Arc::clone(&views));
+        Ok(views)
+    }
 }
 
 fn make_views(
@@ -345,14 +383,19 @@ pub(super) fn record(
         return Err("host device unavailable".to_owned());
     };
     let made = made(&host.device, kinds)?;
-    let outputs = targets(&host.device, render)?;
-    let heap = make_views(&host.device, inputs, hit, &outputs)
-        .map_err(|e| format!("failed creating RR guide descriptor heap: {e}"))?;
+    let (outputs, views) = {
+        let mut guard = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
+        let targets = match guard.as_mut() {
+            Some(targets) if targets.size == render => targets,
+            _ => guard.insert(new_targets(&host.device, render)?),
+        };
+        (targets.textures.clone(), targets.views(&host.device, inputs, hit)?)
+    };
     let words = constants(render, view, hit.is_some());
     for tex in &outputs {
         list.keep(tex);
     }
-    list.keep(&heap);
+    let heap = &views.heap;
 
     let (to_uav, to_srv) = barriers_for(&outputs);
     record_textures(&list.list, &to_uav);
@@ -366,6 +409,8 @@ pub(super) fn record(
         list.list.Dispatch(render[0].div_ceil(GROUP), render[1].div_ceil(GROUP), 1);
     }
     record_textures(&list.list, &to_srv);
+    // Keep even an evicted set alive until this command list retires.
+    list.hold(Box::new(views));
     Ok(outputs)
 }
 
@@ -374,12 +419,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn convert_hlsl_compiles_for_default_kinds() {
-        let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
-        let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
-            .expect("RR convert HLSL must compile under FXC cs_5_1");
-        assert!(!code.is_empty());
+    fn convert_hlsl_compiles_for_shared_and_separate_roughness() {
+        let default = super::super::BUILT_IN;
+        for (text, shared, channel) in [
+            (default.to_owned(), true, 0),
+            (default.replace("1gloss", "3gloss"), false, 0),
+            (default.replace("1oct24", "1").replace("1gloss", "1a"), true, 3),
+        ] {
+            let kinds = Kinds::of(&Map::parse(&text).unwrap());
+            assert_eq!((kinds.rough_from_normals, kinds.rough_channel), (shared, channel));
+            let source = format!("{}{SOURCE}", kinds.defines());
+            let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+                .expect("RR convert HLSL must compile under FXC cs_5_1");
+            assert!(!code.is_empty());
+        }
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn rr_views_reuse_only_identical_bindings() {
+        let mut device = None;
+        unsafe { D3D12CreateDevice(None, windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let mut targets = new_targets(&device, [16, 16]).unwrap();
+        let texture = create_texture(&device, [16, 16], FORMAT).unwrap();
+        let mut inputs = std::array::from_fn(|_| Input { texture: &texture, view_format: FORMAT.0 as u32 });
+        let first = targets.views(&device, &inputs, None).unwrap();
+        assert!(Arc::ptr_eq(&first, &targets.views(&device, &inputs, None).unwrap()));
+        let hit = create_texture(&device, [8, 8], HIT_FORMAT).unwrap();
+        assert!(!Arc::ptr_eq(&first, &targets.views(&device, &inputs, Some(&hit)).unwrap()));
+        for _ in 0..4 {
+            let other = create_texture(&device, [16, 16], FORMAT).unwrap();
+            let changed = std::array::from_fn(|_| Input { texture: &other, view_format: FORMAT.0 as u32 });
+            let next = targets.views(&device, &changed, None).unwrap();
+            assert!(!Arc::ptr_eq(&first, &next));
+        }
+        assert_eq!(targets.views.len(), 4);
+        let again = targets.views(&device, &inputs, None).unwrap();
+        assert_ne!(again.heap, first.heap);
+        inputs[0].view_format = DXGI_FORMAT_UNKNOWN.0 as u32;
+        assert!(!Arc::ptr_eq(&again, &targets.views(&device, &inputs, None).unwrap()));
     }
 
     #[test]
