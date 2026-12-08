@@ -7612,6 +7612,17 @@ impl State {
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
         let parts = based
             .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
+        let counted = parts.and_then(|(param, dword)| {
+            let stage = p.stages.first()?;
+            if !matches!(stage.shader.hash.as_str(), "2dc364df5d3278b8" | "940c2635dc1312f4") {
+                return None;
+            }
+            p.gather_signature.get_or_init(|| {
+                let signature = gather_signature(&crate::host::host()?.device, &p.root, param, dword);
+                tracing::info!(target: "larp_gpu::host", shader = %stage.shader.hash, counted = signature.is_some(), "FinalGather indirect dispatch mode");
+                signature
+            }).as_ref()
+        });
         let (clamped, at) = {
             args.refresh(list, arguments, len, Ask::sized(Who::Indirect, len));
             if let Some((s, at)) = &counter {
@@ -7631,7 +7642,7 @@ impl State {
             // records into a place of a scratch buffer.
             let unclamped = parts.is_none();
             let (clamped, at) = if parts.is_some() {
-                let Some((buf, at)) = crate::indirect::bound_split(list, (&args.buffer, offset)) else {
+                let Some((buf, at)) = crate::indirect::bound_split(list, (&args.buffer, offset), counted.is_some()) else {
                     why("not bounded (no clamp, or arguments not 4-byte aligned)");
                     return false;
                 };
@@ -7703,7 +7714,14 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
-        if let Some((param, dword)) = parts {
+        if let (Some((param, _)), Some(signature)) = (parts, counted) {
+            list.keep(signature);
+            // The preparation shader wrote the records and their count to this same slot.
+            unsafe {
+                list.list.ExecuteIndirect(signature, crate::indirect::SPLIT, bounded, at, bounded, at + crate::indirect::COUNT_OFFSET);
+            }
+            self.sent.forget(true, param);
+        } else if let Some((param, dword)) = parts {
             with_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32, |signature| unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
@@ -7827,6 +7845,28 @@ fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
 }
 
 type HostSignatures = Vec<((u32, u32), ID3D12CommandSignature)>;
+
+pub(super) fn gather_signature(device: &ID3D12Device, root: &ID3D12RootSignature, param: u32, dword: u32) -> Option<ID3D12CommandSignature> {
+    let args = [
+        D3D12_INDIRECT_ARGUMENT_DESC {
+            Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+            Anonymous: D3D12_INDIRECT_ARGUMENT_DESC_0 {
+                Constant: D3D12_INDIRECT_ARGUMENT_DESC_0_1 {
+                    RootParameterIndex: param, DestOffsetIn32BitValues: dword, Num32BitValuesToSet: 1,
+                },
+            },
+        },
+        D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() },
+    ];
+    let desc = D3D12_COMMAND_SIGNATURE_DESC {
+        ByteStride: crate::indirect::BASED_STRIDE, NumArgumentDescs: args.len() as u32,
+        pArgumentDescs: args.as_ptr(), NodeMask: 0,
+    };
+    let mut signature = None;
+    // SAFETY: args lives through creation; the root belongs to the pipeline using this signature.
+    unsafe { device.CreateCommandSignature(&desc, root, &mut signature) }.ok()?;
+    signature
+}
 
 // Each thread keeps the host command signatures it asked for: the global lock
 // is taken only on a thread's first ask of a `(kind, stride)` pair.

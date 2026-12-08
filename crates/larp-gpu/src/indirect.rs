@@ -53,7 +53,8 @@ cbuffer Record : register(b0) {
     uint args_offset;
     // Bit 0: a count buffer bounds the records. Bit 2: one dispatch,
     // written as SPLIT records of at most 65,535 groups in x each. Bit 3:
-    // the check below.
+    // the check below. Bit 4 packs a base dword with each split dispatch
+    // and appends the number of nonempty records.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -82,8 +83,54 @@ groupshared uint group_all_fit;
 groupshared uint largest_asked;
 groupshared uint all_asked;
 groupshared uint changed_count;
+
+uint3 dispatch_groups(uint3 given, bool split) {
+    uint3 g = min(given, uint3(65535u, 65535u, 65535u));
+    if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
+        g.x = given.x;
+    }
+    // x * y fits 32 bits; the whole count may not.
+    return (g.z != 0 && g.x * g.y > GROUPS / max(g.z, 1u)) ? uint3(0, 0, 0) : g;
+}
+
+// One FinalGather argument, hence a single budget charge and no lane prefix sum.
+void counted_gather() {
+    uint at = args_offset / 4u;
+    uint3 given = uint3(src_args[at], src_args[at + 1u], src_args[at + 2u]);
+    uint3 groups = dispatch_groups(given, true);
+    uint cost = groups.x * groups.y * groups.z * 64u;
+    uint was;
+    if (cost != 0u) {
+        uint before;
+        InterlockedOr(budget[0], 0u, before);
+        while (before < BUDGET) {
+            uint next = before + min(cost, BUDGET - before);
+            uint prev;
+            InterlockedCompareExchange(budget[0], before, next, prev);
+            if (prev == before) break;
+            before = prev;
+        }
+        if (cost > BUDGET - before) groups = uint3(0, 0, 0);
+    }
+    InterlockedAdd(budget[6], records, was);
+    if (any(groups != given)) InterlockedAdd(budget[5], records, was);
+    uint count = any(groups == 0u) ? 0u : (groups.x > 65535u ? 2u : 1u);
+    dst_args[8] = count;
+    for (uint part = 0; part < count; part++) {
+        uint base = part * 65535u;
+        dst_args[part * 4u] = base;
+        dst_args[part * 4u + 1u] = min(groups.x - base, 65535u);
+        dst_args[part * 4u + 2u] = groups.y;
+        dst_args[part * 4u + 3u] = groups.z;
+    }
+}
+
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
+    if ((has_count & 16u) != 0u) {
+        if (id.x == 0u) counted_gather();
+        return;
+    }
     uint eff_count = records;
     // Bit 3: the check of one dispatch record executed as made (one group,
     // diagnostics): budget word 7 counts a record that asks more than
@@ -143,16 +190,7 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
     } else if (active && rkind == 2) {
         uint3 given = uint3(src_args[src_at], src_args[src_at + 1u], src_args[src_at + 2u]);
         orig = given;
-        uint3 g = min(given, uint3(65535u, 65535u, 65535u));
-        // In parts: one dimension, and not the garbage of an argument
-        // nothing wrote.
-        if (split && g.y <= 1u && g.z <= 1u && given.x <= SPLIT * 65535u) {
-            g.x = given.x;
-        }
-        // x * y fits 32 bits; the whole count may not.
-        if (g.z != 0 && g.x * g.y > GROUPS / g.z) {
-            g = uint3(0, 0, 0);
-        }
+        uint3 g = dispatch_groups(given, split);
         cost = g.x * g.y * g.z * 64u;
         groups = g;
     } else if (active) {
@@ -447,6 +485,8 @@ fn validate_layout(
 pub(crate) const SPLIT: u32 = 2;
 pub(crate) const PART: u32 = 65_535;
 pub(crate) const PART_BYTES: u64 = 12;
+pub(crate) const BASED_STRIDE: u32 = 16;
+pub(crate) const COUNT_OFFSET: u64 = (SPLIT * BASED_STRIDE) as u64;
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
 /// one dispatch that a program with a group base runs
@@ -459,17 +499,22 @@ pub(crate) const PART_BYTES: u64 = 12;
 /// gather of indirect light: 8 for each 16x16 tile of 2560x1440); clamped
 /// to what the host runs, the tiles at the bottom of the screen kept what
 /// they showed before. The scratch buffer, and where in it the records are.
-pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64)) -> Option<(ID3D12Resource, u64)> {
+pub(crate) fn bound_split(list: &HostList, src: (&ID3D12Resource, u64), counted: bool) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, 12, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
-    let bytes = u64::from(SPLIT) * PART_BYTES;
+    let (bytes, mode) = if counted {
+        (COUNT_OFFSET + 4, IN_PARTS | COUNTED_PARTS)
+    } else {
+        (u64::from(SPLIT) * PART_BYTES, IN_PARTS)
+    };
     let (dst, at) = list.indirect_slot(bytes)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, IN_PARTS).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, mode).then_some((dst, at))
 }
 
 /// Bits of the clamp's `has_count`.
 const IN_PARTS: u32 = 4;
+const COUNTED_PARTS: u32 = 16;
 /// The check of a record executed as made ([`record_check`]).
 #[cfg(feature = "diagnostics")]
 const CHECK: u32 = 8;
@@ -793,7 +838,7 @@ mod clamp_shader_tests {
     use windows::Win32::System::Threading::{CreateEventW, INFINITE, WaitForSingleObject};
     use windows::core::{Interface, PCSTR, s};
 
-    use super::{IN_PARTS, SOURCE, make_for, record_clamp_at};
+    use super::{COUNTED_PARTS, IN_PARTS, SOURCE, make_for, record_clamp_at};
 
     #[test]
     fn clamp_shader_compiles_and_uses_group_aggregated_atomics() {
@@ -920,6 +965,17 @@ mod clamp_shader_tests {
         let (split_src, split_src_p) = make_shared(256);
         let (split_dst, split_dst_p) = make_shared(256);
         let (split_budget, split_budget_p) = make_shared(256);
+        let counted = [(0u32, 0u32), (65_280, 0), (65_535, 0), (65_536, 0),
+            (115_200, 0), (65_280, (1 << 27) - 65_280 * 64), (65_280, (1 << 27) - 1)].map(|(groups, initial)| {
+            let (src, src_p) = make_shared(256);
+            let dest = make_shared(256);
+            let budget = make_shared(256);
+            unsafe {
+                std::ptr::copy_nonoverlapping([groups, 1, 1].as_ptr(), src_p, 3);
+                *budget.1 = initial;
+            }
+            (groups, initial, src, dest, budget)
+        });
         // SAFETY: writing 3 dwords into 256-byte buffer.
         unsafe {
             *split_src_p.add(0) = 115_200;
@@ -1028,6 +1084,10 @@ mod clamp_shader_tests {
                 0,
             ));
 
+            for (_, _, src, (dst, _), (budget, _)) in &counted {
+                assert!(record_clamp_at(&clamp, &list, (dst, 0), budget.GetGPUVirtualAddress(),
+                    (src, 0), None, (2, 12, 1), IN_PARTS | COUNTED_PARTS));
+            }
             list.Close().expect("Close");
             queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE).expect("CreateFence");
@@ -1057,6 +1117,53 @@ mod clamp_shader_tests {
             assert_eq!(*ov_budget_p.add(6), 4, "all 4 records counted");
 
             // Verify Case 2 (compute split: 65535 + 49665 = 115200).
+            for &(requested, initial, _, (_, dst), (_, budget)) in &counted {
+                let fits = requested * 64 <= (1 << 27) - initial;
+                let groups = if fits { requested } else { 0 };
+                let words = std::slice::from_raw_parts(dst, 9);
+                assert_eq!(words[8], groups.div_ceil(65_535));
+                if groups > 0 {
+                    assert_eq!(&words[..4], &[0, groups.min(65_535), 1, 1]);
+                }
+                if groups > 65_535 {
+                    assert_eq!(&words[4..8], &[65_535, groups - 65_535, 1, 1]);
+                }
+                assert_eq!(*budget, (initial + requested * 64).min(1 << 27));
+                assert_eq!(*budget.add(5), u32::from(!fits));
+                assert_eq!(*budget.add(6), 1);
+            }
+            // Consume the prepared records with the same signature as the renderer.
+            // Fence completion above makes the buffers available as indirect arguments.
+            let consumer = super::make_from(&device, r#"
+                cbuffer Record : register(b0) { uint prefix; uint base; uint suffix; };
+                RWStructuredBuffer<uint> seen : register(u0);
+                [numthreads(1,1,1)] void main(uint3 id : SV_DispatchThreadID) {
+                    if (id.x == 0) seen[base == 0 ? 0 : 1] = prefix + base + suffix;
+                }
+            "#).unwrap();
+            let signature = crate::draw::gather_signature(&device, &consumer.root, 0, 1).unwrap();
+            let seen = counted.each_ref().map(|_| make_shared(256));
+            alloc.Reset().unwrap();
+            list.Reset(&alloc, &consumer.pso).unwrap();
+            list.SetComputeRootSignature(&consumer.root);
+            let constants = [10u32, 0, 20, 0, 0, 0];
+            list.SetComputeRoot32BitConstants(0, 6, constants.as_ptr().cast(), 0);
+            for ((_, _, _, (dst, _), _), (out, _)) in counted.iter().zip(&seen) {
+                list.SetComputeRootUnorderedAccessView(3, out.GetGPUVirtualAddress());
+                list.ExecuteIndirect(&signature, super::SPLIT, dst, 0, dst, super::COUNT_OFFSET);
+            }
+            list.Close().unwrap();
+            queue.ExecuteCommandLists(&[Some(list.cast().unwrap())]);
+            let done = CreateEventW(None, false, false, None).unwrap();
+            queue.Signal(&fence, 2).unwrap();
+            fence.SetEventOnCompletion(2, done).unwrap();
+            WaitForSingleObject(done, INFINITE);
+            let _ = CloseHandle(done);
+            for ((groups, initial, _, _, _), (_, out)) in counted.iter().zip(&seen) {
+                let fits = groups * 64 <= (1 << 27) - initial;
+                assert_eq!(**out, if fits && *groups > 0 { 30 } else { 0 });
+                assert_eq!(*out.add(1), if fits && *groups > 65_535 { 65_565 } else { 0 });
+            }
             assert_eq!((*split_dst_p.add(0), *split_dst_p.add(1), *split_dst_p.add(2)), (65_535, 1, 1));
             assert_eq!((*split_dst_p.add(3), *split_dst_p.add(4), *split_dst_p.add(5)), (49_665, 1, 1));
             assert_eq!(*split_budget_p.add(0), 115_200 * 64);

@@ -601,6 +601,8 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// FinalGather dispatch records carry the group base for this pipeline's root layout.
+    pub(crate) gather_signature: std::sync::OnceLock<Option<ID3D12CommandSignature>>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -822,6 +824,7 @@ impl HostPipeline {
                 sample_mask: u32::MAX,
                 quad_stage: false,
                 card_name: std::sync::OnceLock::new(),
+                gather_signature: std::sync::OnceLock::new(),
             });
         }
         let Some(g) = g else {
@@ -879,6 +882,7 @@ impl HostPipeline {
                 sample_mask: g.sample_mask,
                 quad_stage: quad_stage.is_some(),
                 card_name: std::sync::OnceLock::new(),
+                gather_signature: std::sync::OnceLock::new(),
             });
         }
 
@@ -1005,6 +1009,7 @@ impl HostPipeline {
             sample_mask: g.sample_mask,
             quad_stage: quad_stage.is_some(),
             card_name: std::sync::OnceLock::new(),
+            gather_signature: std::sync::OnceLock::new(),
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {
