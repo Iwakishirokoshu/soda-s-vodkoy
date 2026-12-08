@@ -952,6 +952,11 @@ impl Module {
                     break;
                 }
 
+                // Commit replacements ONLY for `c`'s own selects (`sel_head[ci]`),
+                // never for stronger descendant predicates in `valid_cs`.
+                // `masked_gen[sid] == stamp` proves `sid` is unobservable when
+                // `c == false`; since `sid` itself tests `c`, replacing `sid`
+                // with its true arm is exact for both `c == true` and `c == false`.
                 let mut node = sel_head[ci];
                 while node != EMPTY_SLOT {
                     let (sid, next_node) = blk_sel_nodes[node as usize];
@@ -2901,11 +2906,19 @@ mod tests {
                     s.m.select(b, c, sf, old2)
                 }
                 // Negative 10: Float-to-int cast `FpToSi` (out-of-range poison hazard) -> keep `s1`.
-                _ => {
+                10 => {
                     let s1 = s.m.select(b, c, x, old1);
                     let ci = s.m.cast(b, Cast::FpToSi, s1, i32t);
                     let cf = s.m.cast(b, Cast::Bitcast, ci, f32t);
                     s.m.select(b, c, cf, old2)
+                }
+                // Negative 11: Stronger inner predicate `c2 = c & p` under weaker
+                // outer `select(c, inner, old2)`. When `c=true, p=false`, `out`
+                // observes `inner`'s false arm `old1`, so `inner` must NOT be
+                // replaced with `x`.
+                _ => {
+                    let inner = s.m.select(b, c2, x, old1);
+                    s.m.select(b, c, inner, old2)
                 }
             };
             let _ = s.op(
@@ -2937,6 +2950,11 @@ mod tests {
         assert_eq!(run_case(FOLD | DEAD, 8), 2, "integer UDiv must preserve inner select");
         assert_eq!(run_case(FOLD | DEAD, 9), 2, "dynamic shift must preserve inner select");
         assert_eq!(run_case(FOLD | DEAD, 10), 2, "FpToSi must preserve inner select");
+        assert_eq!(
+            run_case(FOLD | DEAD, 11),
+            2,
+            "stronger inner select(c & p, x, old1) under weaker outer select(c, inner, old2) must be preserved"
+        );
         assert_eq!(run_case(DEAD, 0), 3, "optimise without FOLD must leave masked selects untouched");
     }
 
