@@ -262,6 +262,34 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
     bounds
 }
 
+/// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
+/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
+/// submissions skip cloning `line` and allocating per-list `Summary` vectors.
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+    let mut weight = 0u64;
+    for group in hosts {
+        for h in group {
+            let d = h.deferred();
+            weight += 1 + d.copies.len() as u64;
+            if weight >= MIN_WEIGHT {
+                return true;
+            }
+            for step in &d.copies {
+                match step {
+                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                        weight += (len >> 16) as u64;
+                        if weight >= MIN_WEIGHT {
+                            return true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Splits `lists` into safe closed groups when worthwhile and sends each group
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
@@ -270,18 +298,26 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         return;
     }
     host.sweep(true);
+    if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let (taken, order) = crate::list::detach(lists);
+        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        return;
+    }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    let bounds = if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
-        vec![0, n]
-    } else {
-        let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-        let (written, by_copy) = {
-            let line = super::line();
-            (line.written.clone(), line.by_copy.clone())
-        };
-        let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-        plan_bounds(&sums)
+    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
+    if !reaches_min_weight(&hosts) {
+        drop(hosts);
+        let (taken, order) = crate::list::detach(lists);
+        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        return;
+    }
+    let (written, by_copy) = {
+        let line = super::line();
+        (line.written.clone(), line.by_copy.clone())
     };
+    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let bounds = plan_bounds(&sums);
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
         host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
