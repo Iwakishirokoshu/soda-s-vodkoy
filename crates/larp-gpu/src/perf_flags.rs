@@ -1,6 +1,7 @@
 //! Environment-variable feature flags for GPU CPU-overhead optimizations.
 //! Every optimization defaults to ON; set `<FLAG>=0` or `<FLAG>=off` to
-//! disable it for A/B testing without rebuilding.
+//! disable it for A/B testing without rebuilding. Each says its state once,
+//! at info level.
 
 use std::sync::OnceLock;
 
@@ -88,6 +89,35 @@ pub(crate) fn opt_feed_unlocked() -> bool {
         "LARP_OPT_FEED_UNLOCKED",
         "heap bytes taken with the feed's lock let go",
     )
+}
+
+/// `LARP_UPLOAD_SINGLEFLIGHT` (on by default; `0` to disable): of the threads that find no upload arena with room
+/// (`texevents::upload_then`), one makes it and the others wait for it, not each their own (a
+/// burst of 12 to 14 heaps of 128 MiB, 1.6 s of `CreateHeap`, nearly all let go again).
+#[inline]
+pub(crate) fn upload_singleflight() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_SINGLEFLIGHT", "one upload arena made at a time")
+}
+
+/// `LARP_UPLOAD_AHEAD` (on by default; `0` to disable): the next upload arena of `texevents` is made
+/// by `crate::ahead`'s thread when the current one is three quarters used, and a heap of `crate::heaps`
+/// for upload memory is made ahead when no other has a 32 MiB piece free; emptied ones are kept.
+#[inline]
+pub(crate) fn upload_ahead() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_UPLOAD_AHEAD", "upload memory made ahead and kept")
+}
+
+/// `LARP_COPIES_PLACED` (on by default; `0` to disable): the card's copies of buffer
+/// objects (`Shadow::uploaded_copy`) are placed with other copies in heaps of
+/// `crate::ownedslab`, made ahead by `crate::ahead`'s thread, instead of each
+/// a committed buffer made resident at a title thread's bind; and no copy's
+/// heap is made on the thread that places a copy.
+#[inline]
+pub(crate) fn copies_placed() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    env_bool(&ON, "LARP_COPIES_PLACED", "copies placed in heaps made ahead")
 }
 
 #[cfg(test)]
