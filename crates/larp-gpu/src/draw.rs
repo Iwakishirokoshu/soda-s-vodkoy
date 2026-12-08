@@ -8827,9 +8827,12 @@ mod tests {
     }
 
     #[test]
-    fn with_host_signature_returns_none_without_host_device() {
-        assert!(!has_host_signature(0, 16));
-        assert!(with_host_signature(0, 16, |_| ()).is_none());
+    fn draw_signature_is_available_when_the_host_has_a_device() {
+        let kind = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32;
+        let stride = std::mem::size_of::<D3D12_DRAW_ARGUMENTS>() as u32;
+        let device_available = crate::host::host().is_some();
+        assert_eq!(has_host_signature(kind, stride), device_available);
+        assert_eq!(with_host_signature(kind, stride, |_| ()), device_available.then_some(()));
     }
 
     #[test]
