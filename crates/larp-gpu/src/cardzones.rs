@@ -174,6 +174,22 @@ pub fn title_records(what: Option<&'static str>) -> Option<&'static str> {
     SCOPE.replace(what)
 }
 
+pub(crate) fn title_scope() -> Option<&'static str> {
+    SCOPE.get()
+}
+
+/// Replay may run on another worker or inline inside a different title phase.
+pub(crate) fn with_title_scope<T>(scope: Option<&'static str>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<&'static str>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            title_records(self.0);
+        }
+    }
+    let _restore = Restore(title_records(scope));
+    f()
+}
+
 /// The timestamps of a list and where they are read.
 struct Stamps {
     heap: ID3D12QueryHeap,

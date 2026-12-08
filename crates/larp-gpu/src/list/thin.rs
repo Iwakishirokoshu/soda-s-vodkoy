@@ -78,12 +78,42 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// Render phase at the first command and at each change within one chunk.
+/// Most chunks need only the first name. Offsets are in command-stream words.
+#[derive(Default)]
+struct ChunkPhases {
+    first: Option<&'static str>,
+    changes: Vec<(usize, Option<&'static str>)>,
+}
+
+impl ChunkPhases {
+    fn record(&mut self, offset: usize, scope: Option<&'static str>) {
+        if offset == 0 {
+            self.first = scope;
+        } else if self.changes.last().map_or(self.first, |&(_, phase)| phase) != scope {
+            self.changes.push((offset, scope));
+        }
+    }
+
+    fn replay<T>(&self, words: &[u64], mut run: impl FnMut(&[u64]) -> T) -> T {
+        let (mut start, mut scope) = (0, self.first);
+        for &(end, next) in &self.changes {
+            crate::cardzones::with_title_scope(scope, || run(&words[start..end]));
+            (start, scope) = (end, next);
+        }
+        // Only the last span can contain the close, which ends a recording.
+        crate::cardzones::with_title_scope(scope, || run(&words[start..]))
+    }
+}
+
 /// What a title list keeps: the recording being written and its words not
 /// handed over yet.
 #[derive(Default)]
 pub(super) struct Front {
     recording: Option<Arc<Recording>>,
     words: Vec<u64>,
+    phases: ChunkPhases,
+    track_phases: bool,
     closed: bool,
     submitted: bool,
 }
@@ -104,6 +134,7 @@ impl Front {
             recording.abandoned.store(true, Release);
         }
         self.words.clear();
+        self.phases = ChunkPhases::default();
     }
 
     /// Begins a recording, with `pipeline` bound.
@@ -113,7 +144,15 @@ impl Front {
         self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
+        self.track_phases = crate::cardzones::on();
         self.put(RESET, &[pipeline as u64]);
+    }
+
+    #[inline]
+    fn record_phase(&mut self) {
+        if self.track_phases {
+            self.phases.record(self.words.len(), crate::cardzones::title_scope());
+        }
     }
 
     #[inline]
@@ -121,6 +160,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.record_phase();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
         if self.words.len() >= chunk() {
@@ -133,6 +173,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.record_phase();
         let at = self.words.len();
         self.words.push(0);
         self.words.extend_from_slice(args);
@@ -161,7 +202,7 @@ impl Front {
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
-            inner.chunks.push_back(words);
+            inner.chunks.push_back((words, std::mem::take(&mut self.phases)));
             !std::mem::replace(&mut inner.scheduled, true)
         };
         if schedule {
@@ -218,7 +259,7 @@ pub(crate) struct Recording {
 
 #[derive(Default)]
 struct Inner {
-    chunks: VecDeque<Vec<u64>>,
+    chunks: VecDeque<(Vec<u64>, ChunkPhases)>,
     /// Streams translated (commands may name places in them until the end).
     kept: Vec<Vec<u64>>,
     /// It is among [`READY`] or being translated.
@@ -298,7 +339,7 @@ impl Recording {
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
-            let (chunk, back) = {
+            let ((chunk, phases), back) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
@@ -311,7 +352,8 @@ impl Recording {
                 (chunk, inner.back as This)
             };
             // (A global table is read under [`reading`], at each draw.)
-            let (_calls, closed) = translate(back, &chunk, &self.abandoned);
+            let run = |words: &[u64]| translate(back, words, &self.abandoned);
+            let closed = if crate::cardzones::on() { phases.replay(&chunk, run) } else { run(&chunk) };
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);
@@ -330,7 +372,7 @@ impl Recording {
 impl Drop for Recording {
     fn drop(&mut self) {
         let inner = self.inner.get_mut().unwrap_or_else(|e| e.into_inner());
-        give_back(inner.chunks.drain(..).chain(std::mem::take(&mut inner.kept)).collect());
+        give_back(inner.chunks.drain(..).map(|(words, _)| words).chain(std::mem::take(&mut inner.kept)).collect());
         if inner.back != 0 {
             if !inner.closed {
                 // Left in the middle.
@@ -988,10 +1030,10 @@ extern "system" fn copy_texture_region_x(
 // ---------------------------------------------------------------------------
 // The calls made of the words.
 
-/// Makes the calls of a stream on `list`: how many, and whether the last
-/// one closed it. A recording let go of passes its calls over (all but
+/// Makes the calls of a stream on `list`: whether the last one closed
+/// it. A recording let go of passes its calls over (all but
 /// its reset and close, and the upload blocks it took).
-fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) {
+fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> bool {
     let (mut i, mut calls, mut closed) = (0, 0, false);
     let mut skip = abandoned.load(Acquire);
     while i < stream.len() {
@@ -1116,7 +1158,7 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> (u64, bool) 
             _ => {}
         }
     }
-    (calls, closed)
+    closed
 }
 
 /// The table of a list whose calls are written down: that of the others
@@ -1197,6 +1239,44 @@ const MINE: [(usize, *const ()); 56] = [
     (73, super::ignored_state as *const ()),
     (124, super::ignored_state as *const ()),
 ];
+
+#[cfg(test)]
+mod phase_tests {
+    use super::*;
+    use crate::cardzones::{title_scope, with_title_scope};
+
+    #[test]
+    fn deferred_commands_keep_their_phase_on_another_thread() {
+        let mut front = Front::default();
+        front.recording = Some(Arc::new(Recording::new(0)));
+        front.track_phases = true;
+        with_title_scope(Some("scene"), || {
+            front.put(RESET, &[0]);
+            front.put(Plain::TOPOLOGY as u64, &[1]);
+            with_title_scope(None, || front.put_with(BARRIER, &[0], &[&[]]));
+            front.put(CLOSE, &[]);
+        });
+        let words = std::mem::take(&mut front.words);
+        let phases = std::mem::take(&mut front.phases);
+        std::thread::spawn(move || {
+            with_title_scope(Some("caller's phase"), || {
+                let mut seen = Vec::new();
+                let closed = phases.replay(&words, |span| {
+                    seen.push((title_scope(), span.len()));
+                    span == [CLOSE]
+                });
+                assert!(closed);
+                assert_eq!(seen, [(Some("scene"), 4), (None, 2), (Some("scene"), 1)]);
+                assert_eq!(title_scope(), Some("caller's phase"));
+                // A fresh chunk starting outside a phase must clear even an inline caller's scope.
+                ChunkPhases::default().replay(&[CLOSE], |_| assert_eq!(title_scope(), None));
+                assert_eq!(title_scope(), Some("caller's phase"));
+            });
+        })
+        .join()
+        .unwrap();
+    }
+}
 
 #[cfg(test)]
 mod table_lock_tests {
