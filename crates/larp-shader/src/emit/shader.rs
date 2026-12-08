@@ -825,7 +825,11 @@ impl Shader {
     }
 
     /// The finished container.
-    pub fn finish(mut self) -> Vec<u8> {
+    pub fn finish(self) -> Vec<u8> {
+        self.finish_with_gather_constants(false)
+    }
+
+    pub(super) fn finish_with_gather_constants(mut self, gather_constants: bool) -> Vec<u8> {
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -837,6 +841,9 @@ impl Shader {
                 passes |= super::bitcode::opt::BARRIERS;
             }
             self.m.optimise(passes);
+            if gather_constants && passes & super::bitcode::opt::FIXED != 0 {
+                self.m.hoist_gather_constants();
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),

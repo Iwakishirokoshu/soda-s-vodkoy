@@ -252,12 +252,7 @@ const WHOLE: &[(u64, Rule)] = include!("by_hash/whole.rs");
 // that the other programs' translations stay as they are.
 const IDLE_LDS_READS: &[u64] = include!("by_hash/idle_lds_reads.rs");
 
-/// Whether the program in `c` is one of [`IDLE_LDS_READS`].
-pub(super) fn idle_lds_reads(c: &Container) -> bool {
-    idle_lds_reads_of(hash(c))
-}
-
-fn idle_lds_reads_of(h: u64) -> bool {
+pub(super) fn idle_lds_reads_of(h: u64) -> bool {
     IDLE_LDS_READS.contains(&h)
 }
 

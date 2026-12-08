@@ -2370,6 +2370,65 @@ impl Module {
         })
     }
 
+    /// Float4 load at a literal offset of the gather shader's third direct constant view.
+    fn gather_constant(&self, inst: u32) -> Option<(V, u64)> {
+        let Op::Call(f, args) = &self.insts[inst as usize].op else { return None };
+        let &[opcode, handle, offset, V::Const(element), mask, align] = args.as_slice() else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.f32"
+            || self.int_k(opcode) != Some((32, 139))
+            || !matches!(self.consts[element as usize].1, Const::Undef)
+            || self.int_k(mask) != Some((8, 15)) || self.int_k(align) != Some((32, 4))
+            || self.root_srv_slot(handle) != Some(super::super::shader::SLOT_DIRECT_BASE + 2)
+        {
+            return None;
+        }
+        Some((handle, self.int_k(offset)?.1))
+    }
+
+    /// The preheader enters the loop unconditionally. Both arms of the header reach the
+    /// three reads before any exit. Reuse their SSA values across all iterations.
+    pub(in crate::emit) fn hoist_gather_constants(&mut self) {
+        if self.stores_to_buffers() {
+            return;
+        }
+        let tree = self.dominator_tree();
+        for &pre in &tree.order {
+            let Some(Term::Br(header)) = self.blocks[pre].term else { continue };
+            let Some(Term::CondBr(_, left, right)) = self.blocks[header].term else { continue };
+            let (Some(Term::Br(join)), Some(Term::Br(other))) =
+                (self.blocks[left].term, self.blocks[right].term) else { continue };
+            if left == right || join != other || tree.preds[header].len() != 2
+                || !tree.children[pre].contains(&header) || tree.preds[left] != [header]
+                || tree.preds[right] != [header] || tree.preds[join].len() != 2
+                || !tree.children[header].contains(&join)
+            {
+                continue;
+            }
+            // The very same handle is already live in the preheader; every other load
+            // operand is a literal. Moving reads cannot introduce a use before a definition.
+            let Some((handle, _)) = self.blocks[pre].body.iter().filter_map(|&i| self.gather_constant(i))
+                .find(|&(_, off)| off == 96) else { continue };
+            let mut reads = [None; 3];
+            for &i in &self.blocks[join].body {
+                let Some((h, offset)) = self.gather_constant(i) else { continue };
+                if h == handle && let Some(k) = [176, 192, 224].iter().position(|&x| x == offset) {
+                    if reads[k].replace(i).is_some() {
+                        reads = [None; 3];
+                        break;
+                    }
+                }
+            }
+            if let [Some(a), Some(b), Some(c)] = reads {
+                let moved = [a, b, c];
+                self.blocks[join].body.retain(|i| !moved.contains(i));
+                self.blocks[pre].body.extend(moved);
+                return;
+            }
+        }
+    }
+
     fn fixed_funcs(&self) -> FixedFuncs {
         let mut buf_load = Vec::with_capacity(self.funcs.len());
         let mut annotate = None;
@@ -3833,6 +3892,43 @@ mod tests {
             let V::Inst(i) = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[lhs, rhs])
                 else { unreachable!() };
             assert_eq!(s.m.simplify(i, &mut false), expected);
+        }
+    }
+
+    #[test]
+    fn gather_reads_move_only_when_both_arms_execute_them() {
+        use crate::emit::shader::{Shader, SLOT_DIRECT_BASE};
+        for may_skip in [false, true] {
+            let mut s = Shader::new(false);
+            let pre = s.entry;
+            let [header, left, right, join, exit] = std::array::from_fn(|_| s.m.new_block());
+            let cond = s.op(pre, "waveIsFirstLane", Attr::ReadOnly, s.t.i1, 110, &[]);
+            let handle = s.root_srv_handle(SLOT_DIRECT_BASE + 2);
+            let element = s.m.undef(s.t.i32);
+            let mask = s.m.i8(15);
+            let alignment = s.m.i32(4);
+            let mut load = |block, offset| {
+                let offset = s.m.i32(offset);
+                let V::Inst(id) = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret,
+                    139, &[handle, offset, element, mask, alignment]) else { unreachable!() };
+                id
+            };
+            load(pre, 96);
+            let ids = [176, 192, 224].map(|off| load(join, off));
+            s.m.terminate(pre, Term::Br(header));
+            s.m.terminate(header, Term::CondBr(cond, left, right));
+            s.m.terminate(left, Term::Br(join));
+            s.m.terminate(right, Term::Br(if may_skip { exit } else { join }));
+            s.m.terminate(join, Term::CondBr(cond, header, exit));
+            s.m.terminate(exit, Term::Ret);
+            // Fold the literal address clamps while retaining the two synthetic branches.
+            let effects = s.m.funcs.iter().map(effect).collect::<Vec<_>>();
+            s.m.merge(FOLD, &effects);
+            s.m.hoist_gather_constants();
+            for id in ids {
+                assert_eq!(s.m.blocks[pre].body.contains(&id), !may_skip);
+                assert_eq!(s.m.blocks[join].body.contains(&id), may_skip);
+            }
         }
     }
 

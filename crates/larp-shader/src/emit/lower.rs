@@ -109,7 +109,12 @@ enum Stop {
     Fail(ShaderError),
 }
 
+#[cfg(test)]
 pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
+    lower_program(parts, false)
+}
+
+pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Lowered, ShaderError> {
     let _zone = larp_tracy::zone!("shader: lower");
     let fixed = Fixed::new(parts);
     let mut bad = HashMap::new();
@@ -123,7 +128,7 @@ pub(crate) fn lower(parts: &Parts) -> Result<Lowered, ShaderError> {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let direct = Direct::of(&candidates[..keep]);
-        let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run();
+        let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run(gather_constants);
         // A view the code reads otherwise after all: read through the lists, from the start.
         if let Some(place) = direct.clash.take() {
             candidates.retain(|c| c.0 != place);
@@ -4138,7 +4143,7 @@ impl<'a> Lower<'a> {
         Ok(self.s.m.bin(c, Bin::Or, first, total))
     }
 
-    fn run(mut self) -> Result<Lowered, Stop> {
+    fn run(mut self, gather_constants: bool) -> Result<Lowered, Stop> {
         #[cfg(test)]
         super::shader::HEAP_HANDLES.with(|h| h.borrow_mut().clear());
         let p = self.x.p;
@@ -4301,7 +4306,7 @@ impl<'a> Lower<'a> {
             .collect();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
-            self.s.finish()
+            self.s.finish_with_gather_constants(gather_constants)
         };
         Ok(Lowered {
             #[cfg(all(test, windows))]

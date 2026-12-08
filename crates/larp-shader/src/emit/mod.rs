@@ -1128,7 +1128,12 @@ fn emit_program(
         prims,
         mesh_stride,
     };
-    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads(c), || lower::lower(&parts))?;
+    let hash = by_hash::hash(c);
+    // Gather_Classified_1 has a direct constant view read on each loop iteration.
+    let gather_constants = native.stage == HwStage::Cs && hash == 0xbc6c_a78d_5425_c179;
+    let l = lower::with_idle_lds_reads(by_hash::idle_lds_reads_of(hash), || {
+        lower::lower_program(&parts, gather_constants)
+    })?;
     let wave_size = l.wave_size;
     let shader = HostShader {
         stage: native.stage,
