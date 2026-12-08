@@ -46,7 +46,7 @@ use super::{
     Attr, Bin, Cast, Const, Func, FxHashMap, FxHasher, Inst, MdDef, Module, Op, Term, Ty, TypeDef,
     V, for_each_operand, pred, successors,
 };
-use crate::emit::shader::{ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
+use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
@@ -2144,9 +2144,181 @@ impl Module {
                     _ => None,
                 }
             }
+            Op::Call(f, ref args)
+                if self.funcs[f as usize].name == "dx.op.binary.i32"
+                    && args.len() == 3 && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                let (a, b) = (args[1], args[2]);
+                if a == b {
+                    return Some(a);
+                }
+                let (value, limit) = if let Some((_, k)) = self.int_k(b) {
+                    (a, k as u32)
+                } else {
+                    (b, self.int_k(a)?.1 as u32)
+                };
+                if let Some((_, k)) = self.int_k(value) {
+                    return Some(self.i32(limit.min(k as u32)));
+                }
+                if limit == 0 {
+                    return Some(self.i32(0));
+                }
+                (limit == u32::MAX || self.max_u32_bound(value, 4) <= limit).then_some(value)
+            }
             _ => None,
         }
     }
+
+    /// Register supplying the first dword extracted from a root SRV load.
+    fn host_table_slot(&self, v: V) -> Option<u8> {
+        let V::Inst(bc) = v else { return None };
+        let Op::Cast(Cast::Bitcast, ext) = self.insts[bc as usize].op else {
+            return None;
+        };
+        let V::Inst(ei) = ext else { return None };
+        let Op::Extract(V::Inst(load), 0) = self.insts[ei as usize].op else {
+            return None;
+        };
+        let Op::Call(f, args) = &self.insts[load as usize].op else {
+            return None;
+        };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.f32"
+            || args.len() != 6 || self.int_k(args[5]) != Some((32, 4))
+        {
+            return None;
+        }
+        self.root_srv_slot(args[1])
+    }
+
+    /// The register of an annotated, statically indexed singleton root SRV.
+    fn root_srv_slot(&self, handle: V) -> Option<u8> {
+        let call = |val: V, want: &str| -> Option<&[V]> {
+            let V::Inst(a) = val else { return None };
+            let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
+                return None;
+            };
+            (self.funcs[*cf as usize].name == want).then_some(&cargs[..])
+        };
+        let annotated = call(handle, "dx.op.annotateHandle")?;
+        let made = call(*annotated.get(1)?, "dx.op.createHandleFromBinding")?;
+        let V::Const(bind) = *made.get(1)? else {
+            return None;
+        };
+        let Const::Aggregate(fields) = &self.consts[bind as usize].1 else {
+            return None;
+        };
+        let field = |n: usize| match self.consts[*fields.get(n)? as usize].1 {
+            Const::Int(x) => Some(x as u64 & 0xffff_ffff),
+            _ => None,
+        };
+        let slot = field(0)?;
+        if field(1)? != slot || field(2)? != u64::from(ROOT_CBV_SPACE) || field(3)? != 0
+            || self.int_k(*made.get(2)?) != Some((32, slot))
+        {
+            return None;
+        }
+        u8::try_from(slot).ok()
+    }
+
+    /// Upper bound on an unsigned 32-bit integer value (`u32::MAX` if unknown).
+    fn max_u32_bound(&self, v: V, depth: u32) -> u32 {
+        if self.int_bits(self.type_of(v)) != Some(32) {
+            return u32::MAX;
+        }
+        if let Some((_, k)) = self.int_k(v) {
+            return k as u32;
+        }
+        if depth == 0 {
+            return u32::MAX;
+        }
+        if self.host_table_slot(v) == Some(SLOT_SHIFTS) {
+            // A ray-tracing structure uses the sentinel instead of a byte bias.
+            return super::super::shader::SHIFT_STRUCTURE.max(12);
+        }
+        let V::Inst(i) = v else {
+            return u32::MAX;
+        };
+        match &self.insts[i as usize].op {
+            Op::Bin(Bin::Add | Bin::Or, x, y) => self
+                .max_u32_bound(*x, depth - 1)
+                .saturating_add(self.max_u32_bound(*y, depth - 1)),
+            Op::Bin(Bin::And, x, y) => {
+                self.max_u32_bound(*x, depth - 1).min(self.max_u32_bound(*y, depth - 1))
+            }
+            Op::Bin(Bin::LShr, x, s) => {
+                if let Some((_, sh)) = self.int_k(*s)
+                    && sh < 32
+                {
+                    self.max_u32_bound(*x, depth - 1) >> (sh as u32)
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Bin(Bin::Shl, x, s) => {
+                if let Some((_, sh)) = self.int_k(*s)
+                    && sh < 32
+                {
+                    let mx = self.max_u32_bound(*x, depth - 1);
+                    if mx <= (u32::MAX >> (sh as u32)) {
+                        mx << (sh as u32)
+                    } else {
+                        u32::MAX
+                    }
+                } else {
+                    u32::MAX
+                }
+            }
+            Op::Cast(Cast::ZExt, x) => match self.int_bits(self.type_of(*x)) {
+                Some(b) if b < 32 => (1u32 << b) - 1,
+                _ => u32::MAX,
+            },
+            Op::Select(cond, t, f) => {
+                let is_in_heap_offset = |c: V, arm: V| -> bool {
+                    let V::Inst(ci) = c else { return false };
+                    let Op::Cmp(pred::NE, lhs, rhs) = self.insts[ci as usize].op else {
+                        return false;
+                    };
+                    let flag = if self.int_k(rhs) == Some((32, 0)) {
+                        lhs
+                    } else if self.int_k(lhs) == Some((32, 0)) {
+                        rhs
+                    } else {
+                        return false;
+                    };
+                    let V::Inst(fi) = flag else { return false };
+                    let Op::Bin(Bin::LShr, entry, top) = self.insts[fi as usize].op else {
+                        return false;
+                    };
+                    if self.int_k(top) != Some((32, 31))
+                        || self.host_table_slot(entry) != Some(SLOT_TABLES)
+                    {
+                        return false;
+                    }
+                    let V::Inst(ai) = arm else { return false };
+                    matches!(
+                        self.insts[ai as usize].op,
+                        Op::Bin(Bin::Shl, e2, sh) if e2 == entry && self.int_k(sh) == Some((32, 4))
+                    )
+                };
+                if is_in_heap_offset(*cond, *t) {
+                    (CONSTANTS_REACH as u32).max(self.max_u32_bound(*f, depth - 1))
+                } else {
+                    self.max_u32_bound(*t, depth - 1)
+                        .max(self.max_u32_bound(*f, depth - 1))
+                }
+            }
+            Op::Call(f, args)
+                if args.len() == 3
+                    && self.funcs[*f as usize].name == "dx.op.binary.i32"
+                    && self.int_k(args[0]) == Some((32, 40)) =>
+            {
+                self.max_u32_bound(args[1], depth - 1)
+                    .min(self.max_u32_bound(args[2], depth - 1))
+            }
+            _ => u32::MAX,
+        }
+    }
+
 
     /// What kind of instruction `i` is for merging.
     fn class(&self, effects: &[Effect], i: u32) -> Effect {
@@ -3645,6 +3817,24 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn umin_preserves_unknown_and_overflowing_addresses() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let x = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let limit = s.m.i32(0xffff);
+        let masked = s.m.bin(b, Bin::And, x, limit);
+        let hi = s.m.i32(u32::MAX - 1);
+        let overflowing = s.m.bin(b, Bin::Add, masked, hi);
+        for (lhs, rhs, expected) in [(masked, limit, Some(masked)), (limit, masked, Some(masked)),
+                                    (x, limit, None), (overflowing, limit, None)] {
+            let V::Inst(i) = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[lhs, rhs])
+                else { unreachable!() };
+            assert_eq!(s.m.simplify(i, &mut false), expected);
+        }
+    }
 
     #[derive(Debug, Clone, PartialEq, Eq, Hash)]
     enum RefKey {
