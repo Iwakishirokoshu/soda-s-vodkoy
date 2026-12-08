@@ -2514,6 +2514,7 @@ mod gpu {
             half_views: l.half_views,
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
+            direct_constants: l.direct_constants,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
         };

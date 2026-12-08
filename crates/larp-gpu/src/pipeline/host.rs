@@ -1790,6 +1790,7 @@ mod direct_tests {
                 translated: translated(host),
                 quad: OnceLock::new(),
                 lists: translated(lists),
+                cull: false,
             })
         };
         let user_data = |dwords: u32| {
