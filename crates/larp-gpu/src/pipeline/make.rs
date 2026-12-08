@@ -2675,6 +2675,7 @@ mod tests {
             translated: OnceLock::new(),
             quad: OnceLock::new(),
             cull: false,
+            lists: OnceLock::new(),
         });
         Arc::new(Pending::new(vec![shader], None))
     }
