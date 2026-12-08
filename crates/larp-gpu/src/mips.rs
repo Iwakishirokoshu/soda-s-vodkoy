@@ -227,7 +227,7 @@
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
 use std::sync::{Arc, Mutex};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -533,26 +533,63 @@ pub(crate) enum Op {
 // SAFETY: D3D12 resources are free-threaded.
 unsafe impl Send for Op {}
 
-static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
-static HAS_OPS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+struct PendingOps<T> {
+    ops: Mutex<Vec<T>>,
+    has_ops: AtomicBool,
+}
 
-fn queue(ops: impl IntoIterator<Item = Op>) {
-    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    let before = g.len();
-    g.extend(ops);
-    if g.len() > before {
-        HAS_OPS.store(true, std::sync::atomic::Ordering::Release);
+impl<T> PendingOps<T> {
+    const fn new() -> Self {
+        Self { ops: Mutex::new(Vec::new()), has_ops: AtomicBool::new(false) }
+    }
+
+    /// Register any change to the handle and append its operations under the same lock as the drain.
+    fn publish(&self, ops: impl IntoIterator<Item = T>, register: impl FnOnce()) {
+        let mut queued = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        register();
+        queued.extend(ops);
+        if !queued.is_empty() {
+            self.has_ops.store(true, Release);
+        }
+    }
+
+    fn take(&self) -> Vec<T> {
+        if !self.has_ops.load(Acquire) {
+            return Vec::new();
+        }
+        let mut queued = self.ops.lock().unwrap_or_else(|e| e.into_inner());
+        self.has_ops.store(false, Release);
+        std::mem::take(&mut *queued)
     }
 }
 
+static OPS: PendingOps<Op> = PendingOps::new();
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
-    if !HAS_OPS.load(std::sync::atomic::Ordering::Acquire) {
-        return Vec::new();
+    OPS.take()
+}
+
+#[cfg(test)]
+mod pending_ops_tests {
+    use super::PendingOps;
+
+    #[test]
+    fn registered_batches_are_visible_on_the_first_drain_after_idle() {
+        let pending = PendingOps::new();
+        let mut registered = Vec::new();
+        assert!(pending.take().is_empty());
+
+        pending.publish([1, 2], || registered.push(1));
+        assert_eq!(pending.take(), [1, 2]);
+        assert!(pending.take().is_empty());
+
+        pending.publish([3], || registered.push(2));
+        pending.publish([4, 5], || registered.push(3));
+        assert_eq!(pending.take(), [3, 4, 5]);
+        assert_eq!(registered, [1, 2, 3]);
+        assert!(pending.take().is_empty());
     }
-    let mut g = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    HAS_OPS.store(false, std::sync::atomic::Ordering::Release);
-    std::mem::take(&mut *g)
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1147,7 +1184,7 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            queue([upload]);
+            OPS.publish([upload], || {});
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1570,9 +1607,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-    crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
-    queued.extend(ops);
+    OPS.publish(ops, || crate::texevents::handle_shows(handle, r.key, first, shape, hosted));
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2081,9 +2116,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
-            crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
-            queued.extend(ops);
+            OPS.publish(ops, || crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone()));
         }
         handle
     });
