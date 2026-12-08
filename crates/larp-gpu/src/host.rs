@@ -2590,6 +2590,29 @@ pub(crate) fn frame_thread() {
     }
 }
 
+/// What a thread of the title's calls when it first records a list
+/// (`larp-hle`'s placement: binds it to the host's better cores, apart from
+/// the title's other threads).
+static ON_RECORDING_THREAD: OnceLock<fn()> = OnceLock::new();
+
+/// Sets what a thread calls when it first records a list.
+pub fn on_recording_thread(start: fn()) {
+    let _ = ON_RECORDING_THREAD.set(start);
+}
+
+/// Called by a thread that resets a list: the first time on each thread it
+/// tells [`on_recording_thread`]'s.
+pub(crate) fn recording_thread() {
+    thread_local! {
+        static TOLD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+    if !TOLD.with(|t| t.replace(true))
+        && let Some(start) = ON_RECORDING_THREAD.get()
+    {
+        start();
+    }
+}
+
 /// Ends the run on a host GPU failure: what failed, the removal reason and
 /// the debug layer's first error, if any (`LARP_D3D12_DEBUG=1` names
 /// the command, on a D3D12 that has the layer).
