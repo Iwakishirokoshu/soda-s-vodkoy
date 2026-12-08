@@ -25,7 +25,7 @@ fn title(len: usize, byte: u8) -> Vec<AtomicU8> {
 fn queue(feed: &mut Feed, title: &[AtomicU8], from: usize, to: usize, made: Option<Made>) -> Result<Owed, Want> {
     let start = title.as_ptr() as usize;
     let mut made = made;
-    feed.queue(start, start + from, start + to, &mut made).map(|owed| owed.expect("no check in a test"))
+    feed.queue(start, start + title.len(), start + from, start + to, &mut made).map(|owed| owed.expect("no check in a test"))
 }
 
 /// What a drained copy would send, read as plain memory: only the drain
@@ -341,7 +341,7 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
         feed.drain(&unfinished, Vec::new(), 0);
         // Under the one lock, beside the feed: what each place must hold at
         // least, the title's bytes when it was queued.
-        let locked = Mutex::new((feed, Vec::<Vec<u8>>::new()));
+        let locked = Mutex::new((feed, Vec::<(u64, usize, Vec<u8>)>::new()));
         let (writing, late) = (AtomicUsize::new(THREADS), AtomicUsize::new(0));
         let mut over = false;
         let mut card = vec![0u8; BYTES];
@@ -366,7 +366,8 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                         let mut held = locked.lock().unwrap();
                         let (feed, least) = &mut *held;
                         let owed = queue(feed, title, from, to, None).ok().unwrap();
-                        least.push(title[from..to].iter().map(|b| b.load(SeqCst)).collect());
+                        let seq = feed.queued.last().unwrap().seq;
+                        least.push((seq, from, title[from..to].iter().map(|b| b.load(SeqCst)).collect()));
                         let taking = unfinished.begin(feed, owed);
                         drop(held);
                         match random(8) {
@@ -397,14 +398,17 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
                 let (feed, least) = &mut *held;
                 let queued = feed.drain(&unfinished, Vec::new(), 0);
                 let least = std::mem::take(least);
-                let mut waiting = least.iter();
+                let mut waiting = least.iter().peekable();
                 for q in &queued {
-                    // Announcements that touch can share one copy, in their order.
-                    let least: Vec<u8> = waiting.by_ref().take(q.pieces as usize).flatten().copied().collect();
-                    places += q.pieces as usize;
                     let bytes = sent(&upload, q);
-                    assert_eq!(bytes.len(), least.len());
-                    assert!(bytes.iter().zip(&least).all(|(b, l)| b >= l), "a write announced before its place is missing");
+                    // A padded or gap-filled copy can hold several announcements and
+                    // additional bytes. Check each announcement at its title address.
+                    while let Some((_, from, minimum)) = waiting.next_if(|(seq, _, _)| *seq == q.seq) {
+                        let offset = from.checked_sub(q.at as usize).unwrap();
+                        let actual = &bytes[offset..offset + minimum.len()];
+                        assert!(actual.iter().zip(minimum).all(|(b, l)| b >= l), "a write announced before its place is missing");
+                        places += 1;
+                    }
                     card[q.at as usize..][..bytes.len()].copy_from_slice(&bytes);
                 }
                 assert!(waiting.next().is_none());
@@ -417,4 +421,23 @@ fn overlapping_announcements_with_late_takers_all_arrive() {
         let now: Vec<u8> = title.iter().map(|b| b.load(SeqCst)).collect();
         assert!(card == now, "the copies in the queue's order are not the title's bytes");
     }
+}
+
+#[test]
+fn padded_copy_and_gap_survive_draining_and_a_change_of_ownership() {
+    let mut feed = Feed::new();
+    let unfinished = Unfinished::new();
+    let title: Vec<_> = (0..128).map(AtomicU8::new).collect();
+    let (made, upload) = fake::arena();
+    queue(&mut feed, &title, 0, 20, Some(made)).ok().unwrap().take();
+    queue(&mut feed, &title, 64, 96, None).ok().unwrap().take();
+    let queued = feed.drain(&unfinished, Vec::new(), 0);
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].pieces, 3);
+    let at = title.as_ptr() as usize;
+    let kept = trim_sent_copies(queued, at, &[(at + 24, at + 72)]);
+    assert_eq!(kept.len(), 2);
+    assert_eq!(sent(&upload, &kept[0]), (0..24).collect::<Vec<_>>());
+    assert_eq!(sent(&upload, &kept[1]), (72..96).collect::<Vec<_>>());
+    assert_eq!(kept[0].seq, kept[1].seq);
 }
