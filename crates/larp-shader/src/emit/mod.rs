@@ -238,6 +238,7 @@ pub fn w32_barrier_opt() -> bool {
 ///   which half has a lane (where every lane has one).
 ///   64 one read for one place of a buffer the program cannot change,
 ///   over the blocks above it.
+///   128 remove dead-when-false masked selects (Wave32 hosts only).
 ///
 /// Part of the translation: the shader cache keys on it (`larp-gpu`'s
 /// does).

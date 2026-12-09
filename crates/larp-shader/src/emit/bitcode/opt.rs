@@ -70,9 +70,11 @@ pub const FIRST: u32 = 32;
 /// (`LARP_W32_BARRIER_OPT`): drops covered adjacent barriers, read-after-read
 /// TGSM-only `barrier(9)` between LDS loads, and dead trailing TGSM-only
 /// `barrier(9)` before `Term::Ret`.
-pub const BARRIERS: u32 = 128;
+pub const BARRIERS: u32 = 256;
+/// Remove dead-when-false masked selects on validated Wave32 hosts.
+pub const MASKED_SELECT: u32 = 128;
 /// The passes over the module.
-pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED;
+pub const MODULE: u32 = DEAD | FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT;
 /// Every pass.
 pub const ALL: u32 = MODULE | FIRST;
 
@@ -655,19 +657,21 @@ impl BarrierState {
 impl Module {
     /// Runs the clean-up passes named in `passes` ([`ALL`]: every one).
     pub(crate) fn optimise(&mut self, passes: u32) {
-        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BARRIERS | DEAD) != 0)
+        let effects = (passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | BARRIERS | DEAD) != 0)
             .then(|| self.effects());
         let mut dead_clean = false;
-        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | BARRIERS) != 0 {
+        if passes & (FOLD | REUSE | FACTS | LOADS | FIXED | MASKED_SELECT | BARRIERS) != 0 {
             let effects = effects.as_deref().expect("effects computed");
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
             for _ in 0..4 {
                 let mut changed = self.merge(passes, effects);
+                if passes & MASKED_SELECT != 0 {
+                    changed |= self.elide_masked_selects();
+                }
                 let mut reached = None;
                 if passes & FOLD != 0 {
-                    changed |= self.elide_masked_selects();
                     changed |= self.split_i64_pair_eq();
                     let pruned = self.prune();
                     changed |= pruned;
@@ -4453,23 +4457,49 @@ mod tests {
                 .count()
         };
 
-        assert_eq!(run_case(FOLD | DEAD, 0), 1, "3-step chain must drop 2 inner masked selects");
-        assert_eq!(run_case(FOLD | DEAD, 1), 1, "conjunction sub-condition c2 = c & p must drop inner select");
-        assert_eq!(run_case(FOLD | DEAD, 2), 2, "boolean and(c, cmp(s1)) is not a poison barrier and must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 3), 2, "DerivCoarseX (quad cross-lane) must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 4), 2, "Phi across blocks must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 5), 2, "WaveReadLaneFirst must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 6), 2, "rawBufferLoad address must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 7), 2, "false-arm escape must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 8), 2, "integer UDiv must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 9), 2, "dynamic shift must preserve inner select");
-        assert_eq!(run_case(FOLD | DEAD, 10), 2, "FpToSi must preserve inner select");
+        let p = FOLD | MASKED_SELECT | DEAD;
+        assert_eq!(run_case(p, 0), 1, "3-step chain must drop 2 inner masked selects");
+        assert_eq!(run_case(p, 1), 1, "conjunction sub-condition c2 = c & p must drop inner select");
+        assert_eq!(run_case(p, 2), 2, "boolean and(c, cmp(s1)) is not a poison barrier and must preserve inner select");
+        assert_eq!(run_case(p, 3), 2, "DerivCoarseX (quad cross-lane) must preserve inner select");
+        assert_eq!(run_case(p, 4), 2, "Phi across blocks must preserve inner select");
+        assert_eq!(run_case(p, 5), 2, "WaveReadLaneFirst must preserve inner select");
+        assert_eq!(run_case(p, 6), 2, "rawBufferLoad address must preserve inner select");
+        assert_eq!(run_case(p, 7), 2, "false-arm escape must preserve inner select");
+        assert_eq!(run_case(p, 8), 2, "integer UDiv must preserve inner select");
+        assert_eq!(run_case(p, 9), 2, "dynamic shift must preserve inner select");
+        assert_eq!(run_case(p, 10), 2, "FpToSi must preserve inner select");
         assert_eq!(
-            run_case(FOLD | DEAD, 11),
+            run_case(p, 11),
             2,
             "stronger inner select(c & p, x, old1) under weaker outer select(c, inner, old2) must be preserved"
         );
-        assert_eq!(run_case(DEAD, 0), 3, "optimise without FOLD must leave masked selects untouched");
+        assert_eq!(run_case(FOLD | DEAD, 0), 3, "optimise without MASKED_SELECT must leave masked selects untouched");
+        assert_eq!(run_case(DEAD, 0), 3, "optimise without MASKED_SELECT/FOLD must leave masked selects untouched");
+    }
+
+    #[test]
+    fn masked_select_gate_disables_pass_on_wave64_hosts() {
+        use crate::emit::lower::TEST_HOST_WAVE32;
+        use crate::emit::shader::effective_module_passes;
+
+        let prev = TEST_HOST_WAVE32.replace(Some(false));
+        let wave64_passes = effective_module_passes(MODULE);
+        assert_eq!(
+            wave64_passes & MASKED_SELECT,
+            0,
+            "Wave64 host must mask out MASKED_SELECT until Wave64 runtime A/B is verified"
+        );
+        assert_eq!(wave64_passes, MODULE & !MASKED_SELECT);
+
+        TEST_HOST_WAVE32.set(Some(true));
+        let wave32_passes = effective_module_passes(MODULE);
+        assert_ne!(
+            wave32_passes & MASKED_SELECT,
+            0,
+            "Wave32 host must keep MASKED_SELECT enabled"
+        );
+        TEST_HOST_WAVE32.set(prev);
     }
 
     #[test]
