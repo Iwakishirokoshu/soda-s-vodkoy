@@ -428,7 +428,7 @@
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Rendergröße bei DLSS/FSR relativ zur Ausgabe: Qualität 0,667, Ausgewogen 0,58, Leistung 0,5, Ultra-Leistung 0,333.",
         "setting.upscaler_mode.label": "Upscaler-Modus",
-        "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: FSR-eigenes RCAS, NVIDIA Image Scaling bei DLSS, keine beim Titel-Upscaler.",
+        "setting.upscaler_sharpening.about": "Schärfung des hochskalierten Bildes: FSR-eigenes RCAS, NVIDIA Image Scaling / RCAS / CAS bei DLSS, keine beim Titel-Upscaler.",
         "setting.upscaler_sharpening.label": "Upscaler-Schärfung",
         "setting.vehicle_hd_count.about": "Gleichzeitige Fahrzeuge in hoher Detailstufe.",
         "setting.vehicle_hd_count.label": "HD-Fahrzeuge",

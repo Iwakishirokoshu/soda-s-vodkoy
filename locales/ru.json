@@ -422,7 +422,7 @@
     "setting.upscaler.label": "Апскейлер",
     "setting.upscaler_mode.about": "Масштаб рендера для DLSS, FSR или DittoSR: натив 1.0 (только сглаживание), ультра кач. 0.77, качество 0.667, баланс 0.58, производ. 0.5, ультра произв. 0.333.",
     "setting.upscaler_mode.label": "Режим апскейлера",
-    "setting.upscaler_sharpening.about": "Резкость после апскейла: встроенная RCAS для FSR, NVIDIA Image Scaling для DLSS, выкл для родного апскейлера. У DittoSR задаётся в dittosr.ini.",
+    "setting.upscaler_sharpening.about": "Резкость после апскейла: встроенная RCAS для FSR, NVIDIA Image Scaling / RCAS / CAS для DLSS, выкл для родного апскейлера. У DittoSR задаётся в dittosr.ini.",
     "setting.upscaler_sharpening.label": "Резкость апскейлера",
     "setting.vehicle_hd_count.about": "Количество машин в высокой детализации одновременно.",
     "setting.vehicle_hd_count.label": "Кол-во HD-машин",

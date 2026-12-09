@@ -424,7 +424,7 @@
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Escala de renderização com DLSS/FSR: qualidade 0,667; balanceado 0,58; desempenho 0,5; ultra desempenho 0,333.",
         "setting.upscaler_mode.label": "Modo do upscaler",
-        "setting.upscaler_sharpening.about": "Nitidez após upscaling: RCAS no FSR, NVIDIA Image Scaling no DLSS e nenhuma no upscaler do jogo.",
+        "setting.upscaler_sharpening.about": "Nitidez após upscaling: RCAS no FSR, NVIDIA Image Scaling / RCAS / CAS no DLSS e nenhuma no upscaler do jogo.",
         "setting.upscaler_sharpening.label": "Nitidez do upscaler",
         "setting.vehicle_hd_count.about": "Veículos em alta definição ao mesmo tempo.",
         "setting.vehicle_hd_count.label": "Veículos em alta definição",

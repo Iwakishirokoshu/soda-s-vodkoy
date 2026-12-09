@@ -426,7 +426,7 @@
         "setting.upscaler.label": "Escalador",
         "setting.upscaler_mode.about": "Con DLSS, FSR o DittoSR, cada dimensión se calcula como un porcentaje de la de salida y se redondea al múltiplo de 16 píxeles más cercano. Nativo 100 % (solo antialiasing), ultra calidad 77 %, calidad 66,7 %, equilibrado 58 %, rendimiento 50 % y rendimiento ultra 33,3 %.",
         "setting.upscaler_mode.label": "Modo del escalador",
-        "setting.upscaler_sharpening.about": "FSR usa su propio ajuste de nitidez y DLSS usa NVIDIA Image Scaling. En DittoSR, ajusta sharpness en dittosr.ini. El escalador del juego no aplica nitidez. Con un escalador externo, el ajuste de nitidez del juego queda desactivado.",
+        "setting.upscaler_sharpening.about": "FSR usa su propio ajuste de nitidez y DLSS usa NVIDIA Image Scaling / RCAS / CAS. En DittoSR, ajusta sharpness en dittosr.ini. El escalador del juego no aplica nitidez. Con un escalador externo, el ajuste de nitidez del juego queda desactivado.",
         "setting.upscaler_sharpening.label": "Nitidez del escalador",
         "setting.vehicle_hd_count.about": "Vehículos en alto detalle a la vez.",
         "setting.vehicle_hd_count.label": "Vehículos en alto detalle",

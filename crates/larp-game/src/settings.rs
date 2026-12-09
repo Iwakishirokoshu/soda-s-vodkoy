@@ -39,6 +39,8 @@ pub enum Target {
     /// The upscaled picture's sharpening (`larp_gpu::sharpen`): 0 off
     /// to 1.
     Sharpening,
+    /// Filter applied to DLSS output.
+    Sharpener,
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
@@ -78,6 +80,7 @@ impl Target {
             Target::Upscaler => Some("DLSS where the card has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
+            Target::Sharpener => Some("nis"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
@@ -101,6 +104,7 @@ impl Target {
             | Target::Reflex
             | Target::Upscaler
             | Target::Sharpening
+            | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
             | Target::RayReconstruction
@@ -342,7 +346,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "upscaler_sharpening",
         page: Page::Picture,
         label: "Upscaler sharpening",
-        about: "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        about: "Sharpening of the upscaled picture: FSR's own under FSR, the selected filter under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         target: Target::Sharpening,
         choices: &[
             c("off", 0.0),
@@ -379,6 +383,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
         env: Some("LARP_HUD_SCALE"),
+    },
+    Setting {
+        key: "upscaler_sharpener",
+        page: Page::Picture,
+        label: "DLSS sharpening filter",
+        about: "Choose RCAS, CAS or NVIDIA Image Scaling for DLSS and Ray Reconstruction. Set the amount with Upscaler sharpening.",
+        target: Target::Sharpener,
+        choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "ray_reconstruction",

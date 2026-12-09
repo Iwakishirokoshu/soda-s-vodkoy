@@ -428,7 +428,7 @@
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Échelle de rendu avec DLSS/FSR : qualité 0,667, équilibré 0,58, performance 0,5, ultra perf. 0,333.",
         "setting.upscaler_mode.label": "Mode upscaler",
-        "setting.upscaler_sharpening.about": "Netteté de l'image mise à l'échelle : RCAS pour FSR, NVIDIA Image Scaling pour DLSS, aucune pour l'upscaler du jeu.",
+        "setting.upscaler_sharpening.about": "Netteté de l'image mise à l'échelle : RCAS pour FSR, NVIDIA Image Scaling / RCAS / CAS pour DLSS, aucune pour l'upscaler du jeu.",
         "setting.upscaler_sharpening.label": "Netteté upscaler",
         "setting.vehicle_hd_count.about": "Véhicules en haute définition simultanément.",
         "setting.vehicle_hd_count.label": "Véhicules HD",

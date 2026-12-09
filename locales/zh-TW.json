@@ -427,7 +427,7 @@
         "setting.upscaler.label": "超解析度",
         "setting.upscaler_mode.about": "開啟 DLSS/FSR 時的算圖比例：品質 0.667、平衡 0.58、效能 0.5、超級效能 0.333（依 16 像素對齊）。",
         "setting.upscaler_mode.label": "超分模式",
-        "setting.upscaler_sharpening.about": "超分畫面的銳化：FSR 使用內建 RCAS，DLSS 使用 NVIDIA Image Scaling，遊戲內建超分下不啟用。",
+        "setting.upscaler_sharpening.about": "超分畫面的銳化：FSR 使用內建 RCAS，DLSS 使用 NVIDIA Image Scaling / RCAS / CAS，遊戲內建超分下不啟用。",
         "setting.upscaler_sharpening.label": "超分銳化",
         "setting.vehicle_hd_count.about": "同時維持高精度模型的載具數量。",
         "setting.vehicle_hd_count.label": "高精度載具數",

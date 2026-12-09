@@ -424,7 +424,7 @@
         "setting.upscaler.label": "Skaler obrazu",
         "setting.upscaler_mode.about": "Rozmiar renderowania, gdy skaluje DLSS, FSR lub DittoSR, każdy bok jako część boku wyjścia: natywna 1 (samo wygładzanie krawędzi), ultra jakość 0,77, jakość 0,667, zrównoważony 0,58, wydajność 0,5, ultra wydajność 0,333, zaokrąglone do najbliższej wielokrotności 16 pikseli.",
         "setting.upscaler_mode.label": "Tryb skalera",
-        "setting.upscaler_sharpening.about": "Wyostrzanie przeskalowanego obrazu: własne wyostrzanie FSR przy FSR, NVIDIA Image Scaling przy DLSS, brak przy własnym skalerze gry. DittoSR wyostrza według własnego pliku dittosr.ini (sharpness). Własne wyostrzanie gry nigdy nie działa razem ze skalerem.",
+        "setting.upscaler_sharpening.about": "Wyostrzanie przeskalowanego obrazu: własne wyostrzanie FSR przy FSR, NVIDIA Image Scaling / RCAS / CAS przy DLSS, brak przy własnym skalerze gry. DittoSR wyostrza według własnego pliku dittosr.ini (sharpness). Własne wyostrzanie gry nigdy nie działa razem ze skalerem.",
         "setting.upscaler_sharpening.label": "Wyostrzanie skalera",
         "setting.vehicle_hd_count.about": "Liczba pojazdów jednocześnie w wysokiej szczegółowości.",
         "setting.vehicle_hd_count.label": "Pojazdy HD",

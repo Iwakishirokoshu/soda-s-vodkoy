@@ -425,7 +425,7 @@
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Render size while DLSS, FSR or DittoSR upscales, each side as a part of the output's: native 1 (anti-aliasing alone), ultra quality 0.77, quality 0.667, balanced 0.58, performance 0.5, ultra performance 0.333, to the nearest multiple of 16 pixels.",
         "setting.upscaler_mode.label": "Upscaler mode",
-        "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling's under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
+        "setting.upscaler_sharpening.about": "Sharpening of the upscaled picture: FSR's own under FSR, NVIDIA Image Scaling / RCAS / CAS under DLSS, none with the title's own upscaler. DittoSR sharpens by its own dittosr.ini (sharpness). The title's own sharpening never runs with an upscaler.",
         "setting.upscaler_sharpening.label": "Upscaler sharpening",
         "setting.vehicle_hd_count.about": "Vehicles in high detail at once.",
         "setting.vehicle_hd_count.label": "High-detail vehicles",

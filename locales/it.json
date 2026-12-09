@@ -423,7 +423,7 @@
         "setting.upscaler.label": "Upscaler",
         "setting.upscaler_mode.about": "Dimensione di rendering mentre DLSS, FSR o DittoSR fanno l'upscaling, ogni lato come frazione di quello dell'uscita: nativo 1 (solo anti-aliasing), ultra qualità 0,77, qualità 0,667, bilanciato 0,58, prestazioni 0,5, ultra prestazioni 0,333, al multiplo di 16 pixel più vicino.",
         "setting.upscaler_mode.label": "Modalità upscaler",
-        "setting.upscaler_sharpening.about": "Nitidezza dell'immagine upscalata: quella di FSR con FSR, NVIDIA Image Scaling con DLSS, nessuna con l'upscaler del gioco. DittoSR rende nitido con il proprio dittosr.ini (sharpness). La nitidezza del gioco non viene mai eseguita con un upscaler.",
+        "setting.upscaler_sharpening.about": "Nitidezza dell'immagine upscalata: quella di FSR con FSR, NVIDIA Image Scaling / RCAS / CAS con DLSS, nessuna con l'upscaler del gioco. DittoSR rende nitido con il proprio dittosr.ini (sharpness). La nitidezza del gioco non viene mai eseguita con un upscaler.",
         "setting.upscaler_sharpening.label": "Nitidezza dell'upscaler",
         "setting.vehicle_hd_count.about": "Veicoli ad alto dettaglio contemporaneamente.",
         "setting.vehicle_hd_count.label": "Veicoli ad alto dettaglio",
