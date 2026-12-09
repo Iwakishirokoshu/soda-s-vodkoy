@@ -5091,10 +5091,185 @@ mod scatter_range_tests {
         // Inverted range -> rejected.
         assert_eq!(checked_scatter_range(5, 4), None);
     }
+
+    #[test]
+    fn scatter_pair_rolls_back_buf_on_cmd_alloc_failure() {
+        use super::{LeasePool, SCATTER_MAX_IDLE_BUF_BYTES, SCATTER_MAX_IDLE_BUFS, acquire_scatter_pair};
+
+        let bufs: std::sync::Mutex<LeasePool<u32>> =
+            std::sync::Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES));
+        let mut allocs = 0u32;
+        let completed = 10u64;
+
+        // Fault-inject repeated `acquire_cmd` failures without advancing `completed`.
+        for _ in 0..8 {
+            let pair: Option<(u32, u32)> = acquire_scatter_pair(
+                || {
+                    bufs.lock().unwrap().take_best_idle(completed, |_, cap| cap >= 256 * 1024).or_else(|| {
+                        allocs += 1;
+                        Some(allocs)
+                    })
+                },
+                || None,
+                |buf| bufs.lock().unwrap().put(buf, 0, 256 * 1024, completed),
+            );
+            assert!(pair.is_none());
+        }
+        // Only a single buffer was ever allocated and rolled back as immediately reusable (`until == 0`).
+        assert_eq!(allocs, 1);
+        {
+            let guard = bufs.lock().unwrap();
+            assert_eq!(guard.entries.len(), 1);
+            assert_eq!(guard.entries[0].until, 0);
+        }
+
+        // Once command acquisition succeeds, the rolled-back buffer is reused immediately.
+        let pair = acquire_scatter_pair(
+            || bufs.lock().unwrap().take_best_idle(completed, |_, cap| cap >= 256 * 1024),
+            || Some(99u32),
+            |buf| bufs.lock().unwrap().put(buf, 0, 256 * 1024, completed),
+        );
+        assert_eq!(pair, Some((1, 99)));
+        assert_eq!(allocs, 1);
+    }
+
+    #[test]
+    fn scatter_pools_trim_idle_entries_after_burst_back_to_budget() {
+        use super::{LeasePool, SCATTER_MAX_IDLE_BUF_BYTES, SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_CMDS};
+
+        let mut bufs: LeasePool<u32> = LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES);
+        let mut cmds: LeasePool<u32> = LeasePool::new(SCATTER_MAX_IDLE_CMDS, u64::MAX);
+
+        // Burst: 8 in-flight 2 MiB buffers (16 MiB total) and 8 in-flight command lists at fence 1..=8.
+        for i in 1u32..=8 {
+            let until = u64::from(i);
+            bufs.put(i, until, 2 * 1024 * 1024, 0);
+            cmds.put(i, until, 0, 0);
+        }
+        // While still in flight (`completed == 0`), nothing is dropped.
+        assert_eq!(bufs.entries.len(), 8);
+        assert_eq!(cmds.entries.len(), 8);
+
+        // Keep one entry in flight (`until = 20`) while the burst (`1..=8`) drains (`completed = 10`).
+        bufs.put(99, 20, 2 * 1024 * 1024, 0);
+        cmds.put(99, 20, 0, 0);
+
+        // Steady-state small workload (256 KiB) after burst completes.
+        let completed = 10u64;
+        for step in 11u64..=14 {
+            let b = bufs.take_best_idle(completed, |_, cap| cap >= 256 * 1024).unwrap_or(100 + step as u32);
+            let c = cmds.take_best_idle(completed, |_, _| true).unwrap_or(100 + step as u32);
+            bufs.put(b, step, 256 * 1024, step);
+            cmds.put(c, step, 0, step);
+        }
+
+        let idle_bufs: Vec<_> = bufs.entries.iter().filter(|e| e.until <= 14).collect();
+        let idle_buf_bytes: u64 = idle_bufs.iter().map(|e| e.bytes).sum();
+        let idle_cmds = cmds.entries.iter().filter(|e| e.until <= 14).count();
+
+        assert!(idle_bufs.len() <= SCATTER_MAX_IDLE_BUFS);
+        assert!(idle_buf_bytes <= SCATTER_MAX_IDLE_BUF_BYTES);
+        assert!(idle_cmds <= SCATTER_MAX_IDLE_CMDS);
+        // The in-flight entry (`until == 20`) must still be preserved in both pools.
+        assert!(bufs.entries.iter().any(|e| e.item == 99 && e.until == 20));
+        assert!(cmds.entries.iter().any(|e| e.item == 99 && e.until == 20));
+    }
+}
+
+const SCATTER_MAX_IDLE_BUFS: usize = 4;
+const SCATTER_MAX_IDLE_BUF_BYTES: u64 = 4 * 1024 * 1024;
+const SCATTER_MAX_IDLE_CMDS: usize = 4;
+
+struct LeaseEntry<T> {
+    item: T,
+    until: u64,
+    bytes: u64,
+}
+
+/// Bounded fence-tracked pool for scatter upload buffers and compute command
+/// lists. Entries are removed while leased and only returned with a fence
+/// value after GPU submission/signal succeeds (or `until = 0` on rollback),
+/// preventing unsignaled leases from stranding resources. Excess completed
+/// entries are evicted largest-first so transient bursts do not stay resident.
+struct LeasePool<T> {
+    entries: Vec<LeaseEntry<T>>,
+    max_idle_count: usize,
+    max_idle_bytes: u64,
+}
+
+impl<T> LeasePool<T> {
+    fn new(max_idle_count: usize, max_idle_bytes: u64) -> Self {
+        Self { entries: Vec::new(), max_idle_count, max_idle_bytes }
+    }
+
+    /// Takes the smallest completed (`until <= completed`) entry matching
+    /// `pred`, then trims any remaining completed entries to the idle budget.
+    fn take_best_idle(&mut self, completed: u64, mut pred: impl FnMut(&T, u64) -> bool) -> Option<T> {
+        let best = self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.until <= completed && pred(&e.item, e.bytes))
+            .min_by_key(|(_, e)| e.bytes)
+            .map(|(i, _)| i);
+        let item = best.map(|i| self.entries.swap_remove(i).item);
+        self.trim_idle(completed);
+        item
+    }
+
+    /// Returns an entry to the pool with fence value `until` (`0` for
+    /// immediate reuse on pre-submit rollback) and trims excess completed
+    /// entries to the idle count and byte budget.
+    fn put(&mut self, item: T, until: u64, bytes: u64, completed: u64) {
+        self.entries.push(LeaseEntry { item, until, bytes });
+        self.trim_idle(completed);
+    }
+
+    fn trim_idle(&mut self, completed: u64) {
+        loop {
+            let mut idle_count = 0usize;
+            let mut idle_bytes = 0u64;
+            let mut evict_idx: Option<(usize, u64)> = None;
+            for (i, e) in self.entries.iter().enumerate() {
+                if e.until <= completed {
+                    idle_count += 1;
+                    idle_bytes = idle_bytes.saturating_add(e.bytes);
+                    if evict_idx.is_none_or(|(_, max_b)| e.bytes > max_b) {
+                        evict_idx = Some((i, e.bytes));
+                    }
+                }
+            }
+            if idle_count <= self.max_idle_count && idle_bytes <= self.max_idle_bytes {
+                break;
+            }
+            if let Some((i, _)) = evict_idx {
+                self.entries.swap_remove(i);
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+/// Acquires a buffer and command list pair; if command-list acquisition fails,
+/// immediately rolls back the buffer lease so it is never stranded behind an
+/// unsignaled fence value.
+fn acquire_scatter_pair<B, C>(
+    take_buf: impl FnOnce() -> Option<B>,
+    take_cmd: impl FnOnce() -> Option<C>,
+    rollback_buf: impl FnOnce(B),
+) -> Option<(B, C)> {
+    let buf = take_buf()?;
+    match take_cmd() {
+        Some(cmd) => Some((buf, cmd)),
+        None => {
+            rollback_buf(buf);
+            None
+        }
+    }
 }
 
 struct ScatterBuf {
-    until: u64,
     _buffer: ID3D12Resource,
     gpu_va: u64,
     data: usize,
@@ -5104,7 +5279,6 @@ struct ScatterBuf {
 struct ScatterCmd {
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
-    until: u64,
 }
 // SAFETY: D3D12 command allocators and command lists are Send; accessed under `HeapScatter::cmds`.
 unsafe impl Send for ScatterCmd {}
@@ -5112,8 +5286,8 @@ unsafe impl Send for ScatterCmd {}
 struct HeapScatter {
     root: ID3D12RootSignature,
     pso: ID3D12PipelineState,
-    bufs: Mutex<Vec<ScatterBuf>>,
-    cmds: Mutex<Vec<ScatterCmd>>,
+    bufs: Mutex<LeasePool<ScatterBuf>>,
+    cmds: Mutex<LeasePool<ScatterCmd>>,
 }
 
 static HEAP_SCATTER: OnceLock<Option<HeapScatter>> = OnceLock::new();
@@ -5175,8 +5349,8 @@ impl HeapScatter {
                 Ok(Self {
                     root,
                     pso,
-                    bufs: Mutex::new(Vec::new()),
-                    cmds: Mutex::new(Vec::new()),
+                    bufs: Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_BUFS, SCATTER_MAX_IDLE_BUF_BYTES)),
+                    cmds: Mutex::new(LeasePool::new(SCATTER_MAX_IDLE_CMDS, u64::MAX)),
                 })
             }
         })();
@@ -5195,54 +5369,58 @@ impl HeapScatter {
     fn acquire_cmd(&self, host: &Host) -> Option<ScatterCmd> {
         // SAFETY: plain fence completion query.
         let completed = unsafe { host.scatter_fence.GetCompletedValue() };
-        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(pos) = cmds.iter().position(|c| c.until <= completed) {
-            let cmd = cmds.swap_remove(pos);
-            drop(cmds);
-            // SAFETY: fence reached `cmd.until`; allocator and list are idle.
+        let reused = {
+            let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+            cmds.take_best_idle(completed, |_, _| true)
+        };
+        if let Some(cmd) = reused {
+            // SAFETY: fence reached `cmd`'s fence value; allocator and list are idle.
             unsafe {
                 if cmd.alloc.Reset().is_ok() && cmd.list.Reset(&cmd.alloc, None).is_ok() {
                     return Some(cmd);
                 }
             }
-        } else {
-            drop(cmds);
         }
         // SAFETY: create a fresh COMPUTE allocator + command list for `scatter_queue`.
         unsafe {
             let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
             let list: ID3D12GraphicsCommandList =
                 host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).ok()?;
-            Some(ScatterCmd { alloc, list, until: 0 })
+            Some(ScatterCmd { alloc, list })
         }
     }
 
-    fn release_cmd(&self, mut cmd: ScatterCmd, until: u64) {
-        cmd.until = until;
-        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
-        cmds.push(cmd);
-    }
-
-    fn acquire(&self, host: &Host, scatter_val: u64, need_bytes: u64) -> Option<(u64, *mut u8)> {
+    fn release_cmd(&self, host: &Host, cmd: ScatterCmd, until: u64) {
         // SAFETY: plain fence completion query.
         let completed = unsafe { host.scatter_fence.GetCompletedValue() };
-        let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(buf) = bufs.iter_mut().find(|b| b.until <= completed && b.cap_bytes >= need_bytes) {
-            buf.until = scatter_val;
-            return Some((buf.gpu_va, buf.data as *mut u8));
+        let mut cmds = self.cmds.lock().unwrap_or_else(|e| e.into_inner());
+        cmds.put(cmd, until, 0, completed);
+    }
+
+    fn acquire_buf(&self, host: &Host, need_bytes: u64) -> Option<ScatterBuf> {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let reused = {
+            let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
+            bufs.take_best_idle(completed, |_, cap| cap >= need_bytes)
+        };
+        if let Some(buf) = reused {
+            return Some(buf);
         }
-        if bufs.len() >= 8 {
-            bufs.retain(|b| b.until > completed || b.cap_bytes >= need_bytes);
-        }
-        drop(bufs);
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
         let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
         // SAFETY: a live upload buffer.
         let gpu_va = unsafe { buffer.GetGPUVirtualAddress() };
+        Some(ScatterBuf { _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap })
+    }
+
+    fn release_buf(&self, host: &Host, buf: ScatterBuf, until: u64) {
+        // SAFETY: plain fence completion query.
+        let completed = unsafe { host.scatter_fence.GetCompletedValue() };
+        let cap = buf.cap_bytes;
         let mut bufs = self.bufs.lock().unwrap_or_else(|e| e.into_inner());
-        bufs.push(ScatterBuf { until: scatter_val, _buffer: buffer, gpu_va, data: data as usize, cap_bytes: cap });
-        Some((gpu_va, data))
+        bufs.put(buf, until, cap, completed);
     }
 }
 
@@ -9408,13 +9586,19 @@ impl Host {
             return true;
         }
         let need_bytes = (all_entries.len() * std::mem::size_of::<ScatterEntry>()) as u64;
-        // Called under the submission lock: reserve the exact fence value this
-        // dispatch will signal on `scatter_queue` so `ScatterBuf` recycles on
-        // `scatter_fence` completion (~0.2 ms) instead of waiting behind GRAPHICS.
-        let next_scatter_val = self.scatter_sent.load(Ordering::Acquire) + 1;
-        let Some((entries_gpu_va, entries_ptr)) = scatter.acquire(self, next_scatter_val, need_bytes) else {
+        // Acquire both the upload buffer and compute command list before
+        // committing any fence lease. If `acquire_cmd` fails, `buf` is rolled
+        // back with `until = 0` so it is never stranded behind an unsignaled
+        // fence value.
+        let Some((buf, cmd)) = acquire_scatter_pair(
+            || scatter.acquire_buf(self, need_bytes),
+            || scatter.acquire_cmd(self),
+            |buf| scatter.release_buf(self, buf, 0),
+        ) else {
             return false;
         };
+        let entries_gpu_va = buf.gpu_va;
+        let entries_ptr = buf.data as *mut u8;
         // SAFETY: `entries_ptr` is mapped upload memory of at least `need_bytes` bytes.
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -9424,9 +9608,6 @@ impl Host {
             );
         }
         let t2 = std::time::Instant::now();
-        let Some(cmd) = scatter.acquire_cmd(self) else {
-            return false;
-        };
         let list = &cmd.list;
         // SAFETY: live fed-heap card buffer.
         let dst_gpu_va = unsafe { dst.GetGPUVirtualAddress() };
@@ -9487,7 +9668,8 @@ impl Host {
             Ok(v) => v,
             Err(e) => fail(format_args!("heap scatter could not be sent on the scatter compute queue ({e})")),
         };
-        scatter.release_cmd(cmd, scatter_val);
+        scatter.release_buf(self, buf, scatter_val);
+        scatter.release_cmd(self, cmd, scatter_val);
         COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
