@@ -2266,7 +2266,8 @@ pub(crate) fn held_texture(address: usize) -> Option<Held> {
     }
     let all = textures();
     let this = address as This;
-    (all.contains(&address) && object::add_ref_alive(this)).then_some(Held(this))
+    // Construct the RAII reference only after AddRef succeeds.
+    (all.contains(&address) && object::add_ref_alive(this)).then(|| Held(this))
 }
 
 /// A title texture's host copy and twin, made now if this is its first use,
