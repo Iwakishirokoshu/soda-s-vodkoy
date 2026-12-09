@@ -112,7 +112,12 @@ fn shot(
         ));
     }
     let host = crate::host::host().ok_or("no device")?;
-    let [to, back] = barriers::around(tex, [0; 6], layout, barriers::ACCESS_COPY_SOURCE);
+    let [mut to, mut back] = barriers::around(tex, [0; 6], layout, barriers::ACCESS_COPY_SOURCE);
+    // Preserve a read-compatible title layout. Keep the ordering scopes for NGX's writes.
+    if copy_compatible(layout) {
+        to.layout = [layout; 2];
+        back.layout = [layout; 2];
+    }
     barriers::record_textures(&list.list, &[to]);
     let read = crate::capture::read_back(&host.device, &list.list, tex);
     barriers::record_textures(&list.list, &[back]);
@@ -129,6 +134,9 @@ fn shot(
         bpp,
     })
 }
+fn copy_compatible(layout: u32) -> bool {
+    matches!(layout, 0 | 1 | 7 | 18 | 19 | 22)
+}
 fn source(list: &HostList, title: This, state: u32) -> Result<(ID3D12Resource, u32), String> {
     let (t, _) = crate::resource::host_side(title).ok_or("title texture missing")?;
     let layout = if let Some(rest) = t.rest() {
@@ -137,11 +145,12 @@ fn source(list: &HostList, title: This, state: u32) -> Result<(ID3D12Resource, u
         list.layout_now(&t)
             .ok_or("could not resolve layout of subresource zero")?
     };
-    let allowed = if state == 8 {
-        matches!(layout, 0 | 3 | 18 | 20)
-    } else {
-        matches!(layout, 0 | 1 | 6 | 18 | 19 | 21)
-    };
+    let allowed = copy_compatible(layout)
+        || if state == 8 {
+            matches!(layout, 0 | 3 | 18 | 20)
+        } else {
+            matches!(layout, 0 | 1 | 6 | 18 | 19 | 21)
+        };
     if !allowed {
         return Err(format!("ambiguous title layout {layout} for state {state}"));
     }
@@ -398,6 +407,14 @@ fn preview(path: &Path, img: &Pixels) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn generic_read_output_can_be_copied_without_a_layout_change() {
+        assert!(copy_compatible(D3D12_BARRIER_LAYOUT_GENERIC_READ.0 as u32));
+        assert!(!copy_compatible(
+            D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS.0 as u32
+        ));
+        assert!(!copy_compatible(D3D12_BARRIER_LAYOUT_UNDEFINED.0 as u32));
+    }
     #[test]
     fn packed_and_half_preserve_hdr() {
         assert_eq!(uf(0x3c00, 10), 1.);
