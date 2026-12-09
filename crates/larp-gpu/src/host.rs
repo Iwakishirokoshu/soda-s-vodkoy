@@ -14826,7 +14826,11 @@ impl HostList {
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
         if crate::rr::horizon::active() || crate::rr::horizon::pending() {
-            let retained=self.deferred().horizon.first().map(|im|im.clip.clone());
+            let retained={
+                let deferred=self.deferred();
+                for image in &deferred.horizon { image.submitted(self.id(),crate::host::started() as u64); }
+                deferred.horizon.first().map(|im|im.clip.clone())
+            };
             crate::rr::horizon::submit(self,retained);
         }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();

@@ -19,7 +19,33 @@ const SPAN: Duration = Duration::from_secs(2);
 const MIB: u64 = 1 << 20;
 static LIVE: AtomicBool = AtomicBool::new(false);
 static CLIP: Mutex<Option<Arc<Clip>>> = Mutex::new(None);
-static BYTES: AtomicU64 = AtomicU64::new(0);
+// Independent GPU readback pools. Disk backlog holds ordinary RAM, never a GPU reservation.
+static STAGE_BYTES: AtomicU64 = AtomicU64::new(0);
+static RR_BYTES: AtomicU64 = AtomicU64::new(0);
+static DISK_BYTES: AtomicU64 = AtomicU64::new(0);
+const BUCKET_MS: u64 = 50;
+const BUCKETS: usize = (SPAN.as_millis() as u64 / BUCKET_MS) as usize;
+struct Budget([[u64; 2]; BUCKETS]);
+impl Default for Budget {
+    fn default() -> Self {
+        Self([[0; 2]; BUCKETS])
+    }
+}
+impl Budget {
+    fn admit(&mut self, time: Duration, stage: bool, bytes: u64) -> bool {
+        let bucket = (time.as_millis() / BUCKET_MS as u128) as usize;
+        let Some(row) = self.0.get_mut(bucket) else {
+            return false;
+        };
+        let used = &mut row[usize::from(stage)];
+        let limit = if stage { 512 * MIB } else { 256 * MIB };
+        if bytes > limit.saturating_sub(*used) {
+            return false;
+        }
+        *used += bytes;
+        true
+    }
+}
 static SEQ: AtomicU64 = AtomicU64::new(1);
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -29,7 +55,7 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| std::env::var_os("LARP_RR_CAPTURE_DIR").is_some())
 }
 pub(crate) fn pending() -> bool {
-    BYTES.load(Relaxed) != 0
+    STAGE_BYTES.load(Relaxed) != 0 || RR_BYTES.load(Relaxed) != 0
 }
 pub(crate) fn active() -> bool {
     LIVE.load(Acquire)
@@ -64,18 +90,17 @@ fn band(w: u32, h: u32) -> D3D12_BOX {
         back: 1,
     }
 }
-struct Lease(u64);
+struct Lease(u64, &'static AtomicU64);
 impl Lease {
-    fn take(n: u64, cap: u64) -> Option<Self> {
-        BYTES
-            .fetch_update(AcqRel, Relaxed, |b| b.checked_add(n).filter(|v| *v <= cap))
+    fn take(pool: &'static AtomicU64, n: u64, cap: u64) -> Option<Self> {
+        pool.fetch_update(AcqRel, Relaxed, |b| b.checked_add(n).filter(|v| *v <= cap))
             .ok()
-            .map(|_| Self(n))
+            .map(|_| Self(n, pool))
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
-        BYTES.fetch_sub(self.0, Release);
+        self.1.fetch_sub(self.0, Release);
     }
 }
 pub(crate) struct Clip {
@@ -83,23 +108,27 @@ pub(crate) struct Clip {
     start: Instant,
     log: Mutex<BufWriter<File>>,
     selected: Mutex<HashMap<(u64, u32), Vec<usize>>>,
-    binds: Mutex<HashMap<(u64, u64), (usize, u64)>>,
-    reserved: AtomicU64,
+    binds: Mutex<HashMap<(u64, u64), (usize, u64, bool, &'static str)>>,
+    budget: Mutex<Budget>,
+    index: Mutex<BufWriter<File>>,
     saved: AtomicU64,
     miss: AtomicU64,
     events: AtomicU64,
 }
 impl Clip {
     fn note(&self, s: std::fmt::Arguments<'_>) {
+        self.note_at(frame(), s)
+    }
+    fn note_at(&self, window: u64, s: std::fmt::Arguments<'_>) {
         let mut l = lock(&self.log);
         let i = self.events.fetch_add(1, Relaxed);
-        if i < 240000 {
+        {
             let _ = writeln!(
                 l,
                 "{}\t{}\t{}\t{}",
                 i,
                 self.start.elapsed().as_micros(),
-                frame(),
+                window,
                 s
             );
         }
@@ -189,25 +218,34 @@ impl Clip {
         };
         let pitch = (w as u64 * bpp as u64).next_multiple_of(256);
         let n = pitch * u64::from(area.bottom - area.top);
-        let Some(lease) = Lease::take(
-            n,
-            if role == "stage" {
-                224 * MIB
-            } else {
-                384 * MIB
-            },
-        ) else {
-            self.skip("inflight byte limit");
+        let f = frame();
+        let elapsed = self.start.elapsed();
+        let stage = role == "stage";
+        let id = SEQ.fetch_add(1, Relaxed);
+        let name = format!("f{f:06}-l{}-e{id}-{role}", list.id());
+        let lost = |why: &str| {
+            self.miss.fetch_add(1, Relaxed);
+            self.note_at(
+                f,
+                format_args!(
+                    "skip\t{name} list={} dispatch={d} phase={} resource={:p} reason={why}",
+                    list.id(),
+                    phase(),
+                    tex.as_raw()
+                ),
+            );
+        };
+        let (pool, cap) = if stage {
+            (&STAGE_BYTES, 1024 * MIB)
+        } else {
+            (&RR_BYTES, 768 * MIB)
+        };
+        let Some(lease) = Lease::take(pool, n, cap) else {
+            lost("GPU readback pool full");
             return;
         };
-        if self
-            .reserved
-            .fetch_update(Relaxed, Relaxed, |v| {
-                v.checked_add(n).filter(|v| *v <= 6 * 1024 * MIB)
-            })
-            .is_err()
-        {
-            self.skip("clip byte limit");
+        if !lock(&self.budget).admit(elapsed, stage, n) {
+            lost("time slice exhausted or capture ended");
             return;
         }
         let Some(host) = crate::host::host() else {
@@ -223,21 +261,28 @@ impl Clip {
         let read = crate::capture::read_back_region(&host.device, &list.list, tex, 0, Some(area));
         barriers::record_textures(&list.list, &[back]);
         let Some((buf, fp)) = read else {
-            self.skip("readback allocation failed");
+            lost("readback allocation failed");
             return;
         };
         list.keep(tex);
         list.keep(&buf);
-        let id = SEQ.fetch_add(1, Relaxed);
-        let f = frame();
-        let name = format!("f{f:06}-l{}-e{id}-{role}", list.id());
-        self.note(format_args!("copy\t{name} dispatch={d} phase={} resource={:p} layout={layout} format={fmt} size={w}x{h} roi=0,{},{}x{}",phase(),tex.as_raw(),rect.top,w,rect.bottom-rect.top));
+        self.note_at(f,format_args!("copy\t{name} dispatch={d} phase={} resource={:p} layout={layout} format={fmt} size={w}x{h} roi=0,{},{}x{}",phase(),tex.as_raw(),rect.top,w,rect.bottom-rect.top));
         list.push_horizon(Image {
             clip: self.clone(),
             buf,
             pitch: fp.Footprint.RowPitch as usize,
             offset: fp.Offset as usize,
             lease,
+            meta: format!(
+                "{f}\t{}\t{}\t{id}\t{role}\t{d}\t{}\t{:p}\t{fmt}\t{w}x{h}\t{}..{}\t{}",
+                elapsed.as_micros(),
+                list.id(),
+                phase(),
+                tex.as_raw(),
+                rect.top,
+                rect.bottom,
+                name
+            ),
             name,
             fmt,
             bpp,
@@ -275,7 +320,7 @@ fn collect_logs(c: &Clip, at: Vec<(PathBuf, u64)>) {
                 out,
                 "Source byte offsets: excerpt starts {from}, hotkey {start}, end {end}"
             )?;
-            io::copy(&mut f.take((end - from).min(4 * MIB)), &mut out)?;
+            io::copy(&mut f.take(end - from), &mut out)?;
             Ok(())
         })();
         if let Err(e) = result {
@@ -286,10 +331,11 @@ fn collect_logs(c: &Clip, at: Vec<(PathBuf, u64)>) {
 impl Drop for Clip {
     fn drop(&mut self) {
         let _ = lock(&self.log).flush();
+        let _ = lock(&self.index).flush();
         let _ = fs::write(
             self.dir.join("summary.txt"),
             format!(
-                "images_saved={} skips={} logged_events={} event_limit=240000\nWall clock recording is two seconds. Counts and filenames refer to CPU recording windows, not generated frames. Join copies by event/list to submission. Missing images must not be interpreted as clean pixels. Raw files are little-endian packed native DXGI, full width, ROI in timeline.tsv. PPM is a tonemapped overview of the native RR input.\n",
+                "images_saved={} skips={} logged_events={} event_limit=none; frames.tsv contains fence-completed images and write results\nWall clock recording is two seconds. Counts and filenames refer to CPU recording windows, not generated frames. Join copies by event/list to submission. Missing images must not be interpreted as clean pixels. Raw files are little-endian packed native DXGI, full width, ROI in timeline.tsv. PPM is a tonemapped overview of the native RR input.\n",
                 self.saved.load(Relaxed),
                 self.miss.load(Relaxed),
                 self.events.load(Relaxed)
@@ -316,14 +362,24 @@ pub(crate) fn arm() {
         tracing::warn!("horizon capture directory unavailable: {:?}", dir);
         return;
     };
+    let index=File::create(dir.join("frames.tsv")).and_then(|f|{
+        let mut w=BufWriter::new(f);
+        writeln!(w,"record_window\trecord_us\tlist\tcopy_id\trole\trr_dispatch_or_0\tphase\tresource\tformat\tsize\troi_y\tstem\tstatus")?;
+        Ok(w)
+    });
+    let Ok(index) = index else {
+        tracing::warn!("horizon capture index unavailable: {:?}", dir);
+        return;
+    };
     let offsets = log_positions();
     let clip = Arc::new(Clip {
         dir,
         start: Instant::now(),
-        log: Mutex::new(BufWriter::new(f)),
+        log: Mutex::new(BufWriter::with_capacity(1024 * 1024, f)),
         selected: Default::default(),
         binds: Default::default(),
-        reserved: 0.into(),
+        budget: Default::default(),
+        index: Mutex::new(index),
         saved: 0.into(),
         miss: 0.into(),
         events: 0.into(),
@@ -394,15 +450,12 @@ pub(crate) fn submit(l: &HostList, retained: Option<Arc<Clip>>) {
 }
 pub(crate) fn bind(l: &HostList, p: &HostPipeline, targets: &[usize], compute: bool) {
     if let Some(c) = current() {
-        // Reserve the tail of the timeline for copies, RR dispatches and submits.
-        if c.events.load(Relaxed) >= 100_000 {
-            return;
-        }
         let key = p.pso.as_raw() as usize;
         let tg = targets
             .iter()
             .fold(0u64, |acc, &v| acc.rotate_left(9) ^ v as u64);
-        if lock(&c.binds).insert((frame(), l.id()), (key, tg)) == Some((key, tg)) {
+        let signature = (key, tg, compute, phase());
+        if lock(&c.binds).insert((frame(), l.id()), signature) == Some(signature) {
             return;
         }
         let host_targets = targets
@@ -471,6 +524,7 @@ pub(crate) struct Image {
     pitch: usize,
     offset: usize,
     lease: Lease,
+    meta: String,
     name: String,
     fmt: i32,
     bpp: usize,
@@ -486,11 +540,12 @@ struct Job {
     raw: Vec<u8>,
     ppm: Vec<u8>,
     _lease: Lease,
+    meta: String,
 }
 fn writer() -> Option<&'static SyncSender<Job>> {
     static TX: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
     TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(96);
+        let (tx, rx) = mpsc::sync_channel::<Job>(4096);
         std::thread::Builder::new()
             .name("horizon disk".into())
             .spawn(move || {
@@ -502,6 +557,11 @@ fn writer() -> Option<&'static SyncSender<Job>> {
                         }
                         Ok(())
                     })();
+                    let status = match &result {
+                        Ok(()) => "saved".to_string(),
+                        Err(e) => format!("write failed {e}"),
+                    };
+                    let _ = writeln!(lock(&j.clip.index), "{}\t{status}", j.meta);
                     if let Err(e) = result {
                         j.clip.skip(&format!("write failed {e}"))
                     } else {
@@ -515,6 +575,16 @@ fn writer() -> Option<&'static SyncSender<Job>> {
     .as_ref()
 }
 impl Image {
+    fn failed(&self, why: &str) {
+        let _ = writeln!(lock(&self.clip.index), "{}\t{why}", self.meta);
+        self.clip.skip(&format!("{} {why}", self.name));
+    }
+    pub(crate) fn submitted(&self, list: u64, submission: u64) {
+        self.clip.note(format_args!(
+            "submit-copy\t{} list={list} host_submission_counter={submission}",
+            self.name
+        ));
+    }
     pub(crate) fn landed(self) {
         let rows = if self.overview {
             self.h
@@ -524,16 +594,22 @@ impl Image {
         let row = self.w as usize * self.bpp;
         let end = self.offset + (rows - 1) * self.pitch + row;
         if row > self.pitch || end as u64 > unsafe { self.buf.GetDesc() }.Width {
-            self.clip.skip("readback bounds");
+            self.failed("readback bounds");
             return;
         }
+        let approx = (row * (self.bottom - self.top) as usize) as u64
+            + if self.overview { 512 * 1024 } else { 0 };
+        let Some(cpu_lease) = Lease::take(&DISK_BYTES, approx, 8 * 1024 * MIB) else {
+            self.failed("disk RAM queue full");
+            return;
+        };
         let mut ptr = std::ptr::null_mut();
         let range = D3D12_RANGE {
             Begin: self.offset,
             End: end,
         };
         if unsafe { self.buf.Map(0, Some(&range), Some(&mut ptr)) }.is_err() || ptr.is_null() {
-            self.clip.skip("map failed");
+            self.failed("map failed");
             return;
         }
         let src = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), end) };
@@ -562,16 +638,26 @@ impl Image {
             }
         }
         unsafe { self.buf.Unmap(0, Some(&D3D12_RANGE::default())) };
+        drop(self.buf);
+        drop(self.lease);
         let c = self.clip.clone();
         let j = Job {
             clip: self.clip,
             name: self.name,
             raw,
             ppm,
-            _lease: self.lease,
+            _lease: cpu_lease,
+            meta: self.meta,
         };
-        if writer().is_none_or(|tx| tx.try_send(j).is_err()) {
-            c.skip("disk backlog");
+        let dropped = match writer() {
+            Some(tx) => tx.try_send(j).err().map(|e| match e {
+                mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
+            }),
+            None => Some(j),
+        };
+        if let Some(j) = dropped {
+            let _ = writeln!(lock(&c.index), "{}\tdisk backlog", j.meta);
+            c.skip(&format!("{} disk backlog", j.name));
         }
     }
 }
@@ -591,6 +677,18 @@ mod tests {
         let b = band(1920, 1088);
         assert!(b.top < 521 && b.bottom > 750);
         assert_eq!((b.left, b.right), (0, 1920));
+    }
+    #[test]
+    fn budget_survives_two_seconds_of_overload() {
+        let mut b = Budget::default();
+        for t in (0..2000).step_by(50) {
+            let at = Duration::from_millis(t);
+            assert!(b.admit(at, true, 512 * MIB));
+            assert!(!b.admit(at, true, 1));
+            assert!(b.admit(at, false, 256 * MIB));
+            assert!(!b.admit(at, false, 1));
+        }
+        assert!(!b.admit(SPAN, true, 1));
     }
     #[test]
     fn routes_pass_names() {
