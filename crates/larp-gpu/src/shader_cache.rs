@@ -46,14 +46,15 @@ struct ShaderModes {
     wave32: bool,
     w32_barriers: bool,
     float_bits: u32,
+    nvidia: bool,
     native_fp16: bool,
     passes: u32,
 }
 
 /// What identifies this translator: the BLAKE3 of its sources
 /// (`larp_shader::sources`: the rules by hash are not among them, each
-/// program's key takes its own, [`cached`]), of this file (the entries' encoding), of
-/// the package version, and of the translation settings it runs with (the loop limit, the view heap's null slot and the
+/// program's key takes its own, [`cached`]), of this file (the entries' encoding),
+/// and of the translation settings it runs with (the loop limit, the view heap's null slot and the
 /// end of the title's slots there, the clean-up passes, and every
 /// `LARP_` switch a translation reads, `larp_shader::SWITCHES`).
 fn build_hash_with(
@@ -68,7 +69,6 @@ fn build_hash_with(
         hash.update(&(source.len() as u64).to_le_bytes());
         hash.update(source.as_bytes());
     }
-    hash.update(env!("CARGO_PKG_VERSION").as_bytes());
     hash.update(&limit.to_le_bytes());
     // So are the view heap's null slot (it differs by host GPU) and the
     // null slot that ends the title's slots there (it follows from the
@@ -80,6 +80,7 @@ fn build_hash_with(
     // for them then) and whether Wave32 barrier optimization is active.
     hash.update(&[u8::from(modes.wave32), u8::from(modes.w32_barriers)]);
     hash.update(&modes.float_bits.to_le_bytes());
+    hash.update(&[u8::from(modes.nvidia)]);
     // So are the switches a translation reads: without them here a
     // run with a translator switch set is served the translations an
     // earlier run of the same executable cached with the switch unset.
@@ -116,6 +117,7 @@ fn build() -> &'static [u8; 32] {
                 wave32: larp_shader::emit::host_uses_wave32(),
                 w32_barriers: larp_shader::emit::w32_barrier_opt(),
                 float_bits: larp_shader::emit::host_float_bits(),
+                nvidia: larp_shader::emit::host_nvidia(),
                 native_fp16: larp_shader::emit::native_fp16_enabled(),
                 passes: larp_shader::emit::shader_opt(),
             },
@@ -511,7 +513,7 @@ fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
         (name == "LARP_W32_BARRIER_OPT").then(|| OsString::from("1"))
     };
 
-    let wave64 = ShaderModes { wave32: false, w32_barriers: false, float_bits: 0, native_fp16: false, passes: 0x7f };
+    let wave64 = ShaderModes { wave32: false, w32_barriers: false, float_bits: 0, nvidia: false, native_fp16: false, passes: 0x7f };
     let wave32 = ShaderModes { wave32: true, ..wave64 };
     // Wave64 host: w32_barrier_opt() is effectively false even when LARP_W32_BARRIER_OPT=1,
     // and raw LARP_W32_BARRIER_OPT is not in crate::SWITCHES, so the build key must stay identical.
@@ -530,7 +532,11 @@ fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
         "Wave32 cache key must differ when LARP_W32_BARRIER_OPT is active"
     );
     assert_ne!(w32_off, w64_unset);
-    for mode in [ShaderModes { float_bits: 1, ..wave32 }, ShaderModes { native_fp16: true, ..wave32 }] {
+    for mode in [
+        ShaderModes { float_bits: 1, ..wave32 },
+        ShaderModes { nvidia: true, ..wave32 },
+        ShaderModes { native_fp16: true, ..wave32 },
+    ] {
         assert_ne!(w32_off, build_hash_with(4096, 999_999, 606_782, mode, env_unset));
     }
 }
@@ -579,4 +585,78 @@ fn page_boundary_shader_cache_replays_dispatch() {
     });
     assert_eq!(counts(), (before.0 + 1, before.1 + 1), "warm dispatch must load from disk");
     std::fs::remove_dir_all(dir).expect("remove test shader cache");
+}
+
+#[cfg(test)]
+#[test]
+fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
+    use std::sync::atomic::AtomicUsize;
+
+    let unique = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!("larp-shader-scoped-{}-{unique}", std::process::id()));
+    let cache = Cache::open(&dir).expect("open scoped cache");
+
+    let stub = |tag: u8| -> HostShader {
+        HostShader {
+            stage: HwStage::Cs,
+            dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
+            user_data: Vec::new(),
+            direct_constants: Vec::new(),
+            samplers: Vec::new(),
+            static_samplers: Vec::new(),
+            root_cbvs: Vec::new(),
+            root_srvs: Vec::new(),
+            root_uavs: Vec::new(),
+            root_indexed_views: Vec::new(),
+            half_views: Vec::new(),
+            half_accesses: 0,
+            lds_meetings: [0, 0],
+            constant_reads: Vec::new(),
+            slot_views: Vec::new(),
+        }
+    };
+
+    let build_digest = [0xAAu8; 32];
+    let containers: [&[u8]; 4] = [
+        b"bucket-rayquery",
+        b"bucket-alike",
+        b"bucket-own-bits",
+        b"bucket-plain",
+    ];
+    let base_rules: [[u8; 32]; 4] = [[1u8; 32], [2u8; 32], [3u8; 32], [0u8; 32]];
+
+    let run_pass = |rules: &[[u8; 32]; 4]| -> usize {
+        let misses = AtomicUsize::new(0);
+        for (i, &c) in containers.iter().enumerate() {
+            let tag = i as u8;
+            let got = cached(&cache, "shader.dxil", &build_digest, true, false, &rules[i], c, |_| {
+                misses.fetch_add(1, Ordering::Relaxed);
+                Ok(stub(tag))
+            })
+            .expect("cached lookup");
+            assert_eq!(got.dxil, vec![0x44, 0x58, 0x42, 0x43, tag]);
+        }
+        misses.load(Ordering::Relaxed)
+    };
+
+    // Cold pass: all 4 entries miss.
+    assert_eq!(run_pass(&base_rules), 4);
+    // Warm pass: all 4 hit on disk.
+    assert_eq!(run_pass(&base_rules), 0);
+
+    // Independent change in each scoped bucket invalidates only that 1 entry; 3 remain warm.
+    for bucket in 0..3 {
+        let mut mutated = base_rules;
+        mutated[bucket][0] ^= 0xFF;
+        assert_eq!(run_pass(&mutated), 1, "bucket {bucket} flip must miss exactly 1 entry");
+        // Immediate replay with the mutated rules is 100% warm again.
+        assert_eq!(run_pass(&mutated), 0);
+    }
+
+    // Aux-only edit leaves both `build_digest` and `rules` unchanged: 0 misses.
+    assert_eq!(run_pass(&base_rules), 0);
+    std::fs::remove_dir_all(dir).expect("remove test scoped cache");
 }

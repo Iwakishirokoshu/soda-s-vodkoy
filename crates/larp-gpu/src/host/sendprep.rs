@@ -266,6 +266,10 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 /// atomically under a single `host.submitted` lock hold via `execute_late_locked`.
 pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let n = lists.len();
+    if n == 0 {
+        return;
+    }
+    host.sweep(true);
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let bounds = if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         vec![0, n]
