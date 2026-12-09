@@ -40,7 +40,25 @@ jobs:
     steps:
       - name: Install Radicle CLI
         run: |
-          curl -sSfL https://radicle.dev/install | sh
+          set -euo pipefail
+          # Pinned Radicle release instead of `curl https://radicle.dev/install | sh`:
+          # this job writes the signing key to disk and runs the installed binary,
+          # so the download must be version-pinned and hash-verified before install.
+          # To bump: update RADICLE_VERSION and RADICLE_SHA256 together, using the
+          # .sha256 asset published next to the new tarball under
+          # https://files.radicle.dev/releases/<version>/ and confirming it locally.
+          # sha256sum -c failing aborts the step before anything is extracted.
+          RADICLE_VERSION="1.10.3"
+          RADICLE_SHA256="3d78e3ffc17f9e6eca7fcd3acc439f2252060532eb457cf17f2747fed4cc6751"
+          RADICLE_ARCHIVE="radicle-${RADICLE_VERSION}-x86_64-unknown-linux-musl.tar.xz"
+          RADICLE_URL="https://files.radicle.dev/releases/${RADICLE_VERSION}/${RADICLE_ARCHIVE}"
+          test "$(uname -m)" = "x86_64"
+          tmp="$(mktemp -d)"
+          curl --proto '=https' --fail --tlsv1.2 -sSfL "$RADICLE_URL" -o "$tmp/$RADICLE_ARCHIVE"
+          printf '%s  %s\n' "$RADICLE_SHA256" "$tmp/$RADICLE_ARCHIVE" | sha256sum -c -
+          mkdir -p "$HOME/.radicle"
+          tar -xJf "$tmp/$RADICLE_ARCHIVE" --strip-components=1 -C "$HOME/.radicle"
+          chmod +x "$HOME/.radicle/bin/rad" "$HOME/.radicle/bin/radicle-node" "$HOME/.radicle/bin/git-remote-rad"
           echo "$HOME/.radicle/bin" >> "$GITHUB_PATH"
 
       - name: Cache Radicle storage
