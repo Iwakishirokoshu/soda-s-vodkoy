@@ -9393,30 +9393,74 @@ impl Host {
         Some(clock)
     }
 
+    /// Collects leases and held shadows from every finished entry in `pool`
+    /// (`submission <= finished`) and removes at most one finished list for
+    /// immediate reuse. Draining finished `held` vectors out of `pool` avoids
+    /// pinning retired shadows until their list slot happens to be popped.
+    fn take_finished_small<Le, Li, H>(
+        pool: &mut Vec<(u64, Option<Le>, Li, Vec<H>)>,
+        finished: u64,
+    ) -> (Option<Li>, Vec<Le>, Vec<H>) {
+        let mut dropped_leases = Vec::new();
+        let mut dropped_held = Vec::new();
+        let mut reusable_idx = None;
+        for (i, (n, lease, _, held)) in pool.iter_mut().enumerate() {
+            if *n <= finished {
+                if let Some(l) = lease.take() {
+                    dropped_leases.push(l);
+                }
+                if !held.is_empty() {
+                    dropped_held.append(held);
+                }
+                if reusable_idx.is_none() {
+                    reusable_idx = Some(i);
+                }
+            }
+        }
+        let kept = reusable_idx.map(|i| pool.swap_remove(i).2);
+        (kept, dropped_leases, dropped_held)
+    }
+
+    /// Sums the byte footprint of finished `held` shadows for `larp-reaper`
+    /// budget accounting (`REAPER_BYTE_BUDGET`). Saturates on overflow so an
+    /// oversized batch always takes the over-budget inline drop path outside
+    /// `SMALL_LISTS`.
+    fn held_shadow_bytes<S>(held: &[S], len_of: impl Fn(&S) -> u64) -> usize {
+        held.iter().fold(0usize, |acc, s| {
+            acc.saturating_add(usize::try_from(len_of(s)).unwrap_or(usize::MAX))
+        })
+    }
+
     /// A list for the sends ahead of a submission ([`Host::small_send`]
     /// and the others), open on one of this thread's allocators: one whose
     /// submission has finished, or a new one. [`keep_small`] keeps it once
     /// it is closed and sent.
     fn small_list(&self) -> Option<Small> {
         let finished = FINISHED.load(Ordering::Acquire);
-        let mut released_leases = Vec::new();
-        let kept = {
+        let (kept, mut dropped_leases, dropped_held) = {
             let mut pool = SMALL_LISTS.lock().unwrap_or_else(|e| e.into_inner());
-            // Those whose submission has finished give their allocators back
-            // outside `SMALL_LISTS` (allocator drop resets the allocator).
-            for (_, lease, ..) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
-                if let Some(l) = lease.take() {
-                    released_leases.push(l);
-                }
+            Self::take_finished_small(&mut pool, finished)
+        };
+        if !dropped_held.is_empty() {
+            let held_bytes = Self::held_shadow_bytes(&dropped_held, |s| s.span().1);
+            reap_now(held_bytes, dropped_held);
+        }
+        let Some(list) = (match kept {
+            Some(list) => Some(list),
+            None => self.closed_list(crate::allocators::DIRECT),
+        }) else {
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
             }
-            pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
+            return None;
         };
-        drop(released_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::DIRECT)?,
-        };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, &list)) {
+        let opened = crate::submitzones::host(|| {
+            crate::allocators::open_reusing(crate::allocators::DIRECT, &list, &mut dropped_leases)
+        });
+        if !dropped_leases.is_empty() {
+            reap_now(0, dropped_leases);
+        }
+        match opened {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "submissions: a list sent ahead of one did not open");
@@ -9741,7 +9785,8 @@ impl Host {
         let kept = {
             let mut pool = COPY_LISTS.lock().unwrap_or_else(|e| e.into_inner());
             // Those whose submission has finished give their allocators back
-            // (dropped outside COPY_LISTS so allocator.Reset() does not hold the lock).
+            // (offloaded to `larp-reaper` outside COPY_LISTS so allocator.Reset()
+            // does not stall the submit thread).
             for (_, lease, _) in pool.iter_mut().filter(|(n, ..)| *n <= finished) {
                 if let Some(l) = lease.take() {
                     dropped_leases.push(l);
@@ -9749,12 +9794,22 @@ impl Host {
             }
             pool.iter().position(|(n, ..)| *n <= finished).map(|i| pool.swap_remove(i).2)
         };
-        drop(dropped_leases);
-        let list = match kept {
-            Some(list) => list,
-            None => self.closed_list(crate::allocators::COPY)?,
+        let Some(list) = (match kept {
+            Some(list) => Some(list),
+            None => self.closed_list(crate::allocators::COPY),
+        }) else {
+            if !dropped_leases.is_empty() {
+                reap_now(0, dropped_leases);
+            }
+            return None;
         };
-        match crate::submitzones::host(|| crate::allocators::open(crate::allocators::COPY, &list)) {
+        let opened = crate::submitzones::host(|| {
+            crate::allocators::open_reusing(crate::allocators::COPY, &list, &mut dropped_leases)
+        });
+        if !dropped_leases.is_empty() {
+            reap_now(0, dropped_leases);
+        }
+        match opened {
             Ok(lease) => Some((lease, list)),
             Err(e) => {
                 tracing::warn!(error = %e, "copy queue: no list");
@@ -21909,6 +21964,50 @@ mod fault_address_tests {
         assert!(fault_in(raw, source).ends_with("below its source)"));
         let va = sign_extended_fault(raw).unwrap_or(raw);
         assert_eq!(fault_in(va, source), " (fault at source +0x40000)");
+    }
+
+    #[test]
+    fn take_finished_small_drains_all_finished_leases_and_held_while_reusing_one_list() {
+        let mut pool = vec![
+            (10u64, Some("lease-10"), "list-10", vec!["shadow-10a", "shadow-10b"]),
+            (12u64, Some("lease-12"), "list-12", vec!["shadow-12"]),
+            (15u64, Some("lease-15"), "list-15", vec!["shadow-15"]),
+        ];
+
+        // When nothing has finished yet, pool is untouched.
+        let (kept0, leases0, held0) = Host::take_finished_small(&mut pool, 9);
+        assert_eq!(kept0, None);
+        assert!(leases0.is_empty());
+        assert!(held0.is_empty());
+        assert_eq!(pool.len(), 3);
+
+        let (kept, leases, held) = Host::take_finished_small(&mut pool, 12);
+        assert_eq!(kept, Some("list-10"));
+        assert_eq!(leases, vec!["lease-10", "lease-12"]);
+        assert_eq!(held, vec!["shadow-10a", "shadow-10b", "shadow-12"]);
+
+        // Entry 12 remains in pool for future list reuse, with lease and held already drained.
+        // In-flight entry 15 is untouched.
+        assert_eq!(pool.len(), 2);
+        let e12 = pool.iter().find(|(n, ..)| *n == 12).expect("entry 12 kept for list reuse");
+        assert!(e12.1.is_none());
+        assert!(e12.3.is_empty());
+        let e15 = pool.iter().find(|(n, ..)| *n == 15).expect("in-flight entry 15 untouched");
+        assert_eq!(e15.1, Some("lease-15"));
+        assert_eq!(e15.3, vec!["shadow-15"]);
+    }
+
+    #[test]
+    fn held_shadow_bytes_sums_and_saturates_for_reaper_budget() {
+        assert_eq!(Host::held_shadow_bytes::<u64>(&[], |&b| b), 0);
+        assert_eq!(
+            Host::held_shadow_bytes(&[4096u64, 16 << 20, 8 << 20], |&b| b),
+            4096 + (24 << 20)
+        );
+        assert_eq!(
+            Host::held_shadow_bytes(&[u64::MAX, 16u64], |&b| b),
+            usize::MAX
+        );
     }
 }
 
