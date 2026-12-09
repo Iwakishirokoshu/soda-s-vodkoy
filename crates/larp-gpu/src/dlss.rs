@@ -1876,6 +1876,12 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::snapshot::before(token, list, title_color, title_out, guides.reactive.as_ref(),
                         render, upscale, pre_exposure, jitter, usable_hit)
                 });
+                let clip=crate::rr::horizon::current();
+                if let Some(c)=&clip {
+                    c.rr_info(list,dispatch,render,upscale,jitter,pre_exposure,frame_ms,usable_hit,wtv);
+                    c.title(list,title_color,0x40,render,"rr-input",dispatch);
+                    if let Some(mask)=guides.reactive.as_ref(){c.plane(list,mask,render,6,"reactive",dispatch);}
+                }
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -1903,6 +1909,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     rr_feature.history.evaluated(dispatch, result);
                     (result, rr_reset)
                 };
+                if let Some(c)=clip {
+                    c.evaluation(list,dispatch,rr_reset,succeeded(result));
+                    if succeeded(result){c.title(list,title_out,8,upscale,"rr-output",dispatch);}
+                }
                 if let Some(snapshot) = snapshot {
                     if succeeded(result) {
                         snapshot.after(list, rr_reset);

@@ -7,8 +7,14 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 pub(crate) mod snapshot;
+pub mod horizon;
 /// Called on both possible foreground windows (title-owned or host presenter).
 pub fn snapshot_key(message: u32, wparam: usize, lparam: isize) -> bool {
+    if message == 0x0100 && wparam == 0xdb && ((lparam >> 16) & 255) == 0x1a
+        && unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 } {
+        if lparam & (1 << 30) == 0 {horizon::arm();}
+        return true;
+    }
     if message != 0x0100 || wparam != 0x76 || lparam & (1 << 30) != 0 { return false; }
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
     if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_SHIFT.0)) < 0 } {

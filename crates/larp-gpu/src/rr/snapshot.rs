@@ -75,7 +75,7 @@ pub(crate) struct Recorded {
     reset: bool,
 }
 
-fn size_of_pixel(f: i32) -> Option<usize> {
+pub(super) fn size_of_pixel(f: i32) -> Option<usize> {
     match f {
         1 | 2 => Some(16),
         9 | 10 => Some(8),
@@ -134,10 +134,10 @@ fn shot(
         bpp,
     })
 }
-fn copy_compatible(layout: u32) -> bool {
+pub(super) fn copy_compatible(layout: u32) -> bool {
     matches!(layout, 0 | 1 | 7 | 18 | 19 | 22)
 }
-fn source(list: &HostList, title: This, state: u32) -> Result<(ID3D12Resource, u32), String> {
+pub(super) fn source(list: &HostList, title: This, state: u32) -> Result<(ID3D12Resource, u32), String> {
     let (t, _) = crate::resource::host_side(title).ok_or("title texture missing")?;
     let layout = if let Some(rest) = t.rest() {
         barriers::state_layout(if state & !rest == 0 { rest } else { state })
@@ -337,7 +337,7 @@ fn uf(n: u32, m: u32) -> f32 {
         _ => f32::from_bits(((e + 112) << 23) | (f << (23 - m))),
     }
 }
-fn rgb(p: &[u8], f: i32) -> [f32; 3] {
+pub(super) fn rgb(p: &[u8], f: i32) -> [f32; 3] {
     match f {
         1 | 2 => {
             std::array::from_fn(|i| f32::from_le_bytes(p[i * 4..i * 4 + 4].try_into().unwrap()))
@@ -359,7 +359,7 @@ fn rgb(p: &[u8], f: i32) -> [f32; 3] {
         _ => unreachable!(),
     }
 }
-fn display(x: f32) -> u8 {
+pub(super) fn display(x: f32) -> u8 {
     if x == f32::INFINITY {
         return 255;
     }

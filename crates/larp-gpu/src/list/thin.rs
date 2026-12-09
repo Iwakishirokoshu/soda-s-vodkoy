@@ -144,7 +144,7 @@ impl Front {
         self.recording = Some(recording);
         self.closed = false;
         self.submitted = false;
-        self.track_phases = crate::cardzones::on();
+        self.track_phases = crate::cardzones::on() || crate::rr::horizon::active();
         self.put(RESET, &[pipeline as u64]);
     }
 
@@ -353,7 +353,7 @@ impl Recording {
             };
             // (A global table is read under [`reading`], at each draw.)
             let run = |words: &[u64]| translate(back, words, &self.abandoned);
-            let closed = if crate::cardzones::on() { phases.replay(&chunk, run) } else { run(&chunk) };
+            let closed = if crate::cardzones::on() || phases.first.is_some() || !phases.changes.is_empty() { phases.replay(&chunk, run) } else { run(&chunk) };
             let mut inner = held(&self.inner);
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);

@@ -1144,6 +1144,15 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         for (_, at, twin, sub) in read.twins.iter().filter(|t| t.0) {
             list.twin_in(&read.copies[*at], twin, *sub);
         }
+        if crate::rr::horizon::active() {
+            for (i,(b,&(at,_))) in read.textures.iter().zip(&read.says).enumerate() {
+                if matches!(b.layout[0],2|3|20) && matches!(b.layout[1],1|6|18|19|21)
+                    && b.flags==0 && !b.sync.contains(&0x80000000) && (b.sub[0]==0 || b.sub==WHOLE)
+                    && !read.textures[i+1..].iter().any(|next|next.resource==b.resource) {
+                    crate::rr::horizon::stage(list,&read.copies[at].texture,b.layout[0],b.layout[1]);
+                }
+            }
+        }
         // (The list holds the textures from here: `HostList::stated`.)
         read.textures.clear();
         read.copies.clear();

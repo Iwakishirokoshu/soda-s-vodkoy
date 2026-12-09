@@ -1337,6 +1337,7 @@ extern "system" fn present(
     // Diagnostics: the pass recorder's frame, triggers and saves.
     #[cfg(feature = "diagnostics")]
     crate::passrec::presented(frame);
+    crate::rr::horizon::present(frame);
     if let Some(hook) = ON_PRESENT.get() {
         hook();
     }

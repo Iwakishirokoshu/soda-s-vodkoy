@@ -130,6 +130,8 @@ pub(crate) fn times() -> bool {
 
 /// Whether lists take timestamps at all in this run.
 #[inline(always)]
+pub fn scope_needed() -> bool { on() || crate::rr::horizon::enabled() }
+
 pub fn on() -> bool {
     larp_tracy::ON || times()
 }

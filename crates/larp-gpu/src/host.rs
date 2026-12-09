@@ -5552,6 +5552,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    horizon: Vec<crate::rr::horizon::Image>,
     rr_snapshot: Option<Box<crate::rr::snapshot::Recorded>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
@@ -5663,7 +5664,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
-            rr_snapshot,
+            horizon, rr_snapshot,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -5691,6 +5692,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        horizon.clear();
         *rr_snapshot = None;
         *budget_zeroed = false;
         *indirect_used = 0;
@@ -8444,10 +8446,11 @@ fn read_backs(list: &HostList) {
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
-    let (readback_backs, snapshot) = {
+    let (readback_backs, snapshot, horizon) = {
         let mut d = list.deferred();
-        (std::mem::take(&mut d.readback_backs), d.rr_snapshot.take())
+        (std::mem::take(&mut d.readback_backs), d.rr_snapshot.take(), std::mem::take(&mut d.horizon))
     };
+    for img in horizon { img.landed(); }
     if let Some(s) = snapshot { s.landed(); }
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
@@ -14313,6 +14316,7 @@ impl HostList {
     }
 
     /// Written only after the GPU completed this list.
+    pub(crate) fn push_horizon(&self, image: crate::rr::horizon::Image) { self.deferred().horizon.push(image); }
     pub(crate) fn set_rr_snapshot(&self, capture: crate::rr::snapshot::Recorded) {
         self.deferred().rr_snapshot = Some(Box::new(capture));
     }
@@ -14821,6 +14825,10 @@ impl HostList {
         // submission (`crate::passrec`).
         #[cfg(feature = "diagnostics")]
         crate::passrec::submitted(self);
+        if crate::rr::horizon::active() || crate::rr::horizon::pending() {
+            let retained=self.deferred().horizon.first().map(|im|im.clip.clone());
+            crate::rr::horizon::submit(self,retained);
+        }
         self.card_declared.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).clear();
         if !had_deferred {
