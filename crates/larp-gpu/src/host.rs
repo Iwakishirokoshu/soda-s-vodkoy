@@ -19889,14 +19889,7 @@ fn handle_presenter_window_proc(
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
     }
-    // Only the foreground presenter receives keyboard messages. One shot per chord press.
-    if message == 0x0100 && wparam == 0x76 && lparam & (1 << 30) == 0 {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
-        if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_SHIFT.0)) < 0 } {
-            crate::rr::snapshot::arm();
-            return true;
-        }
-    }
+    if crate::rr::snapshot_key(message, wparam, lparam) { return true; }
     if alt_enter(hwnd, message, wparam, lparam) {
         return true;
     }

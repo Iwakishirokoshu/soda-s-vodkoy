@@ -339,6 +339,7 @@ extern "system" fn window_proc(
     if message == wm::WM_SETFOCUS {
         detach_ime(hwnd);
     }
+    if larp_gpu::rr::snapshot_key(message, wparam, lparam) { return 0; }
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
