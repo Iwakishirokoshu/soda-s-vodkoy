@@ -2214,32 +2214,38 @@ mod tests {
         }
     }
 
-    /// AVX2 and scalar decoders produce byte-identical output for BC4
-    /// blocks across a range of inputs. This is the explicit equivalence test
-    /// the review asked for; the other tests also run both paths via `paths()`.
+    /// AVX2 and scalar decoders produce byte-identical output for every
+    /// supported format (BC1, BC3, BC4, BC5, BC7) across a range of block
+    /// counts. Uses synthetic random records via [`random_records`] and the
+    /// same [`stream`] encoder, then decodes with both paths.
     #[test]
     fn avx2_and_scalar_produce_identical_output() {
         if !avx2::usable() {
             return;
         }
         let t = Tables::parse(&tables()).unwrap();
-        for count in [1u32, 4, 16, 64, 200] {
-            let records: Vec<Vec<u8>> = (0..count)
-                .map(|i| {
-                    let mut r = vec![0u8, 0, (i * 7) as u8, (i * 13) as u8];
-                    r.extend((0..8).map(|k| ((i + k) * 5 % 64) as u8));
-                    r
-                })
-                .collect();
-            let src = stream(&BC4_LANES, 1, &records);
-            let mut scalar_out = vec![0u8; records.len() * 12];
-            let mut avx2_out = vec![0u8; records.len() * 12];
-            lanes(&t, &BC4_LANES, 1, &src, &mut scalar_out, false).unwrap();
-            lanes(&t, &BC4_LANES, 1, &src, &mut avx2_out, true).unwrap();
-            assert_eq!(
-                scalar_out, avx2_out,
-                "AVX2 and scalar differ for BC4 with {count} blocks"
-            );
+        // (format label, lane widths, records_per_block, is_bc7)
+        let formats: &[(&str, &[u8], usize, bool)] = &[
+            ("BC1", &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, false),
+            ("BC3", &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, false),
+            ("BC4", &BC4_LANES, 1, false),
+            ("BC5", &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, false),
+            ("BC7", &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, true),
+        ];
+        for &(name, widths, per, bc7) in formats {
+            for count in [1usize, 4, 16, 64, 200] {
+                let records = random_records(widths, per, count, bc7);
+                let src = stream(widths, per, &records);
+                let flat = records.concat();
+                let mut scalar_out = vec![0u8; flat.len()];
+                let mut avx2_out = vec![0u8; flat.len()];
+                lanes(&t, widths, per, &src, &mut scalar_out, false).unwrap();
+                lanes(&t, widths, per, &src, &mut avx2_out, true).unwrap();
+                assert_eq!(
+                    scalar_out, avx2_out,
+                    "AVX2 and scalar differ for {name} with {count} blocks"
+                );
+            }
         }
     }
 }
