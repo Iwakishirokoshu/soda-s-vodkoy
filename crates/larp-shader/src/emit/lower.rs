@@ -17289,18 +17289,24 @@ mod int_image_load_tests {
     fn interp_p2_f16_clamp_and_omod_apply_before_the_rounding() {
         // clamp saturates the f32 sum before it is rounded to 16 bits (one
         // `dx.op.unary.f32` saturate call); omod scales it first (one `fmul` more).
-        let plain = emit_interp_f16_ps(0, false, 0);
-        let clamped = emit_interp_f16_ps(0, true, 0);
-        assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
-        assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
-        assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
-        // FMul is LLVM binop 2 on floats (the same code as `mul`).
-        let doubled = emit_interp_f16_ps(0, false, 1);
-        assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
-        // Clamp and the high half together.
-        let both = emit_interp_f16_ps(8, true, 0);
-        assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
-        assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+        for native in [false, true] {
+            let emit = |opsel, clamp, omod| with_native_f16(native, || emit_interp_f16_ps(opsel, clamp, omod));
+            let plain = emit(0, false, 0);
+            let clamped = emit(0, true, 0);
+            // Software narrowing already uses unary.f32 for round-to-nearest-even.
+            if native {
+                assert!(!dxil_names(&plain).iter().any(|n| n == "dx.op.unary.f32"));
+            }
+            assert!(dxil_names(&clamped).iter().any(|n| n == "dx.op.unary.f32"));
+            assert_eq!(dxil_calls(&clamped), dxil_calls(&plain) + 1);
+            // FMul is LLVM binop 2 on floats (the same code as `mul`).
+            let doubled = emit(0, false, 1);
+            assert_eq!(dxil_binops(&doubled, 2), dxil_binops(&plain, 2) + 1);
+            // Clamp and the high half together.
+            let both = emit(8, true, 0);
+            assert_eq!(dxil_calls(&both), dxil_calls(&plain) + 1);
+            assert!(!dxil_int_constants(&both).contains(&0xFFFF_0000));
+        }
     }
 
     #[test]
