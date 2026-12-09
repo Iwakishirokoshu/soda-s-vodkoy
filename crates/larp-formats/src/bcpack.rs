@@ -2213,4 +2213,33 @@ mod tests {
             );
         }
     }
+
+    /// AVX2 and scalar decoders produce byte-identical output for BC4
+    /// blocks across a range of inputs. This is the explicit equivalence test
+    /// the review asked for; the other tests also run both paths via `paths()`.
+    #[test]
+    fn avx2_and_scalar_produce_identical_output() {
+        if !avx2::usable() {
+            return;
+        }
+        let t = Tables::parse(&tables()).unwrap();
+        for count in [1u32, 4, 16, 64, 200] {
+            let records: Vec<Vec<u8>> = (0..count)
+                .map(|i| {
+                    let mut r = vec![0u8, 0, (i * 7) as u8, (i * 13) as u8];
+                    r.extend((0..8).map(|k| ((i + k) * 5 % 64) as u8));
+                    r
+                })
+                .collect();
+            let src = stream(&BC4_LANES, 1, &records);
+            let mut scalar_out = vec![0u8; records.len() * 12];
+            let mut avx2_out = vec![0u8; records.len() * 12];
+            lanes(&t, &BC4_LANES, 1, &src, &mut scalar_out, false).unwrap();
+            lanes(&t, &BC4_LANES, 1, &src, &mut avx2_out, true).unwrap();
+            assert_eq!(
+                scalar_out, avx2_out,
+                "AVX2 and scalar differ for BC4 with {count} blocks"
+            );
+        }
+    }
 }
