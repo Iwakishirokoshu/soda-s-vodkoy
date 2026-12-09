@@ -24,6 +24,10 @@ jobs:
   mirror:
     if: github.repository == 'larpcity/larp'
     runs-on: ubuntu-latest
+    # The Radicle key lives in the 'mirror' environment, which only main, amd-test,
+    # linux-test, stock-original and v* tags may use: a workflow run from any other
+    # branch cannot read it.
+    environment: mirror
     timeout-minutes: 20
     env:
       RAD_PASSPHRASE: ''
@@ -77,6 +81,10 @@ jobs:
           set -euo pipefail
           rad node start
           sleep 3
+          # Without a seed policy the node logs "you are not seeding this repository;
+          # skipping sync" and announces to 0 seeds. The cache restores storage but not
+          # this policy, so set it on every run.
+          rad seed "$RAD_RID" --scope all --no-fetch
 
           for peer in "$KEDR_SEED" "$IRIS_SEED" "$ROSA_SEED" "$LIW_SEED" "$BRAVO_SEED"; do
             rad node connect "$peer" --timeout 15sec || true
@@ -114,7 +122,14 @@ jobs:
             refs/remotes/github/stock-original:refs/heads/stock-original \
             --tags --force
 
-          rad sync --announce --replicas 3 --timeout 120sec || rad sync --announce --timeout 120sec || true
+          # rad sync exits 0 even when it reaches no seed ("Synced with 0 seed(s)"), so judge its output.
+          ok='Synced with [1-9][0-9]* seed|already in sync with [1-9][0-9]* seed'
+          log="$(mktemp)"
+          rad sync --announce --replicas 3 --timeout 120sec 2>&1 | tee "$log" || true
+          if ! grep -Eq "$ok" "$log"; then
+            rad sync --announce --timeout 120sec 2>&1 | tee "$log" || true
+            grep -Eq "$ok" "$log" || { echo "::error::rad sync reached no seeds"; exit 1; }
+          fi
           sleep 180
           rad sync status
           rad node stop || true
