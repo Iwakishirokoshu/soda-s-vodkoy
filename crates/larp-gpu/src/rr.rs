@@ -6,6 +6,7 @@
 //! roughness (`RGBA16F`, decoded from 24-bit octahedral normals and `1 - gloss`). Falls back to
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
+pub(crate) mod snapshot;
 mod convert;
 pub(crate) mod gbuffer;
 

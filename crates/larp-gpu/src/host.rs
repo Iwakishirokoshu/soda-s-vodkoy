@@ -5552,6 +5552,7 @@ struct Deferred {
     /// For `crate::copyback`: the copies of readback objects recorded
     /// behind the list's submission, landed once it has run.
     readback_backs: Vec<crate::copyback::readbacks::Back>,
+    rr_snapshot: Option<Box<crate::rr::snapshot::Recorded>>,
     /// Whether the indirect-work budget is zeroed for this recording (a
     /// step on the CPU, or in the list for the card's copy).
     budget_zeroed: bool,
@@ -5662,6 +5663,7 @@ impl Deferred {
             texture_backs,
             readbacks,
             readback_backs,
+            rr_snapshot,
             budget_zeroed,
             indirect_used,
             open_uses,
@@ -5689,6 +5691,7 @@ impl Deferred {
         texture_backs.reuse();
         readbacks.reuse();
         readback_backs.reuse();
+        *rr_snapshot = None;
         *budget_zeroed = false;
         *indirect_used = 0;
         open_uses.reuse();
@@ -8441,7 +8444,11 @@ fn read_backs(list: &HostList) {
     if !texture_backs.is_empty() {
         crate::copyback::ran(texture_backs);
     }
-    let readback_backs = std::mem::take(&mut list.deferred().readback_backs);
+    let (readback_backs, snapshot) = {
+        let mut d = list.deferred();
+        (std::mem::take(&mut d.readback_backs), d.rr_snapshot.take())
+    };
+    if let Some(s) = snapshot { s.landed(); }
     if !readback_backs.is_empty() {
         crate::copyback::readbacks::land(readback_backs);
     }
@@ -14305,6 +14312,11 @@ impl HostList {
         }
     }
 
+    /// Written only after the GPU completed this list.
+    pub(crate) fn set_rr_snapshot(&self, capture: crate::rr::snapshot::Recorded) {
+        self.deferred().rr_snapshot = Some(Box::new(capture));
+    }
+
     /// For `crate::copyback`: copies of readback objects recorded behind
     /// this submission of the list, landed once it has run (`read_backs`).
     pub(crate) fn defer_readback_backs(&self, backs: Vec<crate::copyback::readbacks::Back>) {
@@ -19876,6 +19888,14 @@ fn handle_presenter_window_proc(
     // the presenter window thread in a modal menu loop (mirroring `lifecycle.rs`).
     if message == WM_SYSCOMMAND && (wparam & 0xFFF0) == SC_KEYMENU as usize {
         return true;
+    }
+    // Only the foreground presenter receives keyboard messages. One shot per chord press.
+    if message == 0x0100 && wparam == 0x76 && lparam & (1 << 30) == 0 {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL, VK_SHIFT};
+        if unsafe { GetKeyState(i32::from(VK_CONTROL.0)) < 0 && GetKeyState(i32::from(VK_SHIFT.0)) < 0 } {
+            crate::rr::snapshot::arm();
+            return true;
+        }
     }
     if alt_enter(hwnd, message, wparam, lparam) {
         return true;

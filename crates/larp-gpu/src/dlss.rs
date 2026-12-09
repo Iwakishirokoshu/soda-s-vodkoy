@@ -1829,7 +1829,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let dispatch = ctx.dispatches.fetch_add(1, Relaxed).wrapping_add(1);
     let mut code = FFX_ERROR;
     let mut ran = false;
-    let (title_color, title_depth, title_vectors) = (color, depth, vectors);
+    let (title_color, title_depth, title_vectors, title_out) = (color, depth, vectors, out);
     crate::list::with_state(title_list, |list, state| {
         ran = true;
         let color_res = input_resource(list, title_color).cloned();
@@ -1872,6 +1872,10 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let wtv = crate::rr::view().map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
                 let usable_hit = guides.hit.is_some() && wtv.is_some() && vtc.is_some();
+                let snapshot = crate::rr::snapshot::request(dispatch).and_then(|token| {
+                    crate::rr::snapshot::before(token, list, title_color, title_out, guides.reactive.as_ref(),
+                        render, upscale, pre_exposure, jitter, usable_hit)
+                });
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -1899,6 +1903,13 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     rr_feature.history.evaluated(dispatch, result);
                     (result, rr_reset)
                 };
+                if let Some(snapshot) = snapshot {
+                    if succeeded(result) {
+                        snapshot.after(list, rr_reset);
+                    } else {
+                        tracing::warn!(target: "larp_gpu::host", dispatch, result, "RR capture skipped: NGX evaluation failed");
+                    }
+                }
                 state.after_foreign(list);
                 list.hold(Box::new(rr_feature));
                 if succeeded(result) {
