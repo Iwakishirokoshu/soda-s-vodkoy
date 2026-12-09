@@ -4945,6 +4945,72 @@ struct ScatterEntry {
 /// shader's 32-bit byte offset (`idx * 16` without wrapping `u32::MAX`).
 const MAX_SCATTER_ENTRIES: usize = (u32::MAX as usize) / std::mem::size_of::<ScatterEntry>();
 
+/// Returns true if a single copy meets the GPU scatter compute shader's
+/// preconditions (fed-heap class, matching destination buffer, non-zero
+/// 4-byte-aligned offsets/length, and 32-bit addressable range).
+#[inline]
+fn is_scatter_copy_eligible(is_heap: bool, same_dst: bool, at: u64, offset: u64, len: u64) -> bool {
+    is_heap
+        && same_dst
+        && len != 0
+        && ((at | offset | len) & 3) == 0
+        && at.saturating_add(len) <= u32::MAX as u64
+        && offset.saturating_add(len) <= u32::MAX as u64
+}
+
+/// Emits the exact D3D12 transition, UAV-barrier, and 65535-bounded dispatch
+/// sequence for `batches`, returning the total number of dispatches emitted.
+fn emit_scatter_sequence(
+    batches: &[(bool, u64, u32, u32)],
+    mut on_enter_uav: impl FnMut(),
+    mut on_uav_barrier: impl FnMut(),
+    mut on_dispatch: impl FnMut(u64, u32, u32, u32),
+    mut on_exit_common: impl FnMut(),
+) -> u32 {
+    on_enter_uav();
+    let mut dispatches = 0u32;
+    for &(barrier_before, src_gpu_va, start, count) in batches {
+        if barrier_before {
+            on_uav_barrier();
+        }
+        let end = start + count;
+        let mut off = 0u32;
+        while off < count {
+            let chunk = (count - off).min(65535);
+            on_dispatch(src_gpu_va, start + off, end, chunk);
+            dispatches += 1;
+            off += chunk;
+        }
+    }
+    on_exit_common();
+    dispatches
+}
+
+/// Orchestrates hybrid copy-queue + GPU-scatter submission. If `try_scatter`
+/// returns `false` (e.g. shader/PSO init failure or pool/cmd-list allocation
+/// failure), the entire `scatter_batch` falls back to `send_copy` so no copy
+/// is ever dropped.
+fn dispatch_hybrid_copies<T>(
+    mut copy_batch: Vec<T>,
+    scatter_batch: Vec<T>,
+    mut send_copy: impl FnMut(&[T]),
+    mut signal_copy: impl FnMut(),
+    mut try_scatter: impl FnMut(&[T]) -> bool,
+) {
+    if !copy_batch.is_empty() && !scatter_batch.is_empty() {
+        send_copy(&copy_batch);
+        signal_copy();
+        copy_batch.clear();
+    }
+    let scattered = !scatter_batch.is_empty() && try_scatter(&scatter_batch);
+    if !scattered {
+        copy_batch.extend(scatter_batch);
+    }
+    if !copy_batch.is_empty() {
+        send_copy(&copy_batch);
+    }
+}
+
 /// Validates `[start_idx, end_idx)` against the shader's 32-bit byte-offset
 /// limit and returns `(start, count)` as `u32`, or `None` to fall back to
 /// `copy_send_refs`.
@@ -5173,6 +5239,234 @@ mod scatter_range_tests {
         // The in-flight entry (`until == 20`) must still be preserved in both pools.
         assert!(bufs.entries.iter().any(|e| e.item == 99 && e.until == 20));
         assert!(cmds.entries.iter().any(|e| e.item == 99 && e.until == 20));
+    }
+
+    #[test]
+    fn scatter_reference_equivalence_over_fallback_boundaries() {
+        use super::{ScatterEntry, dispatch_hybrid_copies, is_scatter_copy_eligible};
+
+        #[derive(Clone, Copy)]
+        struct TestCopy {
+            is_heap: bool,
+            same_dst: bool,
+            at: u64,
+            offset: u64,
+            len: u64,
+        }
+
+        // Distinct non-zero source pattern and pre-filled destination buffer.
+        let src: Vec<u8> = (0..128 * 1024).map(|i| ((i * 37 + 11) & 0xFF) as u8).collect();
+        let initial_dst = vec![0xA5u8; 128 * 1024];
+
+        let run_case = |batch: &[TestCopy], expect_scatter_used: bool| {
+            // 1. Reference CPU/CopyBufferRegion path (exact byte semantics).
+            let mut ref_dst = initial_dst.clone();
+            for c in batch {
+                let a = c.at as usize;
+                let o = c.offset as usize;
+                let l = c.len as usize;
+                ref_dst[a..a + l].copy_from_slice(&src[o..o + l]);
+            }
+
+            // 2. Hybrid scatter + copy-queue fallback path using production seams.
+            let hybrid_dst = std::cell::RefCell::new(initial_dst.clone());
+            let mut heap_copies = Vec::new();
+            let mut copy_queue = Vec::new();
+            for &c in batch {
+                if c.is_heap && c.same_dst {
+                    heap_copies.push(c);
+                } else {
+                    copy_queue.push(c);
+                }
+            }
+            let ranges: Vec<(u64, u64)> = heap_copies.iter().map(|c| (c.at, c.len)).collect();
+            let mask = partition_scatter_copies(&ranges);
+            let mut scatter_batch = Vec::new();
+            if mask.iter().filter(|&&m| m).count() >= 64 {
+                for (c, to_scatter) in heap_copies.into_iter().zip(mask) {
+                    if to_scatter {
+                        scatter_batch.push(c);
+                    } else {
+                        copy_queue.push(c);
+                    }
+                }
+            } else {
+                copy_queue.extend(heap_copies);
+            }
+
+            let mut scatter_used = false;
+            dispatch_hybrid_copies(
+                copy_queue,
+                scatter_batch,
+                |copies| {
+                    let mut dst = hybrid_dst.borrow_mut();
+                    for c in copies {
+                        let a = c.at as usize;
+                        let o = c.offset as usize;
+                        let l = c.len as usize;
+                        dst[a..a + l].copy_from_slice(&src[o..o + l]);
+                    }
+                },
+                || {},
+                |copies| {
+                    if copies.len() < 64
+                        || !copies.iter().all(|c| is_scatter_copy_eligible(c.is_heap, c.same_dst, c.at, c.offset, c.len))
+                    {
+                        return false;
+                    }
+                    // Execute the exact HLSL dword-copy shader logic with chunking (64 B chunks to exercise partial tails).
+                    const CHUNK_BYTES: u64 = 64;
+                    let mut entries = Vec::new();
+                    for c in copies {
+                        let mut off = 0u64;
+                        while off < c.len {
+                            let chunk = (c.len - off).min(CHUNK_BYTES);
+                            entries.push(ScatterEntry {
+                                src_off: (c.offset + off) as u32,
+                                dst_off: (c.at + off) as u32,
+                                len_dw: (chunk >> 2) as u32,
+                                _pad: 0,
+                            });
+                            off += chunk;
+                        }
+                    }
+                    let mut dst = hybrid_dst.borrow_mut();
+                    for e in entries {
+                        for dw in 0..e.len_dw {
+                            let s_off = e.src_off as usize + (dw as usize) * 4;
+                            let d_off = e.dst_off as usize + (dw as usize) * 4;
+                            dst[d_off..d_off + 4].copy_from_slice(&src[s_off..s_off + 4]);
+                        }
+                    }
+                    scatter_used = true;
+                    true
+                },
+            );
+
+            assert_eq!(scatter_used, expect_scatter_used);
+            assert_eq!(*hybrid_dst.borrow(), ref_dst);
+        };
+
+        // Case A: 72 aligned disjoint entries with partial tail chunks (e.g. 68 B, 132 B, 4 B) + large >4 KiB & overlapping entries.
+        let mut mixed_batch = Vec::new();
+        for i in 0..72u64 {
+            let len = match i % 3 {
+                0 => 68,   // 64 B + 4 B partial tail
+                1 => 132,  // 2x 64 B + 4 B partial tail
+                _ => 4,    // single dword
+            };
+            mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: i * 256, offset: i * 256 + 16, len });
+        }
+        // Add a large (> 4 KiB) copy and an overlapping small copy (must both route to copy_queue).
+        mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768, offset: 4096, len: SCATTER_MAX_BYTES + 128 });
+        mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768 + 64, offset: 8192, len: 32 });
+        // Add a non-heap copy.
+        mixed_batch.push(TestCopy { is_heap: false, same_dst: true, at: 65536, offset: 128, len: 100 });
+        run_case(&mixed_batch, true);
+
+        // Case B: 72 entries where one entry has non-4-byte alignment -> scatter rejects cleanly and falls back to copy_queue.
+        let mut unaligned_batch = mixed_batch.clone();
+        unaligned_batch[5].len = 6; // non-4-byte length
+        run_case(&unaligned_batch, false);
+
+        // Case C: 72 entries where one entry has non-4-byte destination offset -> fallback preserves exact bytes.
+        let mut unaligned_at = mixed_batch.clone();
+        unaligned_at[10].at += 2;
+        run_case(&unaligned_at, false);
+    }
+
+    #[test]
+    fn scatter_uav_barrier_transition_and_consumer_ordering() {
+        use super::emit_scatter_sequence;
+        use std::sync::atomic::AtomicU64;
+
+        #[derive(Debug, PartialEq, Eq)]
+        enum Op {
+            EnterUav,
+            UavBarrier,
+            Dispatch(u64, u32, u32, u32),
+            ExitCommon,
+            Signal(u64),
+            ConsumerWait(u64),
+        }
+
+        let batches = vec![
+            (false, 0x1000, 0, 100),
+            (false, 0x2000, 100, 50),
+            (true, 0x1000, 150, 70_000), // second run: requires UAV barrier + splits into 65535 + 4465
+        ];
+
+        let ops = std::cell::RefCell::new(Vec::new());
+        let dispatches = emit_scatter_sequence(
+            &batches,
+            || ops.borrow_mut().push(Op::EnterUav),
+            || ops.borrow_mut().push(Op::UavBarrier),
+            |va, s, e, c| ops.borrow_mut().push(Op::Dispatch(va, s, e, c)),
+            || ops.borrow_mut().push(Op::ExitCommon),
+        );
+        assert_eq!(dispatches, 4);
+
+        // Signal scatter fence strictly after ExitCommon, then verify first consumer waits on it.
+        let scatter_val = 7u64;
+        ops.borrow_mut().push(Op::Signal(scatter_val));
+        let waited = AtomicU64::new(0);
+        if let Some(wait_val) = scatter_wait_needed(scatter_val, &waited, 6) {
+            ops.borrow_mut().push(Op::ConsumerWait(wait_val));
+        }
+
+        assert_eq!(
+            *ops.borrow(),
+            vec![
+                Op::EnterUav,
+                Op::Dispatch(0x1000, 0, 100, 100),
+                Op::Dispatch(0x2000, 100, 150, 50),
+                Op::UavBarrier,
+                Op::Dispatch(0x1000, 150, 70_150, 65_535),
+                Op::Dispatch(0x1000, 65_685, 70_150, 4_465),
+                Op::ExitCommon,
+                Op::Signal(7),
+                Op::ConsumerWait(7),
+            ]
+        );
+    }
+
+    #[test]
+    fn scatter_pipeline_or_dispatch_failure_falls_back_without_dropping() {
+        use super::dispatch_hybrid_copies;
+
+        let copy_items = vec![10u32, 11, 12];
+        let scatter_items: Vec<u32> = (100..170).collect();
+
+        // Fault-inject pipeline creation / dispatch failure (`try_scatter -> false`).
+        let mut sent_to_copy: Vec<u32> = Vec::new();
+        let mut signals = 0u32;
+        dispatch_hybrid_copies(
+            copy_items.clone(),
+            scatter_items.clone(),
+            |batch| sent_to_copy.extend_from_slice(batch),
+            || signals += 1,
+            |_| false,
+        );
+        assert_eq!(signals, 1);
+        let mut expected = copy_items.clone();
+        expected.extend_from_slice(&scatter_items);
+        assert_eq!(sent_to_copy, expected);
+
+        // Success path (`try_scatter -> true`) sends scatter_items only to scatter, never twice to copy_queue.
+        let mut sent_to_copy_ok: Vec<u32> = Vec::new();
+        let mut scattered_ok: Vec<u32> = Vec::new();
+        dispatch_hybrid_copies(
+            copy_items.clone(),
+            scatter_items.clone(),
+            |batch| sent_to_copy_ok.extend_from_slice(batch),
+            || {},
+            |batch| {
+                scattered_ok.extend_from_slice(batch);
+                true
+            },
+        );
+        assert_eq!(sent_to_copy_ok, copy_items);
+        assert_eq!(scattered_ok, scatter_items);
     }
 }
 
@@ -9271,22 +9565,16 @@ impl Host {
             }
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
-            // concurrently and reduces behind_copies wait.
-            if !copies.is_empty() && !scatter_refs.is_empty() {
-                self.copy_send_refs(number, &copies);
-                self.signal_copies();
-                copies.clear();
-            }
-            let scattered = !scatter_refs.is_empty() && self.heap_scatter_send(number, &scatter_refs);
-            if !scattered {
-                copies.extend(scatter_refs);
-            } else {
-                drop(scatter_refs);
-            }
-            if !copies.is_empty() {
-                self.copy_send_refs(number, &copies);
-            }
-            drop(copies);
+            // concurrently and reduces behind_copies wait. If scatter fails
+            // (e.g. pipeline init or command-list allocation), fall back to
+            // `copy_send_refs` without dropping any copy.
+            dispatch_hybrid_copies(
+                copies,
+                scatter_refs,
+                |batch| self.copy_send_refs(number, batch),
+                || self.signal_copies(),
+                |batch| self.heap_scatter_send(number, batch),
+            );
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -9519,13 +9807,13 @@ impl Host {
         let dst = copies[0].to;
         let dst_raw = dst.as_raw() as usize;
         for c in copies {
-            if !matches!(c.class, CopyClass::Heap)
-                || c.to.as_raw() as usize != dst_raw
-                || c.len == 0
-                || ((c.at | c.offset | c.len) & 3) != 0
-                || c.at.saturating_add(c.len) > u32::MAX as u64
-                || c.offset.saturating_add(c.len) > u32::MAX as u64
-            {
+            if !is_scatter_copy_eligible(
+                matches!(c.class, CopyClass::Heap),
+                c.to.as_raw() as usize == dst_raw,
+                c.at,
+                c.offset,
+                c.len,
+            ) {
                 return false;
             }
         }
@@ -9621,39 +9909,39 @@ impl Host {
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
                 let tr0 = std::time::Instant::now();
-                list.ResourceBarrier(&[transition(
-                    dst,
-                    D3D12_RESOURCE_STATE_COMMON,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                )]);
-                list.SetComputeRootSignature(&scatter.root);
-                list.SetPipelineState(&scatter.pso);
-                list.SetComputeRootShaderResourceView(1, entries_gpu_va);
-                list.SetComputeRootUnorderedAccessView(3, dst_gpu_va);
-                for &(barrier_before, src_gpu_va, start, count) in &batches {
-                    if barrier_before {
+                dispatches = emit_scatter_sequence(
+                    &batches,
+                    || {
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            D3D12_RESOURCE_STATE_COMMON,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        )]);
+                        list.SetComputeRootSignature(&scatter.root);
+                        list.SetPipelineState(&scatter.pso);
+                        list.SetComputeRootShaderResourceView(1, entries_gpu_va);
+                        list.SetComputeRootUnorderedAccessView(3, dst_gpu_va);
+                    },
+                    || {
                         list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
                             Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
                             ..Default::default()
                         }]);
-                    }
-                    list.SetComputeRootShaderResourceView(2, src_gpu_va);
-                    let end = start + count;
-                    let mut off = 0u32;
-                    while off < count {
-                        let chunk = (count - off).min(65535);
-                        let constants = [start + off, end];
+                    },
+                    |src_gpu_va, start_idx, end_idx, chunk| {
+                        list.SetComputeRootShaderResourceView(2, src_gpu_va);
+                        let constants = [start_idx, end_idx];
                         list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
                         list.Dispatch(chunk, 1, 1);
-                        dispatches += 1;
-                        off += chunk;
-                    }
-                }
-                list.ResourceBarrier(&[transition(
-                    dst,
-                    D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                    D3D12_RESOURCE_STATE_COMMON,
-                )]);
+                    },
+                    || {
+                        list.ResourceBarrier(&[transition(
+                            dst,
+                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                            D3D12_RESOURCE_STATE_COMMON,
+                        )]);
+                    },
+                );
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
                 list.Close()?;
