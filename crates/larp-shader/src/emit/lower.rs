@@ -1035,7 +1035,7 @@ pub(super) const MASK_ELSEWHERE: Why = "a lane mask holding lanes elsewhere read
 
 /// Instructions that read a lane mask (not EXEC implicitly, not a lane's
 /// bit) as a number.
-/// Per IR block: every lane of the wave that started the program runs it – no per-lane branch
+/// Per IR block: every lane of the wave that started the program runs it РІР‚вЂњ no per-lane branch
 /// separates it from the entry (it lies in no lane branch's region: the blocks reachable from
 /// the branch that do not post-dominate it). None with an indirect exit (not followed).
 pub(super) fn all_lane_blocks(st: &Structured) -> Option<Vec<bool>> {
@@ -1190,7 +1190,7 @@ pub(super) fn branch_regions(st: &Structured, every: bool) -> Option<Vec<(usize,
 
 /// Per IR block: it ends in a per-lane branch that is reached again from itself by way of
 /// blocks only some lanes run ([`lane_regions`]), and the lanes it lets go come together again
-/// with those that stay (the branch has a post-dominator) – the test of a loop each lane
+/// with those that stay (the branch has a post-dominator) РІР‚вЂњ the test of a loop each lane
 /// leaves on its own. Every lane runs such a block once ([`all_lane_blocks`] counts it in),
 /// but a further round holds only the lanes still going around: the threads of a group pass
 /// through it a different number of times, and all of them run on behind the loop. None with
@@ -2653,29 +2653,7 @@ fn lane_constant_masks(st: &Structured) -> bool {
     false
 }
 
-/// Whether the runtime device reported native 16-bit shader operations.
-static HOST_NATIVE_FP16: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-pub fn set_host_native_fp16(supported: bool) {
-    HOST_NATIVE_FP16.store(supported, std::sync::atomic::Ordering::Relaxed);
-}
-
-#[cfg(test)]
-thread_local! {
-    static TEST_NATIVE_FP16: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
-}
-
-pub fn native_fp16_enabled() -> bool {
-    #[cfg(test)]
-    if let Some(enabled) = TEST_NATIVE_FP16.get() {
-        return enabled;
-    }
-    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    HOST_NATIVE_FP16.load(std::sync::atomic::Ordering::Relaxed)
-        && *ASKED.get_or_init(|| std::env::var("LARP_FP16_FULL").is_ok_and(|v| v == "1"))
-}
-
-/// The widest wave the host GPU runs (0: not known – no host-specific forms); see
+/// The widest wave the host GPU runs (0: not known РІР‚вЂњ no host-specific forms); see
 /// [`set_host_max_wave`].
 static HOST_MAX_WAVE: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -3280,8 +3258,8 @@ impl<'a> Lower<'a> {
             let group = cs.threads.iter().product::<u32>();
             let one_wave = group <= wave;
             // A host whose waves are at most 32 lanes (NVIDIA) refuses `WaveSize(64)`. A console
-            // wave64 program whose cross-lane code stays inside 32-lane halves – DPP rows,
-            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there – runs
+            // wave64 program whose cross-lane code stays inside 32-lane halves РІР‚вЂњ DPP rows,
+            // `ds_swizzle`, `v_permlane16` / `v_permlanex16`, which the ISA confines there РІР‚вЂњ runs
             // exactly in waves of 32: the thread relabelling makes each host wave one half of a
             // console wave (lanes 32k..32k+31); so does `ds_bpermute`, which permutes within
             // each half of a wave of 64. Not when it crosses halves (`v_mbcnt`,
@@ -3304,7 +3282,7 @@ impl<'a> Lower<'a> {
                     // waves, which exchange through their own pair of dwords.)
                     // LDS the console shares within its one wave without barriers: split into
                     // two waves of 32, a group barrier before every LDS access keeps their order
-                    // – where every thread of the group gets there (no lane branch around it,
+                    // РІР‚вЂњ where every thread of the group gets there (no lane branch around it,
                     // no guard), else a barrier would hang the group
                     let lds = |i: &Inst| {
                         matches!(i.fields, Fields::Ds { .. })
@@ -3329,7 +3307,7 @@ impl<'a> Lower<'a> {
                         let mut lds_ok = !split || within(&all);
                         // A barrier is passed by every thread of the group, each time: not so
                         // in the test of a loop each lane leaves on its own, which the lanes
-                        // pass a different number of times ([`own_loop_tests`]) – a thread
+                        // pass a different number of times ([`own_loop_tests`]) РІР‚вЂњ a thread
                         // that left early would wait at the barrier behind the loop while the
                         // others wait at this one, and from there on the group's barriers are
                         // no longer the same ones for all (CS_SortRayTiles, a1bf269d5b19f025:
@@ -5714,64 +5692,12 @@ impl<'a> Lower<'a> {
         self.f16_bits(f, rtz)
     }
 
-    fn native_half_op(&mut self, op: &str, operands: &[V]) -> V {
-        let c = self.cur;
-        let i16 = self.s.m.int(16);
-        let half = self.s.half();
-        let args: Vec<_> = operands.iter().map(|&bits| {
-            let bits = self.s.m.cast(c, Cast::Trunc, bits, i16);
-            self.s.m.cast(c, Cast::Bitcast, bits, half)
-        }).collect();
-        let result = match op {
-            "add_f16" => self.s.m.bin(c, Bin::Add, args[0], args[1]),
-            "sub_f16" => self.s.m.bin(c, Bin::Sub, args[0], args[1]),
-            "subrev_f16" => self.s.m.bin(c, Bin::Sub, args[1], args[0]),
-            "mul_f16" => self.s.m.bin(c, Bin::Mul, args[0], args[1]),
-            _ => self.s.op(c, "tertiary.f16", Attr::ReadNone, half, 46, &args),
-        };
-        let bits = self.s.m.cast(c, Cast::Bitcast, result, i16);
-        self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32)
-    }
-
-    /// Narrow to FP16 using the host conversion. RTZ keeps signed infinities
-    /// and saturates finite overflow. The device supplies the NaN payload.
-    fn f16_bits_native(&mut self, f: V, rtz: bool) -> V {
-        let c = self.cur;
-        if !rtz {
-            let half = self.s.half();
-            let i16 = self.s.m.int(16);
-            let rounded = self.s.m.cast(c, Cast::FpTrunc, f, half);
-            let bits = self.s.m.cast(c, Cast::Bitcast, rounded, i16);
-            return self.s.m.cast(c, Cast::ZExt, bits, self.s.t.i32);
-        }
-
-        let rounded = self.s.op(c, "legacyF32ToF16", Attr::ReadNone, self.s.t.i32, 130, &[f]);
-        let bits = self.as_int(f);
-        let magnitude_mask = self.s.m.i32(0x7fff_ffff);
-        let magnitude = self.s.m.bin(c, Bin::And, bits, magnitude_mask);
-        let limit = self.s.m.i32(65504.0f32.to_bits());
-        let infinity = self.s.m.i32(f32::INFINITY.to_bits());
-        let overflow = self.s.m.cmp(c, pred::IUGT, magnitude, limit);
-        let finite = self.s.m.cmp(c, pred::IULT, magnitude, infinity);
-        let overflow = self.s.m.bin(c, Bin::And, overflow, finite);
-        let shift = self.s.m.i32(16);
-        let sign = self.s.m.bin(c, Bin::LShr, bits, shift);
-        let sign_mask = self.s.m.i32(0x8000);
-        let sign = self.s.m.bin(c, Bin::And, sign, sign_mask);
-        let half_max = self.s.m.i32(0x7bff);
-        let saturated = self.s.m.bin(c, Bin::Or, sign, half_max);
-        self.s.m.select(c, overflow, saturated, rounded)
-    }
-
     /// `f` as an f16 in the low bits, rounded toward zero (`rtz`) on the bits, else to
     /// nearest even ([`Self::f16_bits_nearest`]): the host's own conversion rounds as it
     /// likes (D3D lets `f32tof16` round toward zero; NVIDIA's, AMD's and WARP's do). Toward
     /// zero, f32 denormals read as zero (they round to a zero either way); an overflow is
     /// the largest half; a NaN keeps the top of its payload, quieted (as RDNA2 converts).
     fn f16_bits(&mut self, f: V, rtz: bool) -> V {
-        if native_fp16_enabled() {
-            return self.f16_bits_native(f, rtz);
-        }
         if !rtz {
             return self.f16_bits_nearest(f);
         }
@@ -5971,7 +5897,7 @@ impl<'a> Lower<'a> {
     /// +0 on the hardware, where the host's function of the rounded angle
     /// gives about 1e-7. Infinities and NaN give NaN.
     /// shortcut: below 2^-12 turns the hardware scales by a slightly
-    /// different constant than 2π (a last-place difference).
+    /// different constant than 2РџР‚ (a last-place difference).
     fn trig_turns(&mut self, x: V, cosine: bool) -> V {
         let c = self.cur;
         let zero = self.s.m.f32(0);
@@ -5989,7 +5915,7 @@ impl<'a> Lower<'a> {
         self.s.m.select(c, exact, zero, r)
     }
 
-    /// The high dword of a 32 × 32-bit product.
+    /// The high dword of a 32 Р“вЂ” 32-bit product.
     fn mul_hi(&mut self, a: V, b: V, signed: bool) -> V {
         let c = self.cur;
         let i64t = self.s.m.int(64);
@@ -6003,12 +5929,12 @@ impl<'a> Lower<'a> {
         self.s.m.cast(c, Cast::Trunc, hi, self.s.t.i32)
     }
 
-    /// `0 × anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
+    /// `0 Р“вЂ” anything = 0`, as in D3D9: the product of sources 0 and 1 of `inst`, `a`
     /// and `b` as [`Self::fsrc`] reads them.
     ///
     /// A source multiplied by itself is the plain product, which gives the same bits for
-    /// every value: the legacy rule gives +0 where `x == 0` holds (±0, and a denormal
-    /// where the host's compare flushes it), and there `x × x` is +0 too (a denormal's
+    /// every value: the legacy rule gives +0 where `x == 0` holds (Р’В±0, and a denormal
+    /// where the host's compare flushes it), and there `x Р“вЂ” x` is +0 too (a denormal's
     /// square is below half the least denormal, so +0 to nearest whether the host
     /// flushes or not); everywhere else the legacy product is the plain one.
     fn legacy_mul(&mut self, inst: &Inst, a: V, b: V) -> V {
@@ -7860,7 +7786,7 @@ impl<'a> Lower<'a> {
             _ => 1,
         };
         // (byte offset, dwords) per element; read2/write2 scale their two
-        // offsets by the element size (×64 for st64).
+        // offsets by the element size (Р“вЂ”64 for st64).
         let pair = |n: &str| -> Vec<(u32, u32)> {
             let w = width(n);
             let scale = 4 * w * if n.contains("st64") { 64 } else { 1 };
@@ -8090,7 +8016,7 @@ impl<'a> Lower<'a> {
     /// otherwise a NaN loses to a number (two quiet NaNs give the data);
     /// numbers compare as floats with -0 below +0.
     // shortcut: f32 denormals compare as kept; with the console's MODE
-    // flushing them they would order as ±0 first (MODE is not modelled).
+    // flushing them they would order as Р’В±0 first (MODE is not modelled).
     fn lds_float_min_max(&mut self, p: V, data: V, max: bool) -> V {
         let pre = self.cur;
         let init = self.s.m.load(pre, p);
@@ -12522,32 +12448,6 @@ impl<'a> Lower<'a> {
             let f = self.fsrc(inst, 0)?;
             return float_result(self, f);
         }
-        if native_fp16_enabled()
-            && self.mode16 == Some(0)
-            && v.omod == 0 && !v.clamp && v.abs == 0 && v.neg == 0
-        {
-            let op = name.strip_prefix("v_").unwrap_or(name);
-            if matches!(op, "add_f16" | "sub_f16" | "subrev_f16" | "mul_f16")
-                || matches!(op, "fma_f16" | "fmac_f16")
-            {
-                let mut args = vec![self.half_src(inst, 0)?, self.half_src(inst, 1)?];
-                if op == "fmac_f16" {
-                    let Some(Operand::Vector { reg, .. }) = v.dst else {
-                        return Err("an accumulator");
-                    };
-                    let mut acc = self.i32_of(inst.read(Reg::V(reg)).ok_or("an accumulator")?)?;
-                    if v.opsel >> 3 & 1 != 0 {
-                        let k16 = self.s.m.i32(16);
-                        acc = self.s.m.bin(c, Bin::LShr, acc, k16);
-                    }
-                    args.push(acc);
-                } else if op == "fma_f16" {
-                    args.push(self.half_src(inst, 2)?);
-                }
-                let result = self.native_half_op(op, &args);
-                return self.write_half(inst, result, guard);
-            }
-        }
         if float2.contains(&name) {
             let (a, b) = (self.half_fsrc(inst, 0)?, self.half_fsrc(inst, 1)?);
             let r = match name {
@@ -12841,14 +12741,11 @@ impl<'a> Lower<'a> {
         let c = self.cur;
         let f32t = self.s.t.f32;
         let mut halves = Vec::new();
-        let native = native_fp16_enabled() && self.mode16 == Some(0) && !v.clamp
-            && v.neg == 0 && v.neg_hi == 0
-            && matches!(op, "add_f16" | "mul_f16" | "fma_f16");
         for high in [false, true] {
             let mut xs = Vec::new();
             for k in 0..n {
                 let h = self.packed_src(inst, k, high, float)?;
-                if float && !native {
+                if float {
                     let mut f = self
                         .s
                         .op(c, "legacyF16ToF32", Attr::ReadNone, f32t, 131, &[h]);
@@ -12862,9 +12759,7 @@ impl<'a> Lower<'a> {
                     xs.push(h);
                 }
             }
-            let r = if native {
-                self.native_half_op(op, &xs)
-            } else if float {
+            let r = if float {
                 let mut f = match op {
                     "add_f16" => self.s.m.bin(c, Bin::Add, xs[0], xs[1]),
                     "mul_f16" => self.s.m.bin(c, Bin::Mul, xs[0], xs[1]),
@@ -14650,7 +14545,7 @@ impl<'a> Lower<'a> {
     /// `|v_cubema|`, plus 1.5) and the face id (`v_cubeid`), which the
     /// host's cube sampling turns back into the same texel.
     // shortcut: the view is taken as a cube, not a cube array (whose face
-    // operand adds 8 × the slice).
+    // operand adds 8 Р“вЂ” the slice).
     fn cube_direction(&mut self, s: V, t: V, face: V) -> [V; 3] {
         let c = self.cur;
         let k = |l: &mut Self, v: f32| l.s.m.f32(v.to_bits());
@@ -16813,39 +16708,6 @@ mod int_image_load_tests {
 
     fn emit_image_load_cs(body: &[u32]) -> Vec<u8> {
         emit_image_load_cs_with(image_load_2d(5, 1, 16, 1), body)
-    }
-
-    #[test]
-    fn native_fp16_conversion_and_fma_declare_low_precision() {
-        fn feature_enabled(dxil: &[u8]) -> bool {
-            let container = crate::dxbc::Container::parse(dxil).unwrap();
-            let features = container.part(crate::dxbc::FourCC(*b"SFI0")).unwrap();
-            u64::from_le_bytes(features.data.try_into().unwrap()) & 0x4_0000 != 0
-        }
-
-        let mut body = vec![vop1(0x00a, 6, 261)];
-        body.extend_from_slice(&vop3(0x34b, 0, 262, 262, 262));
-        for (wave64, host_wave32) in [(false, true), (true, true), (true, false)] {
-            let emit = || lower_image_load_cs_with(image_load_2d(5, 1, 16, 1), &body, wave64).dxil;
-            let old_wave = super::TEST_HOST_WAVE32.replace(Some(host_wave32));
-            let old_fp16 = super::TEST_NATIVE_FP16.replace(Some(false));
-            let software = emit();
-            super::TEST_NATIVE_FP16.set(Some(true));
-            let hardware = emit();
-            super::TEST_NATIVE_FP16.set(old_fp16);
-            super::TEST_HOST_WAVE32.set(old_wave);
-
-            assert!(!feature_enabled(&software));
-            assert!(feature_enabled(&hardware));
-            assert!(dxil_names(&hardware).iter().any(|name| name == "dx.op.tertiary.f16"));
-
-            #[cfg(windows)]
-            if let Some(path) = std::env::var_os("LARP_DXIL") {
-                let mut validator = crate::emit::validator::Validator::load(Some(std::path::Path::new(&path)))
-                    .expect("load DXIL validator");
-                validator.validate(&mut hardware.clone()).expect("validate native FP16");
-            }
-        }
     }
 
     /// Calls `record` with the enclosing block's id, the code and the operands of

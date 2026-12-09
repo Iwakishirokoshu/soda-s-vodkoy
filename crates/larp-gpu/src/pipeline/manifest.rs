@@ -447,7 +447,7 @@ fn identity_now(dir: &Path) -> Option<[u8; IDENTITY]> {
 /// slot (`view_heap_limit`) and the end of the title's slots there
 /// (`view_title_limit`), whether the host runs waves of 32
 /// (`host_uses_wave32`), the host's float lowering mode
-/// (`host_float_bits`), whether native FP16 is active, whether the host is NVIDIA's,
+/// (`host_float_bits`), whether the host is NVIDIA's,
 /// every switch a translation reads
 /// (`larp_shader::SWITCHES`) and the clean-up passes (`shader_opt`). This
 /// hashes the same settings, by the same accessors, the switches by name
@@ -474,7 +474,6 @@ fn translation_settings_for(float_bits: u32) -> [u8; 32] {
     // under another mode must not be reused.
     hash.update(&float_bits.to_le_bytes());
     hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-    hash.update(&[u8::from(larp_shader::emit::native_fp16_enabled())]);
     hash.update(&larp_shader::emit::shader_opt().to_le_bytes());
     hash.update(&(larp_shader::SWITCHES.len() as u64).to_le_bytes());
     for name in larp_shader::SWITCHES {
@@ -720,7 +719,7 @@ mod tests {
             "0123456789abcdef0123456789abcdef0",
             "0123456789ABCDEF0123456789abcdef",
             "0123456789abcdef0123456789abcdeg",
-            "0123456789abcdef0123456789abcdé",
+            "0123456789abcdef0123456789abcdГ©",
         ] {
             assert_eq!(hex16(bad), None, "{bad:?}");
             assert!(!note_into(&mut entries, bad, name));

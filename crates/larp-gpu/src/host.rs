@@ -264,7 +264,7 @@ pub(crate) struct Host {
     tiles_waited: std::sync::atomic::AtomicU64,
     /// Dedicated `COMPUTE` queue and fence for `heap_scatter_send` dispatches.
     /// Running scatter off `queues[GRAPHICS]` lets `copy_queue` and `scatter_queue`
-    /// overlap 15РІР‚вЂњ25 ms ahead of 3D rendering instead of ping-ponging `GRAPHICS`
+    /// overlap 15Р Р†Р вЂљРІР‚Сљ25 ms ahead of 3D rendering instead of ping-ponging `GRAPHICS`
     /// and `copy_queue` across every submission.
     scatter_queue: ID3D12CommandQueue,
     scatter_fence: ID3D12Fence,
@@ -1346,7 +1346,7 @@ pub(crate) fn ram_idle_ms(avail_phys: Option<u64>) -> u64 {
 /// (`LARP_HOST_RAM_FLOOR_MB`, default 768; `0` turns the gate off).
 /// Ported from Kelvaroq's 0091 host RAM floor: a run there died
 /// `E_OUTOFMEMORY` with commit still showing 1,682 MB free but only
-/// 147 MB of RAM resident РІР‚вЂќ commit charge is not the resource that ran
+/// 147 MB of RAM resident Р Р†Р вЂљРІР‚Сњ commit charge is not the resource that ran
 /// out.
 fn host_ram_floor_mb() -> u64 {
     static FLOOR: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
@@ -1784,7 +1784,7 @@ pub(crate) fn retire<T: 'static>(object: T) {
 }
 
 /// Bounded background reaper for release-only GPU objects (upload buffers,
-/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free РІР‚вЂќ
+/// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free Р Р†Р вЂљРІР‚Сњ
 /// never completion side effects such as `rt::Remake`.
 type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
@@ -3438,13 +3438,6 @@ fn create() -> windows::core::Result<Host> {
         if native {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
-        let mut options4 = D3D12_FEATURE_DATA_D3D12_OPTIONS4::default();
-        let native_fp16 = device.CheckFeatureSupport(
-            D3D12_FEATURE_D3D12_OPTIONS4,
-            (&raw mut options4).cast(),
-            std::mem::size_of_val(&options4) as u32,
-        ).is_ok() && options4.Native16BitShaderOpsSupported.as_bool();
-        larp_shader::emit::set_host_native_fp16(native_fp16);
         say_card(adapter.as_ref());
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
@@ -9864,7 +9857,7 @@ impl Host {
             state: D3D12_RESOURCE_STATES,
         }
         // Linear scan beats HashMap allocation/hashing on small steady-state
-        // batches (< 96 unique textures, measured crossover ~64вЂ“96); promote
+        // batches (< 96 unique textures, measured crossover ~64РІР‚вЂњ96); promote
         // lazily to a HashMap on large streaming/spawn bursts.
         const SEEN_MAP_THRESHOLD: usize = 96;
         // (A texture the host had no memory for has no copy and no state.)

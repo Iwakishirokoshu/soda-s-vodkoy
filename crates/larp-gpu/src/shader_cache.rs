@@ -118,7 +118,7 @@ fn build() -> &'static [u8; 32] {
                 w32_barriers: larp_shader::emit::w32_barrier_opt(),
                 float_bits: larp_shader::emit::host_float_bits(),
                 nvidia: larp_shader::emit::host_nvidia(),
-                native_fp16: larp_shader::emit::native_fp16_enabled(),
+                native_fp16: false,
                 passes: larp_shader::emit::shader_opt(),
             },
             |name| std::env::var_os(name),
