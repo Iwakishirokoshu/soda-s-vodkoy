@@ -5902,41 +5902,35 @@ impl State {
             .collect()
     }
 
-    fn resolve_table_resource(
-        &self,
-        compute: bool,
-        slot: u8,
-        offset_dwords: u32,
-    ) -> Option<(usize, ID3D12Resource, D3D12_RESOURCE_DESC)> {
-        let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
-            return None;
-        };
-        let view = crate::descriptor::view(table + u64::from(offset_dwords) * 4)?;
-        let view = crate::descriptor::host::placed_texture(&view).unwrap_or(view);
-        let resource = match view {
-            View::Shader(r, _) | View::Unordered(r, ..) => r,
-            _ => return None,
-        };
-        let host_res = crate::resource::host_resource(resource as This)?;
-        // SAFETY: live D3D12 resource.
-        let desc = unsafe { host_res.GetDesc() };
-        Some((resource, host_res.clone(), desc))
+    /// Only observe the known SRV of the reflection pass. In particular the
+    /// adjacent primary-depth SRV must never be passed as a ray distance.
+    fn rr_hit_srv(&self, source: crate::rr::HitSource) {
+        source.observed();
+        let Some(&Root::Table(table)) = self.compute.get(1) else { return };
+        let Some(handle) = table.checked_add(16 * 4) else { return };
+        let Some(heap) = self.heap_of(handle) else { return };
+        if heap.samplers() || heap.index(handle).and_then(|i| heap.handle(i)) != Some(handle) { return; }
+        let Some(view) = crate::descriptor::view(handle) else { return };
+        let View::Shader(resource, srv) = crate::descriptor::host::placed_texture(&view).unwrap_or(view) else { return };
+        // For an explicit SRV only accept the expected format at mip zero.
+        if let Some(words) = srv
+            && (words[0] != source.format().0 as u32 || words[1] != D3D12_SRV_DIMENSION_TEXTURE2D.0 as u32 || words[3] != 0) { return; }
+        if let Some(held) = crate::resource::held_texture(resource) {
+            crate::rr::note_hit_distance(held, source);
+        }
     }
 
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
-        if !crate::rr::asked() {
-            return;
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "71883e40620a567a") {
-            let words = self.probe_view_words(true, 1, 152, 0, 120);
-            if !words.is_empty() {
-                crate::rr::note_view(&words);
+        if !crate::rr::asked() { return; }
+        let Some(stage) = p.stages.first() else { return };
+        match stage.shader.hash.as_str() {
+            "71883e40620a567a" => {
+                let words = self.probe_view_words(true, 1, 152, 0, 120);
+                if !words.is_empty() { crate::rr::note_view(&words); }
+                self.rr_hit_srv(crate::rr::HitSource::Resolved);
             }
-        }
-        if p.stages.iter().any(|s| s.shader.hash == "63381c3250b287fa")
-            && let Some((resource, _, _)) = self.resolve_table_resource(true, 1, 56)
-        {
-            crate::rr::note_hit_distance(resource);
+            "63381c3250b287fa" => self.rr_hit_srv(crate::rr::HitSource::Half),
+            _ => {}
         }
     }
     /// The host slot of the title's slot that the table entry `u` names,

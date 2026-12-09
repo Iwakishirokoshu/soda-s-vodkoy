@@ -1871,6 +1871,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                 let rr_reset = reset || crate::rr::switching(true);
                 let wtv = crate::rr::view().map(|v| v.world_to_view);
                 let vtc = view_to_clip(planes, fov, render[0] as f32 / render[1].max(1) as f32, depth_inverted);
+                let usable_hit = guides.hit.is_some() && wtv.is_some() && vtc.is_some();
                 let (result, rr_reset) = {
                     let _held = lock();
                     if rr_feature.history.skipped(dispatch) && !rr_reset {
@@ -1888,7 +1889,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     map.set_resource(c"DLSS.Input.SpecularAlbedo", guides.specular.as_raw());
                     map.set_resource(c"GBuffer.Normals", guides.normals.as_raw());
                     map.set_resource(c"GBuffer.Roughness", guides.roughness.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
-                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
+                    map.set_resource(c"DLSSD.SpecularHitDistance", guides.hit.as_ref().filter(|_| usable_hit).map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"DLSS.Input.Bias.Current.Color.Mask", guides.reactive.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_resource(c"GBuffer.SpecularMvec", guides.specular_mv.as_ref().map_or(std::ptr::null_mut(), Interface::as_raw));
                     map.set_pointer(c"WorldToViewMatrix", wtv.as_ref().map_or(std::ptr::null(), |m| m.as_ptr().cast()));
@@ -1904,7 +1905,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     let idle_sr = ctx.feature.lock().unwrap_or_else(|e| e.into_inner()).take();
                     drop(idle_sr);
                     crate::rr::took(true);
-                    crate::rr::eval_succeeded();
+                    crate::rr::eval_succeeded(guides.hit_source.filter(|_| usable_hit), guides.reactive.is_some());
                     EVALUATED.fetch_add(1, Relaxed);
                     RESETS.fetch_add(u64::from(rr_reset), Relaxed);
                     code = FFX_OK;

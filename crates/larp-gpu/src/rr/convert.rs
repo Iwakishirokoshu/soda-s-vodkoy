@@ -86,7 +86,7 @@ Texture2D<float4> albedo_in : register(t0);
 Texture2D<float4> normals_in : register(t1);
 Texture2D<float4> rough_in : register(t2);
 Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
+Texture2D<float4> hit_in : register(t4);
 Texture2D<float4> color_in : register(t5);
 RWTexture2D<float4> albedo_out : register(u0);
 RWTexture2D<float4> specular_out : register(u1);
@@ -136,7 +136,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     if ((flags & 1u) != 0u) {
         uint2 hit_size;
         hit_in.GetDimensions(hit_size.x, hit_size.y);
-        hit_out[id.xy] = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)];
+        float d = hit_in[min(id.xy * hit_size / uint2(width, height), hit_size - 1)].x;
+        // Full-res carries a validity sign. In the half-res ray/PDF buffer
+        // negative is a miss; the title resolves misses to its 10 km far value.
+        hit_out[id.xy] = !isfinite(d) ? 0.0 : all(hit_size == uint2(width, height)) ? min(abs(d), 10000.0)
+                            : d < 0.0 ? 10000.0 : min(d, 10000.0);
     }
     if ((flags & 2u) != 0u) {
         float3 c = color_in[id.xy].rgb;
@@ -376,7 +380,11 @@ fn make_views(
         for (i, input) in inputs.iter().enumerate() {
             device.CreateShaderResourceView(input.texture, Some(&srv(view_format(input))), at(i));
         }
-        let hit_format = hit.map_or(DXGI_FORMAT_R32_FLOAT, |h| h.GetDesc().Format);
+        let hit_format = hit.map_or(DXGI_FORMAT_R16G16_FLOAT, |h| match h.GetDesc().Format {
+            DXGI_FORMAT_R16G16_TYPELESS => DXGI_FORMAT_R16G16_FLOAT,
+            DXGI_FORMAT_R16G16B16A16_TYPELESS => DXGI_FORMAT_R16G16B16A16_FLOAT,
+            typed => typed,
+        });
         device.CreateShaderResourceView(hit, Some(&srv(hit_format)), at(4));
         let color_format = color.and_then(|c| hdr_srv_format(c.GetDesc().Format)).unwrap_or(FORMAT);
         device.CreateShaderResourceView(color, Some(&srv(color_format)), at(5));
@@ -497,7 +505,7 @@ mod tests {
         let with_color = targets.views(&device, &inputs, None, Some(&color)).unwrap();
         assert!(!Arc::ptr_eq(&first, &with_color));
         assert!(Arc::ptr_eq(&with_color, &targets.views(&device, &inputs, None, Some(&color)).unwrap()));
-        let hit = create_texture(&device, [8, 8], HIT_FORMAT).unwrap();
+        let hit = create_texture(&device, [8, 8], DXGI_FORMAT_R16G16_FLOAT).unwrap();
         assert!(!Arc::ptr_eq(&first, &targets.views(&device, &inputs, Some(&hit), None).unwrap()));
         for _ in 0..4 {
             let other = create_texture(&device, [16, 16], FORMAT).unwrap();

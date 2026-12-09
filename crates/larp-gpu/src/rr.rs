@@ -30,7 +30,31 @@ static USED: AtomicU64 = AtomicU64::new(0);
 static FELL_BACK: AtomicU64 = AtomicU64::new(0);
 static LAST_TAKEN: AtomicU8 = AtomicU8::new(0);
 static SWITCHES: AtomicU64 = AtomicU64::new(0);
-static HIT: Mutex<Option<(usize, u64)>> = Mutex::new(None);
+// Full and half resolution candidates can be recorded in either order. Pin the
+// title object until the upscaler takes it; a recycled address is not a match.
+static HIT: Mutex<[Option<(crate::resource::Held, u64)>; 2]> = Mutex::new([None, None]);
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum HitSource { Resolved, Half }
+
+static HIT_OBSERVATIONS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static HIT_BINDINGS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+impl HitSource {
+    pub(crate) fn observed(self) { HIT_OBSERVATIONS[self as usize].fetch_add(1, Relaxed); }
+
+    pub(crate) fn format(self) -> windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT {
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        match self { Self::Resolved => DXGI_FORMAT_R16G16B16A16_FLOAT, Self::Half => DXGI_FORMAT_R16G16_FLOAT }
+    }
+
+    fn matches(self, d: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC, render: [u32; 2]) -> bool {
+        use windows::Win32::Graphics::{Direct3D12::D3D12_RESOURCE_DIMENSION_TEXTURE2D, Dxgi::Common::*};
+        let typeless = match self { Self::Resolved => DXGI_FORMAT_R16G16B16A16_TYPELESS, Self::Half => DXGI_FORMAT_R16G16_TYPELESS };
+        let size = match self { Self::Resolved => render, Self::Half => render.map(|v| v.div_ceil(2)) };
+        d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 && d.SampleDesc.Count == 1
+            && (d.Format == self.format() || d.Format == typeless) && d.Width == u64::from(size[0]) && d.Height == size[1]
+    }
+}
 static VIEW: Mutex<Option<View>> = Mutex::new(None);
 
 fn env_flag(name: &str) -> Option<bool> {
@@ -328,8 +352,11 @@ pub(crate) fn note_view(words: &[u32]) {
     }
 }
 
-pub(crate) fn note_hit_distance(resource: usize) {
-    *HIT.lock().unwrap_or_else(|e| e.into_inner()) = Some((resource, crate::queue::presented() + 1));
+pub(crate) fn note_hit_distance(resource: crate::resource::Held, source: HitSource) {
+    let epoch = gbuffer::dispatch_epoch();
+    HIT_BINDINGS[source as usize].fetch_add(1, Relaxed);
+    let old = HIT.lock().unwrap_or_else(|e| e.into_inner())[source as usize].replace((resource, epoch));
+    drop(old);
 }
 
 pub(crate) fn view() -> Option<View> {
@@ -360,9 +387,24 @@ pub(crate) fn took(by_rr: bool) {
     }
 }
 
-pub(crate) fn eval_succeeded() {
+pub(crate) fn eval_succeeded(source: Option<HitSource>, reactive: bool) {
+    static FULL: AtomicU64 = AtomicU64::new(0);
+    static HALF: AtomicU64 = AtomicU64::new(0);
+    static MASK: AtomicU64 = AtomicU64::new(0);
+    static FIRST_HIT: AtomicBool = AtomicBool::new(false);
     FAILED_IN_A_ROW.store(0, Relaxed);
-    USED.fetch_add(1, Relaxed);
+    let used = USED.fetch_add(1, Relaxed) + 1;
+    match source {
+        Some(HitSource::Resolved) => { FULL.fetch_add(1, Relaxed); }
+        Some(HitSource::Half) => { HALF.fetch_add(1, Relaxed); }
+        None => {}
+    }
+    if reactive { MASK.fetch_add(1, Relaxed); }
+    if used == 1 || used.is_multiple_of(300) || (source.is_some() && !FIRST_HIT.swap(true, Relaxed)) {
+        tracing::info!(target: "larp_gpu::host", used, full_hit = FULL.load(Relaxed), half_hit = HALF.load(Relaxed),
+            reactive = MASK.load(Relaxed), observed = ?HIT_OBSERVATIONS.each_ref().map(|n| n.load(Relaxed)),
+            bound = ?HIT_BINDINGS.each_ref().map(|n| n.load(Relaxed)), camera = view().is_some(), sr_fallbacks = FELL_BACK.load(Relaxed), "RR evaluated guide coverage");
+    }
 }
 
 pub(crate) fn eval_failed(code: u32) {
@@ -378,6 +420,7 @@ pub(crate) struct Guides {
     pub normals: ID3D12Resource,
     pub roughness: Option<ID3D12Resource>,
     pub hit: Option<ID3D12Resource>,
+    pub hit_source: Option<HitSource>,
     pub reactive: Option<ID3D12Resource>,
     pub specular_mv: Option<ID3D12Resource>,
     pub packed: bool,
@@ -456,17 +499,21 @@ pub(crate) fn gather(
         return fallback(&format!("G-buffer {} not bound in the last {FRESH_FRAMES} frames", gbuffer::pass_key(&map.pass)));
     }
     let mut held = Vec::new();
-    let mut hit_tex = None;
-    if env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
-        let noted = *HIT.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some((res, frame)) = noted
-            && now.saturating_sub(frame) <= FRESH_FRAMES
-            && let Ok(tex) = prepared_texture(list, res, "specular hit distance", &mut held, [1, 1])
-            && matches!(unsafe { tex.GetDesc() }.Format.0 as u32, 41 | 54)
-        {
-            hit_tex = Some(tex);
-        }
-    }
+    let candidates = std::mem::take(&mut *HIT.lock().unwrap_or_else(|e| e.into_inner()));
+    let (hit_tex, hit_source) = if map.converts() && view().is_some()
+        && env_flag("LARP_RR_HIT").or_else(|| env_flag("DARNER_RR_HIT")) != Some(false) {
+        [HitSource::Resolved, HitSource::Half].into_iter().zip(candidates).find_map(|(source, candidate)| {
+            let (pin, observed) = candidate?;
+            if observed != epoch { return None; }
+            let host = crate::resource::host_copy_made(pin.get())?;
+            // SAFETY: pin and host keep the resource alive.
+            if !source.matches(unsafe { host.texture.GetDesc() }, render) { return None; }
+            let tex = crate::dlss::input_resource(list, pin.get())?.clone();
+            if !source.matches(unsafe { tex.GetDesc() }, render) { return None; }
+            held.push(pin);
+            Some((tex, source))
+        }).unzip()
+    } else { (None, None) };
     let mut slot_tex = |slot: usize, name: &str| -> Result<ID3D12Resource, String> {
         let addr = bound.slot(slot).ok_or_else(|| format!("{name}: slot {slot} missing"))?;
         prepared_texture(list, addr, name, &mut held, render)
@@ -522,6 +569,7 @@ pub(crate) fn gather(
             normals,
             roughness: None,
             hit: hit_tex.map(|_| hit_out),
+            hit_source,
             reactive: reactive_color.map(|_| reactive_out),
             specular_mv,
             packed: true,
@@ -549,17 +597,13 @@ pub(crate) fn gather(
         },
     };
     let specular_mv = map.specular_motion.and_then(|s| slot_tex(s, "specular motion vectors").ok());
-    let hit = hit_tex.filter(|t| {
-        // SAFETY: live texture.
-        let desc = unsafe { t.GetDesc() };
-        desc.Width >= u64::from(render[0]) && desc.Height >= render[1]
-    });
     Some(Guides {
         albedo,
         specular,
         normals,
         roughness,
-        hit,
+        hit: None,
+        hit_source: None,
         reactive: None,
         specular_mv,
         packed: map.roughness == Roughness::Packed,
@@ -571,6 +615,24 @@ pub(crate) fn gather(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hit_guide_requires_the_expected_dimensions_and_float_layout() {
+        use windows::Win32::Graphics::{Direct3D12::*, Dxgi::Common::*};
+        let render = [1920, 1080];
+        let mut d = D3D12_RESOURCE_DESC { Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D, Width: 1920, Height: 1080,
+            DepthOrArraySize: 1, SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 }, Format: DXGI_FORMAT_R16G16B16A16_FLOAT, ..Default::default() };
+        assert!(HitSource::Resolved.matches(d, render));
+        assert!(!HitSource::Half.matches(d, render));
+        d.Width = 960; d.Height = 540; d.Format = DXGI_FORMAT_R16G16_FLOAT;
+        assert!(HitSource::Half.matches(d, render));
+        d.Format = DXGI_FORMAT_R32_FLOAT; // Primary depth in the old binding.
+        assert!(!HitSource::Half.matches(d, render));
+        d.Format = DXGI_FORMAT_R16G16_TYPELESS;
+        assert!(HitSource::Half.matches(d, render));
+        d.DepthOrArraySize = 2;
+        assert!(!HitSource::Half.matches(d, render));
+    }
 
     #[test]
     fn built_in_map_matches_default_gbuffer() {
