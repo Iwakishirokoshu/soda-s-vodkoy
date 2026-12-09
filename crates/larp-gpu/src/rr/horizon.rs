@@ -1,5 +1,6 @@
 //! Manual burst, no matching of pixels or disk polling. GPU copies belong to the
 //! original command list; only its fence callback may map or hand them to the writer.
+pub(crate) mod probe;
 use super::snapshot;
 use crate::{barriers, host::HostList, object::This, pipeline::host::HostPipeline};
 use std::{
@@ -55,7 +56,7 @@ pub fn enabled() -> bool {
     *E.get_or_init(|| std::env::var_os("LARP_RR_CAPTURE_DIR").is_some())
 }
 pub(crate) fn pending() -> bool {
-    STAGE_BYTES.load(Relaxed) != 0 || RR_BYTES.load(Relaxed) != 0
+    STAGE_BYTES.load(Relaxed) != 0 || RR_BYTES.load(Relaxed) != 0 || probe::pending()
 }
 pub(crate) fn active() -> bool {
     LIVE.load(Acquire)
@@ -110,6 +111,7 @@ pub(crate) struct Clip {
     selected: Mutex<HashMap<(u64, u32), Vec<usize>>>,
     binds: Mutex<HashMap<(u64, u64), (usize, u64, bool, &'static str)>>,
     budget: Mutex<Budget>,
+    probe_budget: Mutex<[u64; BUCKETS]>,
     index: Mutex<BufWriter<File>>,
     saved: AtomicU64,
     miss: AtomicU64,
@@ -379,6 +381,7 @@ pub(crate) fn arm() {
         selected: Default::default(),
         binds: Default::default(),
         budget: Default::default(),
+        probe_budget: Mutex::new([0; BUCKETS]),
         index: Mutex::new(index),
         saved: 0.into(),
         miss: 0.into(),
@@ -542,37 +545,39 @@ struct Job {
     _lease: Lease,
     meta: String,
 }
-fn writer() -> Option<&'static SyncSender<Job>> {
+fn writer(probe: bool) -> Option<&'static SyncSender<Job>> {
     static TX: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
-    TX.get_or_init(|| {
-        let (tx, rx) = mpsc::sync_channel::<Job>(4096);
-        std::thread::Builder::new()
-            .name("horizon disk".into())
-            .spawn(move || {
-                for j in rx {
-                    let result = (|| -> io::Result<()> {
-                        fs::write(j.clip.dir.join(format!("{}.raw", j.name)), j.raw)?;
-                        if !j.ppm.is_empty() {
-                            fs::write(j.clip.dir.join(format!("{}.ppm", j.name)), j.ppm)?;
+    static PROBE: OnceLock<Option<SyncSender<Job>>> = OnceLock::new();
+    (if probe { &PROBE } else { &TX })
+        .get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<Job>(4096);
+            std::thread::Builder::new()
+                .name("horizon disk".into())
+                .spawn(move || {
+                    for j in rx {
+                        let result = (|| -> io::Result<()> {
+                            fs::write(j.clip.dir.join(format!("{}.raw", j.name)), j.raw)?;
+                            if !j.ppm.is_empty() {
+                                fs::write(j.clip.dir.join(format!("{}.ppm", j.name)), j.ppm)?;
+                            }
+                            Ok(())
+                        })();
+                        let status = match &result {
+                            Ok(()) => "saved".to_string(),
+                            Err(e) => format!("write failed {e}"),
+                        };
+                        let _ = writeln!(lock(&j.clip.index), "{}\t{status}", j.meta);
+                        if let Err(e) = result {
+                            j.clip.skip(&format!("write failed {e}"))
+                        } else {
+                            j.clip.saved.fetch_add(1, Relaxed);
                         }
-                        Ok(())
-                    })();
-                    let status = match &result {
-                        Ok(()) => "saved".to_string(),
-                        Err(e) => format!("write failed {e}"),
-                    };
-                    let _ = writeln!(lock(&j.clip.index), "{}\t{status}", j.meta);
-                    if let Err(e) = result {
-                        j.clip.skip(&format!("write failed {e}"))
-                    } else {
-                        j.clip.saved.fetch_add(1, Relaxed);
                     }
-                }
-            })
-            .ok()?;
-        Some(tx)
-    })
-    .as_ref()
+                })
+                .ok()?;
+            Some(tx)
+        })
+        .as_ref()
 }
 impl Image {
     fn failed(&self, why: &str) {
@@ -599,7 +604,17 @@ impl Image {
         }
         let approx = (row * (self.bottom - self.top) as usize) as u64
             + if self.overview { 512 * 1024 } else { 0 };
-        let Some(cpu_lease) = Lease::take(&DISK_BYTES, approx, 8 * 1024 * MIB) else {
+        let paired = self.name.ends_with("-probe-pair");
+        let pool = if paired { &probe::DISK } else { &DISK_BYTES };
+        let Some(cpu_lease) = Lease::take(
+            pool,
+            approx,
+            if paired {
+                4 * 1024 * MIB
+            } else {
+                8 * 1024 * MIB
+            },
+        ) else {
             self.failed("disk RAM queue full");
             return;
         };
@@ -649,7 +664,7 @@ impl Image {
             _lease: cpu_lease,
             meta: self.meta,
         };
-        let dropped = match writer() {
+        let dropped = match writer(paired) {
             Some(tx) => tx.try_send(j).err().map(|e| match e {
                 mpsc::TrySendError::Full(j) | mpsc::TrySendError::Disconnected(j) => j,
             }),

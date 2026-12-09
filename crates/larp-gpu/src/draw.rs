@@ -5839,7 +5839,9 @@ impl State {
                     #[cfg(feature = "diagnostics")]
                     let recorded = self.record_before(list, false, || format!("mesh {x}"));
                     // SAFETY: an open list with everything set.
+                    let horizon = if crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("mesh x={x}")) } else { None };
                     unsafe { l6.DispatchMesh(x, 1, 1) };
+                    if let Some(h) = horizon { h.after(list); }
                     #[cfg(feature = "diagnostics")]
                     crate::passrec::after(list, recorded);
                     #[cfg(feature = "diagnostics")]
@@ -7447,10 +7449,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let horizon = if crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("draw count={count} instances={instances} from={from}")) } else { None };
             unsafe {
                 list.list
                     .DrawInstanced(count, instances, from, first_instance)
             };
+            if let Some(h) = horizon { h.after(list); }
             if hud.is_some() { scissors(list, &self.scissors); }
             if frontend.is_some() {
                 viewports(list, &self.viewports);
@@ -7747,10 +7751,12 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
+            let horizon = if crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("indexed indices={indices} instances={instances} first={first}")) } else { None };
             unsafe {
                 list.list
                     .DrawIndexedInstanced(indices, instances, first, base, first_instance)
             };
+            if let Some(h) = horizon { h.after(list); }
             if hud.is_some() {
                 scissors(list, &self.scissors);
                 viewports(list, &self.viewports);
@@ -7978,6 +7984,7 @@ impl State {
         });
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
+        let horizon = if kind != DISPATCH && crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("indirect kind={kind} max={max} stride={stride}")) } else { None };
         if let (Some((param, _)), Some(signature)) = (parts, counted) {
             list.keep(signature);
             // The preparation shader wrote the records and their count to this same slot.
@@ -8013,6 +8020,7 @@ impl State {
         self.cells_after(list, cells);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
+        if let Some(h) = horizon { h.after(list); }
         if kind == DISPATCH {
             DISPATCHED.fetch_add(1, Ordering::Relaxed);
         } else {

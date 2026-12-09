@@ -1876,6 +1876,7 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
                     crate::rr::snapshot::before(token, list, title_color, title_out, guides.reactive.as_ref(),
                         render, upscale, pre_exposure, jitter, usable_hit)
                 });
+                if crate::rr::horizon::enabled() { crate::rr::horizon::probe::observe(color as usize); }
                 let clip=crate::rr::horizon::current();
                 if let Some(c)=&clip {
                     c.rr_info(list,dispatch,render,upscale,jitter,pre_exposure,frame_ms,usable_hit,wtv);

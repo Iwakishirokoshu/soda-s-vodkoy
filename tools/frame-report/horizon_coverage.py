@@ -37,9 +37,9 @@ def coverage(clip):
         import csv
         with index.open(encoding="utf-8") as f:
             indexed = {r["stem"] for r in csv.DictReader(f, delimiter="\t") if r["status"] == "saved"}
-    print("seconds     presents  stage windows   stage images  RR in  RR out  skips  event rows")
+    print("seconds     presents  stage windows   stage images  RR in  RR out  draw pairs  skips  event rows")
     for i, b in enumerate(bins):
-        print(f"{i*.25:.2f}..{(i+1)*.25:.2f} {b['presents']:8} {len(b.get('wins', ())):14} {b['stage']:14} {b['rr-input']:6} {b['rr-output']:7} {b['skips']:6} {b['rows']:10}")
+        print(f"{i*.25:.2f}..{(i+1)*.25:.2f} {b['presents']:8} {len(b.get('wins', ())):14} {b['stage']:14} {b['rr-input']:6} {b['rr-output']:7} {b['probe-pair']:10} {b['skips']:6} {b['rows']:10}")
     print(f"Raw files without a copy event: {len(raw-copied)}")
     if index.exists():
         print(f"Raw files without submit-copy: {len(raw-submitted)}; raw/index disagreements: {len(raw^indexed)}")

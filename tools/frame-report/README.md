@@ -24,3 +24,19 @@ coverage counts reports containing each metric. Queue waits may overlap.
 When the log includes the card-memory summary, the CSV also records per-window
 VRAM and shared GPU-memory use and budgets. The JSON reports peak VRAM and
 shared-memory use, their peak budget percentages, and per-field coverage.
+
+### Horizon draw probes
+
+With the diagnostic launcher and RR active, Ctrl+[ records the normal two-second clip.
+For graphics draws targeting the recently observed native RR color in phases 11, 13 and 14,
+one probe-pair file holds samples before and after the same draw on the same command list.
+An indirect batch is a single operation. UAV writes, copies and clears are outside the draw hooks.
+The image is little-endian RGBA16F at native width. The first half contains rows before the
+operation, the second half contains matching rows after it. Use the actual ROI start and step
+from frames.tsv or probe-begin. Every 16th row of the horizon band is retained.
+For a rectangle selected in a native RR frame, run
+`python tools/frame-report/horizon_pairs.py CLIP RECORD_WINDOW X Y WIDTH HEIGHT`.
+Coordinates refer to the full native image, including the vertical offset of the saved horizon band.
+Cross-check the RR dispatch, actual host resource and submissions before assigning a cause.
+A missing pair, a feature between sampled rows or a draw which just composites a bad input
+does not identify the shader that originally produced the defect.
