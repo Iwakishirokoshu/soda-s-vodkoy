@@ -342,7 +342,40 @@ pub(crate) fn arm() {
  collect_logs(&clip,offsets);clip.note(format_args!("stop\treadbacks may still be landing"));tracing::info!(target:"larp_gpu::host",folder=%clip.dir.display(),"horizon capture stopped");
  }).is_err(){LIVE.store(false,Release);slot.take();}
 }
+fn chord_edge(prev: &AtomicBool, down: bool) -> bool {
+    let was = prev.swap(down, AcqRel);
+    down && !was
+}
+
+fn poll_capture_key() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_CONTROL, VK_OEM_4};
+    use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowThreadProcessId};
+    static WAS_DOWN: AtomicBool = AtomicBool::new(false);
+    if !enabled() {
+        return;
+    }
+    // Only consult the foreground owner while the chord is actually held.
+    let down = unsafe {
+        GetAsyncKeyState(i32::from(VK_OEM_4.0)) < 0 && GetAsyncKeyState(i32::from(VK_CONTROL.0)) < 0
+    };
+    if !chord_edge(&WAS_DOWN, down) {
+        return;
+    }
+    let mut pid = 0;
+    let ours = unsafe {
+        let w = GetForegroundWindow();
+        !w.is_invalid()
+            && GetWindowThreadProcessId(w, Some(&mut pid)) != 0
+            && pid == std::process::id()
+    };
+    if ours {
+        tracing::info!(target:"larp_gpu::host","horizon hotkey observed at native present");
+        arm();
+    }
+}
+
 pub(crate) fn present(f: u64) {
+    poll_capture_key();
     if let Some(c) = current() {
         c.note(format_args!(
             "native-present\tframe={f} host_submission_counter={}",
@@ -361,6 +394,10 @@ pub(crate) fn submit(l: &HostList, retained: Option<Arc<Clip>>) {
 }
 pub(crate) fn bind(l: &HostList, p: &HostPipeline, targets: &[usize], compute: bool) {
     if let Some(c) = current() {
+        // Reserve the tail of the timeline for copies, RR dispatches and submits.
+        if c.events.load(Relaxed) >= 100_000 {
+            return;
+        }
         let key = p.pso.as_raw() as usize;
         let tg = targets
             .iter()
@@ -541,6 +578,14 @@ impl Image {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn capture_chord_requires_release_to_rearm() {
+        let latch = AtomicBool::new(false);
+        assert_eq!(
+            [false, true, true, false, true].map(|d| chord_edge(&latch, d)),
+            [false, true, false, false, true]
+        );
+    }
     #[test]
     fn horizon_band_includes_reported_sunset() {
         let b = band(1920, 1088);
