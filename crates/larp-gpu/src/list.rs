@@ -235,15 +235,16 @@ pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
 /// All the host lists a closed title list was recorded into, in order: its
 /// earlier parts (cut at its value writes and waits), then its current
 /// one. For a submission that runs them at once, which takes only lists
-/// without waits.
-pub(crate) fn host_lists_of<'a>(this: This) -> Vec<&'a crate::host::HostList> {
-    if this.is_null() {
-        return Vec::new();
-    }
-    // SAFETY: the title passes one of our lists, closed: nothing records
-    // into it.
-    let list = unsafe { &*this.cast::<List>() };
-    list.earlier.iter().map(|p| &p.host).chain(list.host.as_ref()).collect()
+/// without waits. Consume the iterator before detaching or resetting the list.
+pub(crate) fn host_lists_of<'a>(this: This) -> impl Iterator<Item = &'a crate::host::HostList> {
+    // SAFETY: the title passes null or one of our closed lists. Its parts
+    // and current host list remain in place while the caller reads them.
+    let list = unsafe { this.cast::<List>().as_ref() };
+    let (earlier, host) = match list {
+        Some(list) => (list.earlier.as_slice(), list.host.as_ref()),
+        None => (&[][..], None),
+    };
+    earlier.iter().map(|p| &p.host).chain(host)
 }
 
 /// Runs `f` on the host list and draw state of the title's list `this`, if it is one of
@@ -809,23 +810,30 @@ fn taking(list: &List, host: &crate::host::HostList) {
 /// writes ([`end_at_write`]) gives its parts in order, its upload memory and
 /// draw state going with the last.
 pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
+    detach_with(lists, spare_list)
+}
+
+fn detach_with(
+    lists: &[This],
+    mut make_spare: impl FnMut(usize) -> Option<crate::host::HostList>,
+) -> (Vec<Detached>, Vec<usize>) {
     let mut taken: Vec<Detached> = Vec::new();
-    // The lists taken, with the places of their host lists in `taken`.
-    let mut seen: Vec<(This, Vec<usize>)> = Vec::new();
+    // Each title list's parts occupy a contiguous range in taken.
+    let mut seen: Vec<(This, std::ops::Range<usize>)> = Vec::new();
     let mut order = Vec::new();
     for &this in lists {
         if this.is_null() {
             continue;
         }
         if let Some((_, places)) = seen.iter().find(|(t, _)| *t == this) {
-            order.extend_from_slice(places);
+            order.extend(places.clone());
             continue;
         }
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         let kind = list.host.as_ref().map_or_else(|| crate::queues::allocator_kind(list.kind), |host| host.allocator_kind);
-        let Some(fresh) = spare_list(kind) else {
+        let Some(fresh) = make_spare(kind) else {
             continue;
         };
         let Some(host) = list.host.replace(fresh) else {
@@ -836,22 +844,21 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
         let uploads = std::mem::take(&mut *list.uploads.lock().unwrap_or_else(|e| e.into_inner()));
         let spare = spare_state();
         let state = std::mem::replace(&mut *list.state.lock().unwrap_or_else(|e| e.into_inner()), spare);
-        let mut places = Vec::with_capacity(earlier.len() + 1);
+        let start = taken.len();
         for part in earlier {
-            places.push(taken.len());
             taken.push(Detached {
                 host: part.host,
                 _uploads: Vec::new(),
                 _state: None,
             });
         }
-        places.push(taken.len());
         taken.push(Detached {
             host,
             _uploads: uploads,
             _state: Some(state),
         });
-        order.extend_from_slice(&places);
+        let places = start..taken.len();
+        order.extend(places.clone());
         seen.push((this, places));
     }
     (taken, order)
@@ -3217,6 +3224,38 @@ mod pix_table_tests {
             color: MarkerColor::None,
             timestamp: 0,
         }
+    }
+
+    #[test]
+    fn split_and_repeated_lists_preserve_host_order() {
+        use windows::core::Interface;
+
+        let (first_part, _) = mock_host_list();
+        let (last_part, _) = mock_host_list();
+        let (single, _) = mock_host_list();
+        let expected = [first_part.list.as_raw(), last_part.list.as_raw(), single.list.as_raw()];
+        let mut split_list = test_list(last_part);
+        split_list.earlier.push(Part { waits: Vec::new(), host: first_part });
+        let mut single_list = test_list(single);
+        let split: This = std::ptr::from_mut(&mut *split_list).cast();
+        let single: This = std::ptr::from_mut(&mut *single_list).cast();
+        let lists = [split, std::ptr::null(), single, split];
+
+        let visited: Vec<_> = lists
+            .iter()
+            .flat_map(|&list| host_lists_of(list))
+            .map(|host| host.list.as_raw())
+            .collect();
+        assert_eq!(visited, [expected[0], expected[1], expected[2], expected[0], expected[1]]);
+
+        let mut replacements = 0;
+        let (taken, order) = detach_with(&lists, |_| {
+            replacements += 1;
+            Some(mock_host_list().0)
+        });
+        assert_eq!(replacements, 2);
+        assert_eq!(taken.iter().map(|part| part.host.list.as_raw()).collect::<Vec<_>>(), expected);
+        assert_eq!(order, [0, 1, 2, 0, 1]);
     }
 
     #[test]

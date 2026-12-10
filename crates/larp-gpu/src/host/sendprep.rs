@@ -83,8 +83,8 @@ struct Summary {
     non_carded_refreshes: Vec<usize>,
 }
 
-fn summary(
-    hosts: &[&super::HostList],
+fn summary<'a>(
+    hosts: impl Iterator<Item = &'a super::HostList>,
     line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
 ) -> Summary {
     use super::Step;
@@ -293,25 +293,23 @@ fn plan_bounds(sums: &[Summary], split: Split) -> Vec<usize> {
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
 /// reaches `min_weight`, stopping as soon as the threshold is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool {
+fn reaches_min_weight<'a>(hosts: impl Iterator<Item = &'a super::HostList>, min_weight: u64) -> bool {
     let mut weight = 0u64;
-    for group in hosts {
-        for h in group {
-            let d = h.deferred();
-            weight += 1 + d.copies.len() as u64;
-            if weight >= min_weight {
-                return true;
-            }
-            for step in &d.copies {
-                match step {
-                    &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
-                        weight += (len >> 16) as u64;
-                        if weight >= min_weight {
-                            return true;
-                        }
+    for h in hosts {
+        let d = h.deferred();
+        weight += 1 + d.copies.len() as u64;
+        if weight >= min_weight {
+            return true;
+        }
+        for step in &d.copies {
+            match step {
+                &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
+                    weight += (len >> 16) as u64;
+                    if weight >= min_weight {
+                        return true;
                     }
-                    _ => {}
                 }
+                _ => {}
             }
         }
     }
@@ -336,9 +334,8 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
     let split = split();
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
-    let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts, split.min_weight) {
-        drop(hosts);
+    let hosts = lists.iter().flat_map(|&l| crate::list::host_lists_of(l));
+    if !reaches_min_weight(hosts, split.min_weight) {
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
         drop(submitted);
@@ -349,7 +346,10 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+    let sums: Vec<Summary> = lists
+        .iter()
+        .map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy))))
+        .collect();
     let bounds = plan_bounds(&sums, split);
     if bounds.len() > 2 {
         static FIRST_SPLIT: std::sync::Once = std::sync::Once::new();
