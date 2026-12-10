@@ -80,13 +80,10 @@
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
-use windows::Win32::Graphics::Direct3D12::{
-    D3D12_BARRIER_GROUP, D3D12_BARRIER_GROUP_0, D3D12_BARRIER_TYPE_GLOBAL, D3D12_BARRIER_TYPE_TEXTURE,
-    D3D12_GLOBAL_BARRIER, D3D12_TEXTURE_BARRIER, ID3D12GraphicsCommandList, ID3D12GraphicsCommandList7, ID3D12Resource,
-};
+use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use crate::host::HostList;
+use crate::host::{Host, HostList};
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -222,6 +219,11 @@ fn written_layout(layout: u32) -> bool {
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    let layout = if crate::host::host_if_initialized().is_some_and(Host::has_native_compute) {
+        shared_layout(layout)
+    } else {
+        layout
+    };
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -254,6 +256,24 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
         sync
     };
     (layout, access, sync)
+}
+
+/// Queue-exclusive aliases with a matching cross-queue layout. Keep the
+/// DIRECT aliases that admit additional accesses (UAV and depth/resolve).
+fn shared_layout(layout: u32) -> u32 {
+    let layout = D3D12_BARRIER_LAYOUT(layout as i32);
+    match layout {
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_UNORDERED_ACCESS | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_UNORDERED_ACCESS =>
+            LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_GENERIC_READ => LAYOUT_GENERIC_READ,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_SHADER_RESOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_SHADER_RESOURCE =>
+            LAYOUT_SHADER_RESOURCE,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_SOURCE | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_SOURCE =>
+            LAYOUT_COPY_SOURCE,
+        D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COPY_DEST | D3D12_BARRIER_LAYOUT_COMPUTE_QUEUE_COPY_DEST =>
+            LAYOUT_COPY_DEST,
+        _ => layout.0 as u32,
+    }
 }
 
 /// The layout a title texture's host texture is made in for the layout the
@@ -1067,6 +1087,83 @@ pub(crate) fn wait(list: &HostList, wait: Wait) {
 /// One `Barrier` call of the global barriers `globals` and the texture
 /// barriers `textures` (not both empty), a group of each kind there is.
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    let compute = crate::host::host_if_initialized().is_some_and(Host::has_native_compute)
+        && unsafe { list7.GetType() } == D3D12_COMMAND_LIST_TYPE_COMPUTE;
+    if compute {
+        let globals = globals.iter().map(|g| Global {
+            sync: g.sync.map(compute_sync),
+            // A global barrier changes no layouts. COMMON conservatively
+            // covers accesses whose individual flags require DIRECT.
+            access: g.access.map(|a| if a & !COMPUTE_ACCESS != 0 { ACCESS_COMMON } else { a }),
+        }).collect::<Vec<_>>();
+        let textures = textures.iter().map(|t| {
+            validate_compute_texture(t);
+            Texture { sync: t.sync.map(compute_sync), ..*t }
+        }).collect::<Vec<_>>();
+        record_groups(list7, &globals, &textures);
+    } else {
+        record_groups(list7, globals, textures);
+    }
+}
+
+const COMPUTE_ACCESS: u32 = (
+    D3D12_BARRIER_ACCESS_CONSTANT_BUFFER.0 | D3D12_BARRIER_ACCESS_UNORDERED_ACCESS.0
+    | D3D12_BARRIER_ACCESS_SHADER_RESOURCE.0 | D3D12_BARRIER_ACCESS_INDIRECT_ARGUMENT.0
+    | D3D12_BARRIER_ACCESS_COPY_SOURCE.0 | D3D12_BARRIER_ACCESS_COPY_DEST.0
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_READ.0
+    | D3D12_BARRIER_ACCESS_RAYTRACING_ACCELERATION_STRUCTURE_WRITE.0
+) as u32 | ACCESS_NO_ACCESS;
+
+fn compute_sync(sync: u32) -> u32 {
+    const COMPUTE_SYNC: u32 = (
+        D3D12_BARRIER_SYNC_ALL.0 | D3D12_BARRIER_SYNC_COMPUTE_SHADING.0 | D3D12_BARRIER_SYNC_RAYTRACING.0
+        | D3D12_BARRIER_SYNC_COPY.0 | D3D12_BARRIER_SYNC_EXECUTE_INDIRECT.0 | D3D12_BARRIER_SYNC_ALL_SHADING.0
+        | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING.0 | D3D12_BARRIER_SYNC_CLEAR_UNORDERED_ACCESS_VIEW.0
+        | D3D12_BARRIER_SYNC_BUILD_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_COPY_RAYTRACING_ACCELERATION_STRUCTURE.0
+        | D3D12_BARRIER_SYNC_EMIT_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO.0
+    ) as u32;
+    assert_eq!(sync & D3D12_BARRIER_SYNC_SPLIT.0 as u32, 0, "native COMPUTE: split barrier");
+    if sync & !COMPUTE_SYNC != 0 { SYNC_ALL } else { sync }
+}
+
+fn compute_texture_side(layout: u32, access: u32, other_layout: u32) -> bool {
+    let supported = match layout {
+        LAYOUT_COMMON => ACCESS_SHADER_RESOURCE | ACCESS_COPY_DEST | ACCESS_COPY_SOURCE,
+        LAYOUT_GENERIC_READ => ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE,
+        LAYOUT_SHADER_RESOURCE => ACCESS_SHADER_RESOURCE,
+        LAYOUT_UNORDERED_ACCESS => ACCESS_UNORDERED_ACCESS,
+        LAYOUT_COPY_SOURCE => ACCESS_COPY_SOURCE,
+        LAYOUT_COPY_DEST => ACCESS_COPY_DEST,
+        LAYOUT_UNDEFINED if layout == other_layout => COMPUTE_ACCESS,
+        LAYOUT_UNDEFINED => return access == ACCESS_NO_ACCESS,
+        _ => return false,
+    };
+    access == ACCESS_NO_ACCESS || access & !supported == 0
+}
+
+fn validate_compute_texture(t: &Texture) {
+    assert!(
+        compute_texture_side(t.layout[0], t.access[0], t.layout[1])
+        && compute_texture_side(t.layout[1], t.access[1], t.layout[0]),
+        "native COMPUTE: unsupported texture barrier layouts {:?}, accesses {:#x?}, sync {:#x?}, subresources {:?}",
+        t.layout, t.access, t.sync, t.sub,
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn compute_texture_barriers_require_compatible_layouts_and_accesses() {
+    assert!(compute_texture_side(LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE, LAYOUT_COPY_DEST));
+    assert!(!compute_texture_side(LAYOUT_RENDER_TARGET, ACCESS_COMMON, LAYOUT_GENERIC_READ));
+    assert!(!compute_texture_side(LAYOUT_COMMON, ACCESS_UNORDERED_ACCESS, LAYOUT_GENERIC_READ));
+    assert!(!compute_texture_side(LAYOUT_DIRECT_GENERIC_READ, ACCESS_COMMON, LAYOUT_GENERIC_READ));
+    assert!(compute_texture_side(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, LAYOUT_COPY_DEST));
+    assert_eq!(compute_sync(D3D12_BARRIER_SYNC_RAYTRACING.0 as u32), D3D12_BARRIER_SYNC_RAYTRACING.0 as u32);
+    assert_eq!(compute_sync(D3D12_BARRIER_SYNC_PIXEL_SHADING.0 as u32), SYNC_ALL);
+}
+
+fn record_groups(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1125,6 +1222,13 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if list.is_compute() {
+            for texture in &read.textures {
+                validate_compute_texture(texture);
+            }
+            assert!(read.twins.iter().all(|(inward, _, twin, _)| *inward || twin.plane.is_none()),
+                "native COMPUTE: depth-twin draw requires DIRECT");
+        }
         for (texture, &(at, says)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture.sub, texture.layout[1], says);
         }

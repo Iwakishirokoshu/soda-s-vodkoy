@@ -8,7 +8,7 @@
 
 pub(crate) mod parallel_streamline;
 
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
@@ -223,6 +223,7 @@ pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
     /// The host queues, by `crate::queues::GRAPHICS` and `COMPUTE`.
     queues: [ID3D12CommandQueue; 2],
+    compute_helpers: Option<ComputeHelpers>,
     /// Each queue's fence, signalled behind what goes to it.
     fences: [ID3D12Fence; 2],
     /// The last value signalled on each queue's fence, behind the
@@ -3400,10 +3401,31 @@ fn create() -> windows::core::Result<Host> {
                 ..Default::default()
             })?,
         };
-        let compute: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
-            Type: crate::queues::COMPUTE_TYPE,
-            ..Default::default()
-        })?;
+        let make_queue = |kind| device.CreateCommandQueue::<ID3D12CommandQueue>(&D3D12_COMMAND_QUEUE_DESC {
+            Type: kind, ..Default::default()
+        });
+        let native_compute = if crate::queues::native_compute_requested() {
+            (|| -> windows::core::Result<_> {
+                let queue = make_queue(D3D12_COMMAND_LIST_TYPE_COMPUTE)?;
+                let direct = make_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
+                Ok(Some((queue, ComputeHelpers {
+                    direct, fence, sequence: AtomicU64::new(0), said: std::sync::Once::new(),
+                })))
+            })().unwrap_or_else(|error| {
+                tracing::warn!(%error, "native compute unavailable; using DIRECT for title compute");
+                None
+            })
+        } else {
+            None
+        };
+        let (compute, compute_helpers) = match native_compute {
+            Some((queue, helpers)) => {
+                tracing::info!("native compute queue created (LARP_ASYNC_COMPUTE=1)");
+                (queue, Some(helpers))
+            }
+            None => (make_queue(D3D12_COMMAND_LIST_TYPE_DIRECT)?, None),
+        };
         let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let compute_fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
         let copy_queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
@@ -3473,6 +3495,7 @@ fn create() -> windows::core::Result<Host> {
         Ok(Host {
             device,
             queues: [queue, compute],
+            compute_helpers,
             fences: [fence, compute_fence],
             submitted: Mutex::new([0; 2]),
             signalled: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
@@ -3791,7 +3814,81 @@ fn refresh_cache_put(list_id: u64, epoch: u64, shadow: usize, address: usize, le
     });
 }
 
+/// DIRECT-only helper work within a title COMPUTE submission.
+struct ComputeHelpers {
+    direct: ID3D12CommandQueue,
+    fence: ID3D12Fence,
+    sequence: AtomicU64,
+    said: std::sync::Once,
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 GPU and LARP_ASYNC_COMPUTE=1"]
+fn native_compute_dispatch_with_direct_helpers() {
+    use windows::Win32::Graphics::Direct3D::{Fxc::D3DCompile, ID3DBlob};
+
+    let host = host().expect("D3D12 host");
+    assert!(host.has_native_compute());
+    let root = root_signature_from_params(&host.device, &[
+        root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        root_param_constants(0, 1),
+    ]).unwrap();
+    let output = host.uav_buffer(Pool::Bind, 4).unwrap();
+    let readback = host.read_back_buffer(Pool::ReadBack, 4).unwrap();
+    let compute = host.new_title_list(false, crate::allocators::COMPUTE).unwrap();
+    let direct = host.new_title_list(false, crate::allocators::DIRECT).unwrap();
+    let source = b"RWByteAddressBuffer output : register(u0);
+        cbuffer Input : register(b0) { uint value; }
+        [numthreads(1,1,1)] void main() { output.Store(0, value); }";
+
+    // SAFETY: commands use resources kept alive until the logical queue fence.
+    unsafe {
+        let mut code: Option<ID3DBlob> = None;
+        D3DCompile(source.as_ptr().cast(), source.len(), windows::core::PCSTR::null(),
+            None, None, windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).unwrap();
+        let code = code.unwrap();
+        let pso: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+            ..Default::default()
+        }).unwrap();
+        let queue = crate::queues::COMPUTE;
+        for expected in [0x12345678, 0x87654321] {
+            direct.open();
+            compute.open();
+            assert_eq!(direct.list.GetType(), D3D12_COMMAND_LIST_TYPE_DIRECT);
+            assert_eq!(compute.list.GetType(), D3D12_COMMAND_LIST_TYPE_COMPUTE);
+            compute.list.SetComputeRootSignature(&root);
+            compute.list.SetComputeRootUnorderedAccessView(0, output.GetGPUVirtualAddress());
+            compute.list.SetComputeRoot32BitConstant(1, expected, 0);
+            compute.list.SetPipelineState(&pso);
+            compute.list.Dispatch(1, 1, 1);
+            compute.close();
+            direct.list.CopyBufferRegion(&readback, 0, &output, 0, 4);
+            direct.close();
+
+            let lists = [Some(compute.list.cast().unwrap()), Some(direct.list.cast().unwrap())];
+            let mut submitted = host.submitted.lock().unwrap();
+            host.execute_group(queue, &lists).unwrap();
+            let value = host.signal(&mut submitted, queue).unwrap();
+            drop(submitted);
+            let event = CreateEventW(None, false, false, None).unwrap();
+            host.fences[queue].SetEventOnCompletion(value, event).unwrap();
+            let waited = WaitForSingleObject(event, 10_000);
+            windows::Win32::Foundation::CloseHandle(event).unwrap();
+            assert_eq!(waited, windows::Win32::Foundation::WAIT_OBJECT_0);
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut data = std::ptr::null_mut();
+            readback.Map(0, None, Some(&mut data)).unwrap();
+            assert_eq!(data.cast::<u32>().read(), expected);
+            readback.Unmap(0, Some(&D3D12_RANGE::default()));
+        }
+    }
+}
+
 pub(crate) struct HostList {
+    pub(crate) allocator_kind: usize,
     pub(crate) list: ID3D12GraphicsCommandList,
     /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
     /// (`crate::barriers`): cast once when the list is made.
@@ -9291,24 +9388,32 @@ impl Host {
     /// A new list, open for recording on one of this thread's allocators.
     #[track_caller]
     pub(crate) fn new_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(true)
+        self.counted_list(true, crate::allocators::DIRECT)
     }
 
-    /// A new list, closed and on no allocator, as one given back is
-    /// ([`HostList::release`]): [`HostList::reset`] opens it.
-    #[track_caller]
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn new_closed_list(&self) -> windows::core::Result<HostList> {
-        self.counted_list(false)
+        self.counted_list(false, crate::allocators::DIRECT)
+    }
+
+    /// A new title list. A closed list takes its allocator at reset.
+    #[track_caller]
+    pub(crate) fn new_title_list(&self, open: bool, allocator_kind: usize) -> windows::core::Result<HostList> {
+        self.counted_list(open, allocator_kind)
+    }
+
+    pub(crate) fn has_native_compute(&self) -> bool {
+        self.compute_helpers.is_some()
     }
 
     #[track_caller]
-    fn counted_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn counted_list(&self, open: bool, allocator_kind: usize) -> windows::core::Result<HostList> {
         crate::made::at("host list", 0);
         #[cfg(feature = "diagnostics")]
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         let before = private_bytes();
-        let list = self.make_list(open);
+        let list = self.make_list(open, allocator_kind);
         LISTS[0].fetch_add(1, Ordering::Relaxed);
         // (May shrink while a list is made, on another thread's account:
         // added as it is, the sum is what counts.)
@@ -9375,13 +9480,13 @@ impl Host {
 
     /// A host list, open on one of this thread's allocators or closed on
     /// none.
-    fn make_list(&self, open: bool) -> windows::core::Result<HostList> {
+    fn make_list(&self, open: bool, allocator_kind: usize) -> windows::core::Result<HostList> {
         let _zone = larp_tracy::zone!("host list made");
         let (lease, list) = if open {
-            let (lease, list) = crate::allocators::create(crate::allocators::DIRECT, &self.device)?;
+            let (lease, list) = crate::allocators::create(allocator_kind, &self.device)?;
             (Some(lease), list)
         } else {
-            (None, crate::allocators::closed_list(crate::allocators::DIRECT, &self.device)?)
+            (None, crate::allocators::closed_list(allocator_kind, &self.device)?)
         };
         {
             let prelude = OnceLock::new();
@@ -9389,6 +9494,7 @@ impl Host {
             crate::passes::watch(&list);
             let list7 = list.cast::<ID3D12GraphicsCommandList7>()?;
             Ok(HostList {
+                allocator_kind,
                 list,
                 list7,
                 deferred: Mutex::default(),
@@ -12257,8 +12363,7 @@ impl Host {
         // the signal is sent.)
         if !lists.is_empty() {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(lists) };
+            self.execute_group(queue, lists)?;
         }
         #[cfg(feature = "diagnostics")]
         {
@@ -12292,14 +12397,46 @@ impl Host {
         let mut start = 0;
         for &end in ends {
             crate::cardzones::sending(self, queue);
-            // SAFETY: closed lists and our queue.
-            unsafe { self.queues[queue].ExecuteCommandLists(&lists[start..end]) };
+            self.execute_group(queue, &lists[start..end])?;
             marks.push(self.signal(submitted, queue)?);
             crate::queues::marked(queue);
             start = end;
         }
         let last = self.send_lists(submitted, queue, &lists[start..])?;
         Ok((marks, last))
+    }
+
+    fn execute_group(&self, queue: usize, lists: &[Option<ID3D12CommandList>]) -> windows::core::Result<()> {
+        let native = &self.queues[queue];
+        let helpers = self.compute_helpers.as_ref().filter(|_| queue == crate::queues::COMPUTE);
+        // SAFETY: lists are closed, and all queues and the bridge fence belong to this device.
+        unsafe {
+            let Some(helpers) = helpers else {
+                native.ExecuteCommandLists(lists);
+                return Ok(());
+            };
+            let kind = |list: &Option<ID3D12CommandList>| list.as_ref().expect("null title list").GetType();
+            for list in lists {
+                assert!(matches!(kind(list), D3D12_COMMAND_LIST_TYPE_DIRECT | D3D12_COMMAND_LIST_TYPE_COMPUTE),
+                    "unexpected command list type on title compute queue");
+            }
+            for run in lists.chunk_by(|a, b| kind(a) == kind(b)) {
+                if kind(&run[0]) == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                    native.ExecuteCommandLists(run);
+                    helpers.said.call_once(|| tracing::info!(lists = run.len(), "native COMPUTE lists submitted"));
+                    continue;
+                }
+                // The caller holds the submission lock. The logical COMPUTE
+                // fence is signalled only after the DIRECT run joins the queue.
+                let ready = helpers.sequence.fetch_add(2, Ordering::Relaxed) + 1;
+                native.Signal(&helpers.fence, ready)?;
+                helpers.direct.Wait(&helpers.fence, ready)?;
+                helpers.direct.ExecuteCommandLists(run);
+                helpers.direct.Signal(&helpers.fence, ready + 1)?;
+                native.Wait(&helpers.fence, ready + 1)?;
+            }
+            Ok(())
+        }
     }
 
     /// Whether host queue `of` still has work signalled above `floor` that
@@ -14082,12 +14219,17 @@ impl HostList {
     fn open_side(&self, side: usize, list: &ID3D12GraphicsCommandList) -> windows::core::Result<()> {
         let mut leases = self.leases.lock().unwrap_or_else(|e| e.into_inner());
         leases[side] = None;
-        let lease = crate::submitzones::host(|| crate::allocators::open(crate::allocators::DIRECT, list))?;
+        let kind = if side == LEASE_LIST { self.allocator_kind } else { crate::allocators::DIRECT };
+        let lease = crate::submitzones::host(|| crate::allocators::open(kind, list))?;
         leases[side] = Some(lease);
         if side == LEASE_LIST {
             self.dirty.store(true, Ordering::Relaxed);
         }
         Ok(())
+    }
+
+    pub(crate) fn is_compute(&self) -> bool {
+        self.allocator_kind == crate::allocators::COMPUTE
     }
 
     /// The side `side` was closed ([`HostList::open_side`]).
@@ -14856,9 +14998,10 @@ impl HostList {
         *used += room;
         // Read as a constant buffer (a root view) and through a raw view (a
         // table's constants): every read state a shader's buffer takes.
-        let constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
-            | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
-            | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        let mut constants = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        if !self.is_compute() {
+            constants |= D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
         // SAFETY: an open list; both buffers are live and the ranges inside
         // them (checked above).
         unsafe {
@@ -21912,6 +22055,7 @@ pub(crate) mod pix_test_support {
         let list = unsafe { ID3D12GraphicsCommandList::from_raw(raw.cast()) };
         let list7 = unsafe { ID3D12GraphicsCommandList7::from_raw(raw.cast()) };
         let host_list = HostList {
+            allocator_kind: crate::allocators::DIRECT,
             list,
             list7,
             deferred: Mutex::default(),

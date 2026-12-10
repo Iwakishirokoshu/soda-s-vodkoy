@@ -240,7 +240,11 @@ static WORK: Condvar = Condvar::new();
 
 
 /// Lists of ours no recording uses.
-static BACKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+static BACKS: Mutex<[Vec<usize>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+
+fn back_pool(kind: u32) -> usize {
+    usize::from(crate::queues::allocator_kind(kind) == crate::allocators::COMPUTE)
+}
 
 /// A title list's calls, handed over in chunks, and the list of ours they
 /// are made on.
@@ -380,7 +384,8 @@ impl Drop for Recording {
             }
             const BACKS_MOST: usize = 256;
             let keep = {
-                let mut backs = held(&BACKS);
+                let mut pools = held(&BACKS);
+                let backs = &mut pools[back_pool(self.kind)];
                 (backs.len() < BACKS_MOST).then(|| backs.push(inner.back)).is_some()
             };
             if !keep {
@@ -393,7 +398,7 @@ impl Drop for Recording {
 
 /// A list of ours, closed (opened by its stream's first call, a reset).
 fn back_list(kind: u32) -> This {
-    if let Some(back) = held(&BACKS).pop() {
+    if let Some(back) = held(&BACKS)[back_pool(kind)].pop() {
         // SAFETY: a list of ours nobody uses.
         unsafe { (*(back as *mut List)).kind = kind };
         return back as This;

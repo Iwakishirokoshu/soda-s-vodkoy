@@ -4005,6 +4005,9 @@ impl State {
         self.input_vertex = None;
         self.input_index = None;
         self.host_input.clear();
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
