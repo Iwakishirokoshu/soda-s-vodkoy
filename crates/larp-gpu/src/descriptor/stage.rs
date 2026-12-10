@@ -1178,6 +1178,7 @@ struct Carried {
 /// The words a record carries for a view of per-frame memory: its staging
 /// slot, its set's serial (two words), its place in the set, and a check of
 /// them all with the record's own.
+#[inline]
 fn carried_words(r: &Record, c: &Carried) -> [u32; 5] {
     let words = [c.slot, c.serial as u32, (c.serial >> 32) as u32, c.position];
     let mut h = KeyHasher::default();
@@ -1194,12 +1195,14 @@ const ENTRY: u32 = 0xFFFF_FE00;
 
 /// The words a record carries for entry `i` of [`PLACED_TABLE`] at
 /// `generation`, in the form of [`carried_words`].
+#[inline]
 fn entry_words(r: &Record, i: u32, generation: u32) -> [u32; 5] {
     carried_words(r, &Carried { index: 0, slot: i, serial: u64::from(generation), position: ENTRY })
 }
 
 /// The entry of [`PLACED_TABLE`] record `r` carries and its generation, if
 /// it carries one.
+#[inline]
 fn carried_entry(r: &Record) -> Option<(u32, u32)> {
     let [i, generation, hi, position, check] = r.carried;
     if check == 0 || position != ENTRY || hi != 0 {
@@ -1231,22 +1234,20 @@ pub(crate) fn carried_bytes(r: &Record) -> Option<(u64, u32)> {
 }
 
 /// The slot record `r` carries, if it carries one whose set has it still.
+#[inline]
 fn carried(r: &Record) -> Option<Carried> {
     let [slot, lo, hi, position, check] = r.carried;
-    if check == 0 || position == ENTRY || position == BYTES {
+    if check == 0 || (lo | hi) == 0 || position == ENTRY || position == BYTES {
+        return None;
+    }
+    let serial = u64::from(lo) | u64::from(hi) << 32;
+    let encoded = Carried { index: 0, slot, serial, position };
+    if carried_words(r, &encoded)[4] != check {
         return None;
     }
     let heap = heap()?;
-    let c = Carried {
-        index: heap.base.checked_add(slot)?,
-        slot,
-        serial: u64::from(lo) | u64::from(hi) << 32,
-        position,
-    };
-    if carried_words(r, &c)[4] != check || c.serial == 0 {
-        return None;
-    }
-    (heap.owner.get(slot as usize)?.load(Acquire) == c.serial).then_some(c)
+    let index = heap.base.checked_add(slot)?;
+    (heap.owner.get(slot as usize)?.load(Acquire) == serial).then_some(Carried { index, ..encoded })
 }
 
 /// Diagnostics: whether heap slot `index` is a slot of the sets' whose set
