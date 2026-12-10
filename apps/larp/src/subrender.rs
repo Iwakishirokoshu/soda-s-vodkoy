@@ -43,8 +43,9 @@
 //! After the arrays are moved, a step that fails leaves the title's count
 //! at five: the moved arrays alone change nothing it does.
 
+use std::cell::Cell;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
 
@@ -103,21 +104,54 @@ impl Live {
     }
 }
 
+type TrackCells = [AtomicU64; 6];
+type TrackEntry = Option<(usize, &'static TrackCells)>;
+const TRACK_TLS_SIZE: usize = 2048;
+
+thread_local! {
+    // Allocate on first use by a recording thread. The entries point into TRACK.
+    static TRACK_TLS: Box<[Cell<TrackEntry>; TRACK_TLS_SIZE]> =
+        vec![Cell::new(None); TRACK_TLS_SIZE].into_boxed_slice().try_into().unwrap();
+}
+
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static [std::sync::atomic::AtomicU64; 6]>>> = std::sync::RwLock::new(None);
+static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static TrackCells>>> =
+    std::sync::RwLock::new(None);
+
+#[cold]
+fn track_cells(entry: usize) -> &'static TrackCells {
+    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+        return cells;
+    }
+    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default)
+        .entry(entry)
+        .or_insert_with(|| Box::leak(Box::new([const { AtomicU64::new(0) }; 6])))
+}
 
 /// Where record `entry` keeps pointer `kind` (0, 1) of queue slot `slot`
 /// (5 to 7).
-extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const std::sync::atomic::AtomicU64 {
+extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
-        return &cells[at];
-    }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
-    let cells = *map.get_or_insert_with(Default::default).entry(entry).or_insert_with(|| Box::leak(Box::new([const { std::sync::atomic::AtomicU64::new(0) }; 6])));
+    // Mix higher bits so that regularly spaced records use different entries.
+    let hash = (entry >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
+    let index = (hash ^ (hash >> 32) ^ (hash >> 16)) & (TRACK_TLS_SIZE - 1);
+    let cells = TRACK_TLS
+        .try_with(|table| {
+            let cached = &table[index];
+            if let Some((key, cells)) = cached.get()
+                && key == entry
+            {
+                return cells;
+            }
+            let cells = track_cells(entry);
+            cached.set(Some((entry, cells)));
+            cells
+        })
+        .unwrap_or_else(|_| track_cells(entry));
     &cells[at]
 }
 
@@ -794,4 +828,34 @@ fn place(s: &'static Subrender, base: usize, tls: u32, threads: usize) -> Result
     patch("async compute's switch", s.async_compute.rva, s.async_compute.old, &with_last(&s.async_compute, &[0]))?;
     patch("the count", s.count.rva, s.count.old, &with_last(&s.count, &(threads as u32).to_le_bytes()))?;
     Ok(s.replay.len())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn track_tls_uses_the_same_cells_after_collision_and_reset() {
+        let entry = 0x1000_2040;
+        let cells = track_cells(entry);
+        assert_eq!(track_cell(entry, BUILT, 0), std::ptr::from_ref(&cells[0]));
+
+        // The two keys share a cache index because the hash discards four low bits.
+        let other = track_cell(entry + 1, BUILT, 0);
+        assert_ne!(other, std::ptr::from_ref(&cells[0]));
+        assert_eq!(track_cell(entry, BUILT + 2, 1), std::ptr::from_ref(&cells[5]));
+        cells[0].store(1, Ordering::Relaxed);
+        cells[5].store(2, Ordering::Relaxed);
+
+        std::thread::spawn(move || {
+            assert_eq!(track_cell(entry, BUILT, 0), std::ptr::from_ref(&cells[0]));
+            track_made(entry, 0);
+        })
+        .join()
+        .unwrap();
+
+        assert_eq!(track_cell(entry, BUILT, 0), std::ptr::from_ref(&cells[0]));
+        assert_eq!(cells[0].load(Ordering::Relaxed), 0);
+        assert_eq!(cells[5].load(Ordering::Relaxed), 0);
+    }
 }
