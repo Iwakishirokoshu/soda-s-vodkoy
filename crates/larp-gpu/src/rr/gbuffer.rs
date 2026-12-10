@@ -176,10 +176,8 @@ fn looks_like_gbuffer(slots: &[Slot]) -> bool {
         && live.iter().all(|s| s.width >= G_BUFFER_LIKE.1 && s.height >= G_BUFFER_LIKE.2)
 }
 
-fn fits(slots: &[Slot], map: &Map, has_depth: bool) -> Option<[u32; 2]> {
-    if !has_depth || slots.len() != map.pass.len() {
-        return None;
-    }
+fn fits(slots: &[Slot], map: &Map) -> Option<[u32; 2]> {
+    debug_assert_eq!(slots.len(), map.pass.len());
     if !slots.iter().zip(&map.pass).all(|(s, &f)| (s.resource == 0 && f == 0) || (s.resource != 0 && s.view_format == f)) {
         return None;
     }
@@ -259,12 +257,16 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32) {
-    let want_rr = super::asked() && matches!(super::map(), Some(Ok(_)));
+    let count = slots.len().min(MAX_SLOTS);
+    let rr_map = if depth_resource != 0 && super::asked() {
+        super::map().and_then(Result::ok).filter(|map| map.pass.len() == count)
+    } else {
+        None
+    };
     let want_probe = probe_frames();
-    if !want_rr && want_probe.is_none() {
+    if rr_map.is_none() && want_probe.is_none() {
         return;
     }
-    let count = slots.len().min(MAX_SLOTS);
     let mut resolved = [Slot::EMPTY; MAX_SLOTS];
     for (dst, &(resource, view_format)) in resolved[..count].iter_mut().zip(&slots[..count]) {
         let Some(held) = crate::resource::held_texture(resource) else {
@@ -285,7 +287,7 @@ pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format:
     }
     let frame = crate::queue::presented() + 1;
     let resolved_slice = &resolved[..count];
-    if want_rr && let Some(Ok(map)) = super::map() && let Some(size) = fits(resolved_slice, map, depth_resource != 0) {
+    if let Some(map) = rr_map && let Some(size) = fits(resolved_slice, map) {
         static LOGGED: AtomicBool = AtomicBool::new(false);
         if !LOGGED.swap(true, Relaxed) {
             let mut formats = [0u32; MAX_SLOTS];

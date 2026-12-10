@@ -5202,6 +5202,35 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
 /// `CopyBufferRegion` calls and stay on `copy_queue` hardware DMA so they
 /// overlap with 3D rendering on GPU-bound native Windows setups.
 const SCATTER_MAX_BYTES: u64 = 4096;
+const MIN_SCATTER_COPIES: usize = 64;
+
+/// Moves independent small heap copies out of the DMA batch, preserving the
+/// order on each queue. The size filter is an upper bound: overlap checks
+/// can only remove candidates.
+fn split_heap_scatter<T>(
+    copies: &mut Vec<T>,
+    heap_start: usize,
+    range: impl Fn(&T) -> (u64, u64),
+) -> Vec<T> {
+    let heap = &copies[heap_start..];
+    if heap.len() < MIN_SCATTER_COPIES
+        || heap.iter().filter(|copy| range(copy).1 <= SCATTER_MAX_BYTES).take(MIN_SCATTER_COPIES).count()
+            < MIN_SCATTER_COPIES
+    {
+        return Vec::new();
+    }
+
+    let ranges: Vec<_> = heap.iter().map(range).collect();
+    let mask = partition_scatter_copies(&ranges);
+    let scatter_count = mask.iter().filter(|&&scatter| scatter).count();
+    if scatter_count < MIN_SCATTER_COPIES {
+        return Vec::new();
+    }
+    let mut mask = mask.into_iter();
+    let mut scatter = Vec::with_capacity(scatter_count);
+    scatter.extend(copies.extract_if(heap_start.., |_| mask.next().unwrap()));
+    scatter
+}
 
 /// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
 /// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
@@ -5416,7 +5445,7 @@ mod scatter_range_tests {
 
     #[test]
     fn scatter_reference_equivalence_over_fallback_boundaries() {
-        use super::{ScatterEntry, dispatch_hybrid_copies, is_scatter_copy_eligible};
+        use super::{MIN_SCATTER_COPIES, ScatterEntry, dispatch_hybrid_copies, is_scatter_copy_eligible, split_heap_scatter};
 
         #[derive(Clone, Copy)]
         struct TestCopy {
@@ -5452,20 +5481,9 @@ mod scatter_range_tests {
                     copy_queue.push(c);
                 }
             }
-            let ranges: Vec<(u64, u64)> = heap_copies.iter().map(|c| (c.at, c.len)).collect();
-            let mask = partition_scatter_copies(&ranges);
-            let mut scatter_batch = Vec::new();
-            if mask.iter().filter(|&&m| m).count() >= 64 {
-                for (c, to_scatter) in heap_copies.into_iter().zip(mask) {
-                    if to_scatter {
-                        scatter_batch.push(c);
-                    } else {
-                        copy_queue.push(c);
-                    }
-                }
-            } else {
-                copy_queue.extend(heap_copies);
-            }
+            let heap_start = copy_queue.len();
+            copy_queue.extend(heap_copies);
+            let scatter_batch = split_heap_scatter(&mut copy_queue, heap_start, |copy| (copy.at, copy.len));
 
             let mut scatter_used = false;
             dispatch_hybrid_copies(
@@ -5482,7 +5500,7 @@ mod scatter_range_tests {
                 },
                 || {},
                 |copies| {
-                    if copies.len() < 64
+                    if copies.len() < MIN_SCATTER_COPIES
                         || !copies.iter().all(|c| is_scatter_copy_eligible(c.is_heap, c.same_dst, c.at, c.offset, c.len))
                     {
                         return false;
@@ -5531,10 +5549,12 @@ mod scatter_range_tests {
             mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: i * 256, offset: i * 256 + 16, len });
         }
         // Add a large (> 4 KiB) copy and an overlapping small copy (must both route to copy_queue).
-        mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768, offset: 4096, len: SCATTER_MAX_BYTES + 128 });
+        let large = TestCopy { is_heap: true, same_dst: true, at: 32768, offset: 4096, len: SCATTER_MAX_BYTES + 128 };
+        mixed_batch.push(large);
         mixed_batch.push(TestCopy { is_heap: true, same_dst: true, at: 32768 + 64, offset: 8192, len: 32 });
         // Add a non-heap copy.
-        mixed_batch.push(TestCopy { is_heap: false, same_dst: true, at: 65536, offset: 128, len: 100 });
+        let non_heap = TestCopy { is_heap: false, same_dst: true, at: 65536, offset: 128, len: 100 };
+        mixed_batch.push(non_heap);
         run_case(&mixed_batch, true);
 
         // Case B: 72 entries where one entry has non-4-byte alignment -> scatter rejects cleanly and falls back to copy_queue.
@@ -5546,6 +5566,17 @@ mod scatter_range_tests {
         let mut unaligned_at = mixed_batch.clone();
         unaligned_at[10].at += 2;
         run_case(&unaligned_at, false);
+
+        // A large heap copy counts toward the batch length but not the threshold.
+        let mut below_threshold = mixed_batch[..MIN_SCATTER_COPIES - 1].to_vec();
+        below_threshold.extend([large, non_heap]);
+        run_case(&below_threshold, false);
+        run_case(&mixed_batch[..MIN_SCATTER_COPIES], true);
+
+        // Enough small copies before filtering, then fewer than 64 after overlap.
+        let mut overlaps = mixed_batch[..MIN_SCATTER_COPIES].to_vec();
+        overlaps.push(TestCopy { is_heap: true, same_dst: true, at: 64, offset: 1024, len: 8 });
+        run_case(&overlaps, false);
     }
 
     #[test]
@@ -9766,42 +9797,18 @@ impl Host {
                     });
                 });
             }
-            let mut heap_refs: Vec<CopyRef<'_>> = Vec::new();
+            let heap_start = copies.len();
             if let Some((ref queued, ref buffer)) = heap {
-                heap_refs.reserve(queued.len());
-                for q in queued {
-                    heap_refs.push(CopyRef {
-                        class: CopyClass::Heap,
-                        to: buffer,
-                        from: &q.buffer,
-                        offset: q.offset,
-                        at: q.at,
-                        len: q.len,
-                    });
-                }
+                copies.extend(queued.iter().map(|q| CopyRef {
+                    class: CopyClass::Heap,
+                    to: buffer,
+                    from: &q.buffer,
+                    offset: q.offset,
+                    at: q.at,
+                    len: q.len,
+                }));
             }
-            // Hybrid size split: keep large fed-heap copies (> 4 KiB, carrying
-            // the bulk of PCIe bandwidth in few API calls) plus any small copy
-            // overlapping them on the copy_queue hardware DMA engine for 3D
-            // overlap, while scattering only independent tiny copies (<= 4 KiB).
-            let mut scatter_refs: Vec<CopyRef<'_>> = Vec::new();
-            if !heap_refs.is_empty() {
-                let ranges: Vec<(u64, u64)> = heap_refs.iter().map(|c| (c.at, c.len)).collect();
-                let mask = partition_scatter_copies(&ranges);
-                let scatter_n = mask.iter().filter(|&&m| m).count();
-                if scatter_n >= 64 {
-                    scatter_refs.reserve(scatter_n);
-                    for (c, to_scatter) in heap_refs.into_iter().zip(mask) {
-                        if to_scatter {
-                            scatter_refs.push(c);
-                        } else {
-                            copies.push(c);
-                        }
-                    }
-                } else {
-                    copies.extend(heap_refs);
-                }
-            }
+            let scatter_refs = split_heap_scatter(&mut copies, heap_start, |copy| (copy.at, copy.len));
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
             // concurrently and reduces behind_copies wait. If scatter fails
@@ -10052,7 +10059,7 @@ impl Host {
     /// [`Host::copy_send_refs`] on the copy queue.
     fn heap_scatter_send(&self, _number: u64, copies: &[CopyRef<'_>]) -> bool {
         use windows::core::Interface;
-        if copies.len() < 64 {
+        if copies.len() < MIN_SCATTER_COPIES {
             return false;
         }
         let dst = copies[0].to;
