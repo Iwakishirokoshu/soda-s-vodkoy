@@ -8,6 +8,7 @@
 //! stencil reference, topology, targets) is set on the host list as the
 //! title sets it.
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
@@ -2149,6 +2150,34 @@ impl<T> SpanSet<T> {
     #[cfg(test)]
     fn is_dirty(&self) -> bool {
         self.flat.is_none()
+    }
+}
+
+/// Monotonic per-frame gate for [`State::heap_buffers`]: `0` means no pass has
+/// run yet and `frame + 1` stamps `frame`, so out-of-order recorder arrivals
+/// (`11, 10, 11`) cannot regress the gate and re-admit a frame.
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
+/// Publish the stamp after recording all descriptor updates and refresh requests.
+struct HeapPass<'a> {
+    completed: &'a AtomicU64,
+    stamp: u64,
+    _lock: std::sync::MutexGuard<'a, ()>,
+}
+
+impl<'a> HeapPass<'a> {
+    fn begin(completed: &'a AtomicU64, lock: &'a Mutex<()>, frame: u64) -> Option<Self> {
+        let stamp = frame.saturating_add(1);
+        if completed.load(Ordering::Acquire) >= stamp {
+            return None;
+        }
+        let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        // A recorder for this frame or a newer one may have finished while we waited.
+        (completed.load(Ordering::Relaxed) < stamp).then_some(Self { completed, stamp, _lock: guard })
+    }
+
+    fn finish(self) {
+        self.completed.store(self.stamp, Ordering::Release);
     }
 }
 
@@ -5057,11 +5086,12 @@ impl State {
         // frame.
         // shortcut: what the title writes into such buffers between lists
         // of one frame is seen a frame late.
-        static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+        static FRAME: AtomicU64 = AtomicU64::new(0);
+        static WHOLE_PASS: Mutex<()> = Mutex::new(());
         let frame = crate::frame::current();
-        if FRAME.swap(frame, Ordering::Relaxed) == frame {
+        let Some(pass) = HeapPass::begin(&FRAME, &WHOLE_PASS, frame) else {
             return Some(gpu);
-        }
+        };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -5302,6 +5332,7 @@ impl State {
         for (shadow, from, len) in deferred_holds {
             shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
         }
+        pass.finish();
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);
@@ -10422,6 +10453,68 @@ mod lasts_tests {
             dec_ns / 1e6,
             dec_ns / DECODES as f64,
         );
+    }
+}
+
+#[cfg(test)]
+mod heap_pass_tests {
+    use super::{AtomicU64, HeapPass, Mutex, Ordering};
+
+    #[test]
+    fn heap_pass_publishes_only_after_refresh() {
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let pass = HeapPass::begin(&completed, &lock, 0).unwrap();
+        // Another recorder can read this stamp while the first is still refreshing.
+        assert_eq!(completed.load(Ordering::Acquire), 0);
+        pass.finish();
+        assert_eq!(completed.load(Ordering::Acquire), 1);
+        assert!(HeapPass::begin(&completed, &lock, 0).is_none());
+    }
+
+    fn run_heap_pass(gate: &AtomicU64, lock: &Mutex<()>, frame: u64) -> bool {
+        let Some(pass) = HeapPass::begin(gate, lock, frame) else { return false };
+        pass.finish();
+        true
+    }
+
+    #[test]
+    fn heap_pass_frame_gate_rejects_out_of_order_and_duplicate_frames() {
+        let gate = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| run_heap_pass(&gate, &lock, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(gate.load(Ordering::Relaxed), 13);
+
+        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert_eq!(gate.load(Ordering::Acquire), u64::MAX - 1);
+        assert!(run_heap_pass(&gate, &lock, u64::MAX - 1));
+        assert_eq!(gate.load(Ordering::Acquire), u64::MAX);
+        assert!(!run_heap_pass(&gate, &lock, u64::MAX));
+        assert!(!run_heap_pass(&gate, &lock, 0));
+    }
+
+    #[test]
+    fn heap_pass_fast_path_and_gate_agree_at_saturation() {
+        let gate = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let fast_path = |frame: u64| gate.load(Ordering::Acquire) >= frame.saturating_add(1);
+
+        assert!(!fast_path(u64::MAX - 2));
+        assert!(run_heap_pass(&gate, &lock, u64::MAX - 2));
+        assert!(fast_path(u64::MAX - 2));
+
+        // Both recorders miss the fast path. By the time the earlier frame
+        // acquires the mutex, the later frame has already finished.
+        assert!(!fast_path(u64::MAX - 1));
+        assert!(!fast_path(u64::MAX));
+        assert!(run_heap_pass(&gate, &lock, u64::MAX));
+        assert!(!run_heap_pass(&gate, &lock, u64::MAX - 1));
+
+        assert!(fast_path(u64::MAX - 2));
+        assert!(fast_path(u64::MAX - 1));
+        assert!(fast_path(u64::MAX));
     }
 }
 

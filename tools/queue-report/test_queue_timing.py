@@ -98,6 +98,31 @@ class QueueTests(unittest.TestCase):
                 self.assertEqual(summary["histogram_frames"], 2)
                 self.assertEqual(summary["approx_pct_submits_from_ms_47"], 75)
 
+    def test_a_bound_that_is_not_a_utc_time_is_refused(self):
+        # Compared as text these select the wrong lines and still print a count; frame_report refuses them.
+        for text in ("09:00:00Z", "2026-01-01 09:00", "2026-1-1", "yesterday"):
+            with self.subTest(text=text):
+                with self.assertRaises(ValueError):
+                    summarize([histogram(2, "1", "1")], text, "2026-01-02")
+
+    def test_a_prefix_of_a_utc_time_is_still_compared_as_written(self):
+        lines = [histogram(2, "1", "1")]  # at 12:00:00
+        for prefix in ("2026", "2026-01", "2026-01-01", "2026-01-01T12", "2026-01-01T12:00:00"):
+            with self.subTest(prefix=prefix):
+                self.assertEqual(summarize(lines, prefix, "2026-01-02")["histogram_frames"], 2)
+
+    def test_cli_names_a_bound_it_cannot_compare(self):
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "run.log"
+            log.write_text(histogram(2, "1", "1") + "\n", encoding="utf-8")
+            result = subprocess.run(
+                [sys.executable, queue_timing.__file__, log, "09:00:00Z", "2027"],
+                capture_output=True, text=True,
+            )
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("not a UTC time or a prefix of one", result.stderr)
+        self.assertEqual(result.stdout, "")
+
 
 if __name__ == "__main__":
     unittest.main()

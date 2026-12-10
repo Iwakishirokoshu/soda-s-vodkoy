@@ -22,11 +22,18 @@ def bins(text):
     return sum(values), values[47] if len(values) == 48 else 0
 
 
+# A bound typed as a prefix of an instant ("2026", "2026-12-10T07:00:00") is compared as it is written; anything
+# else compared as text selects the wrong lines and still reports a number.
+_PREFIX = re.compile(r"\d{4}(?:-\d\d(?:-\d\d(?:T\d\d(?::\d\d(?::\d\d(?:\.\d{1,7})?)?)?)?)?)?")
+
+
 def utc_bound(text):
-    """A bound as the log's UTC text. One with Z or ±HH:MM, as frame_report takes, is moved to UTC; any other
-    (a bare UTC time, or a prefix such as "2026") is compared as it is written."""
+    """A bound as the log's UTC text. One with Z or ±HH:MM, as frame_report takes, is moved to UTC; a prefix of
+    one such as "2026" or "2026-12-10T07:00:00" is compared as it is written. Anything else is refused."""
     match = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(\.\d{1,7})?(Z|[+-]\d\d:\d\d)", text)
     if not match:
+        if not _PREFIX.fullmatch(text):
+            raise ValueError(f"not a UTC time or a prefix of one: {text!r}")
         return text
     clock, fraction, zone = match.groups()
     # Python 3.9 takes a numeric offset only.
@@ -92,4 +99,8 @@ if __name__ == "__main__":
     parser.add_argument("end", help="exclusive: UTC, or ISO with Z or a numeric offset")
     args = parser.parse_args()
     with args.log.open(encoding=log_encoding(args.log), errors="replace") as src:
-        print(json.dumps(summarize(src, args.start, args.end), indent=2))
+        try:
+            result = summarize(src, args.start, args.end)
+        except ValueError as exc:
+            parser.error(str(exc))
+    print(json.dumps(result, indent=2))

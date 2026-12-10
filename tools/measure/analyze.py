@@ -372,8 +372,14 @@ def parse_csv_text(text: str):
 
 
 def parse_log_text(text: str) -> dict:
-    lower = text.lower()
-    recognized = bool(_LEVEL_RE.search(text)) or any(line in lower for line in _KNOWN_LINES)
+    # The startup advisor prints a possible GPU error code in the user's language before the title runs.
+    tag = r"\[(?:advisor|asesor|советник)\] "
+    # Windows PowerShell 5.1 wraps the first stderr message and repeats an excerpt in CategoryInfo.
+    native = r"\S+\.exe[ \t]+:[ \t]+"
+    record = (rf"(?:\r?\n(?:(?!{native})[^\r\n]+\r?\n)*?"
+              r"[ \t]+\+ fullyqualifiederrorid[ \t]*:[ \t]*nativecommanderror\b[^\n]*)?")
+    lower = re.sub(rf"(?m)^(?:{native}{tag}[^\n]*{record}|{tag}[^\n]*)", "", text.lower())
+    recognized = bool(_LEVEL_RE.search(lower)) or any(line in lower for line in _KNOWN_LINES)
     crash = [marker for marker in CRASH_MARKERS if marker in lower]
     device = [marker for marker in DEVICE_REMOVED_MARKERS if marker in lower]
     exit_code = None
@@ -410,7 +416,7 @@ def _percentile(ordered: list[float], p: float) -> float:
 
 
 def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float | None, bool]:
-    """Use the summary's duration when it is usable, else the CSV span.
+    """Use the duration covered by both the summary and the available CSV.
 
     Measurement scripts before the PresentMon v2 column fix can write
     ``seconds: 0`` even when the capture is complete.  The CSV is the
@@ -418,6 +424,8 @@ def _effective_seconds(summary: dict, csv_seconds: float | None) -> tuple[float 
     """
     seconds = _finite_float(summary.get("seconds"))
     if seconds is not None and seconds > 0:
+        if csv_seconds is not None and csv_seconds > 0:
+            return min(seconds, csv_seconds), False
         return seconds, False
     if csv_seconds is not None and csv_seconds > 0:
         return csv_seconds, True
