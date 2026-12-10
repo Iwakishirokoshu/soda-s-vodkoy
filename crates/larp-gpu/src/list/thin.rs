@@ -439,7 +439,7 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours (LARP_DEFER_LISTS=1)");
+    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours, with submission batch priority (LARP_DEFER_LISTS=1)");
 }
 
 /// The front of a title list whose calls are written down.
@@ -492,25 +492,82 @@ pub(crate) fn submitted_as(this: This) -> This {
 /// The lists of ours for the title lists of a submission, in order, each
 /// translated to its end (lists not written down as they are).
 pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    let mut out = Vec::with_capacity(lists.len());
-    for &l in lists {
-        if !is_front(l) {
-            out.push(l);
-            continue;
+    enum SubmittedList {
+        Direct(This),
+        Deferred(Arc<Recording>),
+    }
+
+    let slots: Vec<_> = lists.iter().filter_map(|&list| {
+        if !is_front(list) {
+            return Some(SubmittedList::Direct(list));
         }
-        let front = front(l);
+        let front = front(list);
         front.close();
         front.submitted = true;
-        let Some(recording) = front.recording.clone() else { continue };
-        if !recording.done() {
-            recording.wait(true);
+        front.recording.clone().map(SubmittedList::Deferred)
+    }).collect();
+    let mut pending: Vec<_> = slots.iter().filter_map(|slot| match slot {
+        SubmittedList::Deferred(recording) if !recording.done() => Some(recording),
+        _ => None,
+    }).collect();
+
+    match pending.as_slice() {
+        [] => (),
+        [recording] => recording.wait(true),
+        _ => finish_batch(&mut pending),
+    }
+
+    slots.into_iter().filter_map(|slot| match slot {
+        SubmittedList::Direct(list) => Some(list),
+        SubmittedList::Deferred(recording) => {
+            let back = recording.back();
+            (!back.is_null()).then_some(back)
         }
-        let back = recording.back();
-        if !back.is_null() {
-            out.push(back);
+    }).collect()
+}
+
+/// Move the submission's queued recordings to the front in submission
+/// order, and give the submitting thread the first of those recordings.
+fn promote_batch(ready: &mut VecDeque<Arc<Recording>>, pending: &[&Arc<Recording>]) -> Option<Arc<Recording>> {
+    let mut promoted = false;
+    for &recording in pending.iter().rev() {
+        if let Some(index) = ready.iter().position(|queued| Arc::ptr_eq(queued, recording)) {
+            let queued = ready.remove(index).unwrap();
+            ready.push_front(queued);
+            promoted = true;
         }
     }
-    out
+    if promoted { ready.pop_front() } else { None }
+}
+
+/// Finish the current submission while the workers can still translate its
+/// other lists. Execution order comes from the original slots in `submitted`.
+fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
+    let first = promote_batch(&mut held(&READY), pending);
+    if let Some(recording) = first {
+        recording.run_guarded();
+    }
+
+    loop {
+        pending.retain(|recording| !recording.done());
+        let Some(&next) = pending.first() else { return };
+        let claimed = {
+            let mut ready = held(&READY);
+            let index = pending.iter().find_map(|&recording| {
+                ready.iter().position(|queued| Arc::ptr_eq(queued, recording))
+            });
+            index.and_then(|index| ready.remove(index))
+        };
+        if let Some(recording) = claimed {
+            recording.run_guarded();
+            continue;
+        }
+
+        let inner = held(&next.inner);
+        if !next.done() {
+            drop(next.moved.wait_timeout(inner, std::time::Duration::from_millis(1)));
+        }
+    }
 }
 
 /// Before the title rewrites a global block's table (once a frame): while the
@@ -1275,6 +1332,27 @@ mod phase_tests {
         })
         .join()
         .unwrap();
+    }
+}
+
+#[cfg(test)]
+mod submission_tests {
+    use super::*;
+
+    #[test]
+    fn current_batch_goes_first_in_submission_order() {
+        let unrelated = Arc::new(Recording::new(0));
+        let first = Arc::new(Recording::new(0));
+        let second = Arc::new(Recording::new(0));
+        let running = Arc::new(Recording::new(0));
+        let mut ready = VecDeque::from([unrelated.clone(), second.clone(), first.clone()]);
+
+        let claimed = promote_batch(&mut ready, &[&running, &first, &second]).unwrap();
+        assert!(Arc::ptr_eq(&claimed, &first));
+        assert!(Arc::ptr_eq(&ready.pop_front().unwrap(), &second));
+        assert_eq!(ready.len(), 1);
+        assert!(promote_batch(&mut ready, &[&running]).is_none());
+        assert!(Arc::ptr_eq(&ready.pop_front().unwrap(), &unrelated));
     }
 }
 
