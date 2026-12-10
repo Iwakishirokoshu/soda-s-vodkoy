@@ -1225,6 +1225,13 @@ struct State {
     previous_sizes: Option<[[u32; 2]; 3]>,
 }
 
+#[derive(Default)]
+struct PresentTags {
+    hudless_format: u32,
+    ui_format: u32,
+    recompose_ui: bool,
+}
+
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 static FG_PER: AtomicU32 = AtomicU32::new(1);
 static FG_STATUS: AtomicU32 = AtomicU32::new(0);
@@ -1253,12 +1260,12 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
         if wanted != 0 {
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, PresentTags::default());
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, PresentTags::default());
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -1343,17 +1350,22 @@ pub(crate) fn before_present(frame: u64, size: [u32; 2]) {
             state.kept.remove(0);
         }
     }
-    state.ui_run = if ui_tagged { state.ui_run.saturating_add(1) } else { 0 };
-    switch(functions, state, tagged, wanted, size);
+    let tags = PresentTags {
+        hudless_format: hudless_format(),
+        ui_format: ui_format(),
+        recompose_ui: ui_tagged,
+    };
+    switch(functions, state, tagged, wanted, size, tags);
     if tagged && state.on {
         state.previous_sizes = sizes;
     }
 }
 
-fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2]) {
+fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size: [u32; 2], tags: PresentTags) {
     let Some(set_options) = functions.dlssg_set_options else { return };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
     let on = on && wanted != 0;
+    state.ui_run = if on && tags.recompose_ui { state.ui_run.saturating_add(1) } else { 0 };
     if on && state.native_most == 0 {
         crate::mfg::try_unlock_loaded_providers();
         let mut options = abi::DlssgOptions::new(abi::DLSSG_ON);
@@ -1377,12 +1389,12 @@ fn switch(functions: &Functions, state: &mut State, on: bool, wanted: u32, size:
     let generated = if on { wanted.min(state.most.max(1)) } else { 0 };
     // The format of the frame without the interface, as drawn now: a change
     // (the first drawn, a new swap chain format) is given to DLSS-G too.
-    let format = hudless_format();
+    let format = tags.hudless_format;
     // The interface laid over the generated frames again
     // (`draw_ui`) once it has been tagged a few presents in a row, off at
     // once at a present without it (a panel of the layer's shown, a frame
     // whose interface is the title's own): it is set before that present.
-    let ui_format = ui_format();
+    let ui_format = tags.ui_format;
     let recompose = on && !state.recompose_refused && wants_recomposition(state.ui_run, state.recompose);
     if on == state.on && generated == state.generated && format == state.hudless_format && ui_format == state.ui_format && recompose == state.recompose {
         return;
@@ -1514,13 +1526,20 @@ pub(crate) fn resizing() {
     }
     let Some(set_options) = FUNCTIONS.get().and_then(|f| f.dlssg_set_options) else { return };
     let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(s) = state.as_mut().filter(|s| s.on) {
+    if let Some(s) = state.as_mut() {
+        s.ui_run = 0;
+        if !s.on {
+            return;
+        }
         let options = abi::DlssgOptions::new(abi::DLSSG_OFF);
         let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
         // SAFETY: filled options.
         unsafe { set_options(&viewport, &options) };
         s.on = false;
         s.generated = 0;
+        s.recompose = false;
+        s.hudless_format = 0;
+        s.ui_format = 0;
         s.previous_sizes = None;
         FG_PER.store(1, Relaxed);
     }

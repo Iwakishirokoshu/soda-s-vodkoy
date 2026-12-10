@@ -327,13 +327,16 @@ fn reflex_get_state() -> Option<abi::SlReflexGetState> {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn before_present(
     frame: u64,
     size: [u32; 2],
+    format: DXGI_FORMAT,
     inputs: Option<crate::dlssfg::parallel::ForStreamline>,
     hudless: Option<TaggedTexture>,
     ui_color: Option<TaggedTexture>,
     ui_alpha: Option<TaggedTexture>,
+    overlay_shown: bool,
 ) {
     if !live() {
         return;
@@ -353,13 +356,13 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: a present without a Reflex frame number (Reflex refused?): frame generation needs Reflex");
         }
         crate::dlssfg::parallel::clear_streamline_history();
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, PresentTags::default());
         return;
     }
     let Some(token) = frame_token(sl, index(frame)) else {
         once!(warn, frame, "Streamline: no frame token");
         crate::dlssfg::parallel::clear_streamline_history();
-        switch(functions, state, false, wanted, size);
+        switch(functions, state, false, wanted, size, PresentTags::default());
         return;
     };
     let viewport = abi::ViewportHandle::new(VIEWPORT_FG);
@@ -375,50 +378,24 @@ pub(crate) fn before_present(
             once!(warn, "Streamline: slSetConstants: {} ({code})", abi::result_name(code));
             return false;
         }
-        let mut resources = vec![
-            (abi::Resource::texture(f.depth.as_raw(), INPUT_STATE), abi::BUFFER_DEPTH, f.render),
-            (
-                abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE),
-                abi::BUFFER_MOTION_VECTORS,
-                f.vectors_size,
-            ),
+        let mut depth = abi::Resource::texture(f.depth.as_raw(), INPUT_STATE);
+        let mut vectors = abi::Resource::texture(f.vectors.as_raw(), INPUT_STATE);
+        let resource = |t: &TaggedTexture| abi::Resource::texture(t.texture.as_raw(), t.state);
+        let mut bare = hudless.as_ref().map(resource);
+        let mut color = ui_color.as_ref().map(resource);
+        let mut alpha = ui_alpha.as_ref().map(resource);
+        // A null tag releases an optional input that this frame does not have.
+        let optional_tag = |resource: Option<&mut abi::Resource>, kind| {
+            let resource = resource.map_or(std::ptr::null_mut(), std::ptr::from_mut);
+            abi::ResourceTag::new(resource, kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size))
+        };
+        let tags = [
+            abi::ResourceTag::new(&mut depth, abi::BUFFER_DEPTH, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.render)),
+            abi::ResourceTag::new(&mut vectors, abi::BUFFER_MOTION_VECTORS, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(f.vectors_size)),
+            optional_tag(bare.as_mut(), abi::BUFFER_HUDLESS_COLOR),
+            optional_tag(color.as_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA),
+            optional_tag(alpha.as_mut(), BUFFER_UI_ALPHA),
         ];
-        if let Some(h) = &hudless {
-            resources.push((abi::Resource::texture(h.texture.as_raw(), h.state), abi::BUFFER_HUDLESS_COLOR, size));
-        }
-        if let Some(u) = &ui_color {
-            resources.push((
-                abi::Resource::texture(u.texture.as_raw(), u.state),
-                abi::BUFFER_UI_COLOR_AND_ALPHA,
-                size,
-            ));
-        }
-        if let Some(u) = &ui_alpha {
-            resources.push((
-                abi::Resource::texture(u.texture.as_raw(), u.state),
-                BUFFER_UI_ALPHA,
-                size,
-            ));
-        }
-        let mut tags: Vec<abi::ResourceTag> = resources
-            .iter_mut()
-            .map(|(r, kind, ext)| {
-                abi::ResourceTag::new(r, *kind, abi::VALID_UNTIL_PRESENT, abi::Extent::sized(*ext))
-            })
-            .collect();
-        // Release optional tags explicitly when this frame lacks an input.
-        if !has_hudless {
-            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_HUDLESS_COLOR,
-                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        }
-        if !has_ui {
-            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), abi::BUFFER_UI_COLOR_AND_ALPHA,
-                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        }
-        if !has_ui_alpha {
-            tags.push(abi::ResourceTag::new(std::ptr::null_mut(), BUFFER_UI_ALPHA,
-                abi::VALID_UNTIL_PRESENT, abi::Extent::sized(size)));
-        }
         // SAFETY: tags of live textures of ours in their state of rest;
         // the lists that wrote them were submitted before this present.
         let code = unsafe { (sl.set_tag_for_frame)(token, &viewport, tags.as_ptr(), tags.len() as u32, std::ptr::null_mut()) };
@@ -460,7 +437,16 @@ pub(crate) fn before_present(
     if report {
         if tagged { &TAGGED } else { &UNTAGGED }.fetch_add(1, Relaxed);
     }
-    switch(functions, state, tagged, wanted, size);
+    let tags = PresentTags {
+        // Keep the last format when only the optional HUD-less tag is absent.
+        // A resize clears it, so a temporary gap needs no SDK reconfiguration.
+        hudless_format: if tagged && has_hudless { format.0 as u32 } else { state.hudless_format },
+        ui_format: 0,
+        // Streamline accepts the alpha-only UI tag for recomposition. The
+        // separately drawn debug overlay is absent from both tagged inputs.
+        recompose_ui: has_hudless && has_ui_alpha && !overlay_shown && ui_wanted(),
+    };
+    switch(functions, state, tagged, wanted, size, tags);
     if tagged && state.on {
         state.previous_sizes = sizes;
         if let Some(f) = inputs.as_ref() {

@@ -554,12 +554,13 @@ impl Host {
                     }
                 } else if own == (width, height) && !crate::planes::exposure_active()
                     && crate::planes::aspect_viewport([width, height]).is_none()
+                    && texture.GetDesc().Format == p.format
                 {
                     hudless = parallel::snapshot(copy, shown);
                 } else {
                     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
                     crate::barriers::record_textures(list, &read);
-                    hudless = parallel::record_scene(self, copy, [width, height], format, texture, format);
+                    hudless = parallel::record_scene(self, copy, [width, height], p.format, texture, format);
                     crate::barriers::record_textures(list, &unread);
                 }
             }
@@ -615,7 +616,9 @@ impl Host {
             {
                 let _zone = larp_tracy::zone!("swap chain Present");
                 if streamline {
-                    parallel::before_present(reflex_frame, [width, height], inputs, hudless, ui_color, ui_alpha);
+                    parallel::before_present(
+                        reflex_frame, [width, height], p.format, inputs, hudless, ui_color, ui_alpha, overlay_shown,
+                    );
                 }
                 crate::reflex::parallel_present_begin(reflex_frame);
                 let called = std::time::Instant::now();
