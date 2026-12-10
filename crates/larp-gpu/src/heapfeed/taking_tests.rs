@@ -428,13 +428,14 @@ fn padded_copy_and_gap_survive_draining_and_a_change_of_ownership() {
     let mut feed = Feed::new();
     let unfinished = Unfinished::new();
     let title: Vec<_> = (0..128).map(AtomicU8::new).collect();
+    let at = title.as_ptr() as usize;
+    feed.cards_own = vec![(at + 104, at + 112)];
     let (made, upload) = fake::arena();
     queue(&mut feed, &title, 0, 20, Some(made)).ok().unwrap().take();
     queue(&mut feed, &title, 64, 96, None).ok().unwrap().take();
     let queued = feed.drain(&unfinished, Vec::new(), 0);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].pieces, 3);
-    let at = title.as_ptr() as usize;
     let kept = trim_sent_copies(queued, at, &[(at + 24, at + 72)]);
     assert_eq!(kept.len(), 2);
     assert_eq!(sent(&upload, &kept[0]), (0..24).collect::<Vec<_>>());

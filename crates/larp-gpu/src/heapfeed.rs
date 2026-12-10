@@ -746,6 +746,13 @@ fn disjoint(from: usize, to: usize, own: &[(usize, usize)]) -> bool {
     own.get(i).is_none_or(|&(a, _)| a >= to)
 }
 
+/// Before the first frame-heap flip, an empty ownership map does not
+/// mean that the GPU owns nothing. With the heap check active, keep its
+/// comparison limited to announced bytes.
+fn fill_allowed(own: &[(usize, usize)], check_active: bool) -> bool {
+    !own.is_empty() && !check_active
+}
+
 /// The pad a copy of `len` bytes ending at title address `to` may add: the
 /// cut's bytes past `len` ([`Staging::piece`]), taken from title memory too,
 /// when they lie within the fed heap `[.., end)` and outside the ranges the
@@ -753,7 +760,7 @@ fn disjoint(from: usize, to: usize, own: &[(usize, usize)]) -> bool {
 /// and its destination both end on the piece's bound, so a copy that begins
 /// there coalesces with it.
 fn pad_fillable(len: u64, to: usize, end: usize, own: &[(usize, usize)]) -> Option<usize> {
-    if len == 0 {
+    if len == 0 || own.is_empty() {
         return None;
     }
     let pad = (Staging::piece(len) - len) as usize;
@@ -781,7 +788,7 @@ fn gap_fillable(
     end: usize,
     own: &[(usize, usize)],
 ) -> Option<usize> {
-    if at <= last || last_arena.is_none() || !Staging::from_arena(piece_len) {
+    if at <= last || last_arena.is_none() || own.is_empty() || !Staging::from_arena(piece_len) {
         return None;
     }
     let gap = at - last;
@@ -880,6 +887,14 @@ impl Feed {
         queued
     }
 
+    fn may_fill(&self) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let check_active = self.model.is_some();
+        #[cfg(not(feature = "diagnostics"))]
+        let check_active = false;
+        fill_allowed(&self.cards_own, check_active)
+    }
+
     fn reset_pending_bounds(&mut self) {
         self.pending_min_at = u64::MAX;
         self.pending_max_end = 0;
@@ -907,20 +922,7 @@ impl Feed {
             return Ok(());
         };
         let heap_start = heap.start;
-        let check_active = {
-            #[cfg(feature = "diagnostics")]
-            {
-                self.model.is_some()
-            }
-            #[cfg(not(feature = "diagnostics"))]
-            {
-                false
-            }
-        };
-        // Keep gap bridging disabled while `cards_own` is empty (before the first
-        // frame-heap flip registers GPU-written heaps 4 & 5) or when LARP_HEAP_CHECK=1
-        // is active, so CPU-side gap reads can never overwrite GPU-owned ranges.
-        let max_gap = if self.cards_own.is_empty() || check_active { 0 } else { COALESCE_GAP };
+        let max_gap = if self.may_fill() { COALESCE_GAP } else { 0 };
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -1054,7 +1056,7 @@ impl Feed {
         // write overlaps or lies within a bridgeable gap of buffered writes.
         let rel_from = (from - start) as u64;
         let rel_to = (to - start) as u64;
-        let pad = if self.cards_own.is_empty() { 0 } else { COALESCE_GAP };
+        let pad = if self.may_fill() { COALESCE_GAP } else { 0 };
         if !self.pending_small.is_empty()
             && pending_conflicts(
                 &self.pending_small,
@@ -1073,7 +1075,8 @@ impl Feed {
         // the announced piece's cut then joins it ([`gap_joins`]) and it
         // continues that copy ([`gap_continues`]).
         let mut gap: Option<(usize, Piece)> = None;
-        if self.pending_small.is_empty() && let Some(last) = self.queued.last() {
+        let fill = self.may_fill() && self.pending_small.is_empty();
+        if fill && let Some(last) = self.queued.last() {
             let last_end = start + last.at as usize + last.len as usize;
             if let Some(gap_len) =
                 gap_to_cut(made.is_some(), last.arena, last_end, from, len, start, end, &self.cards_own)
@@ -1110,7 +1113,7 @@ impl Feed {
         }
         // The cut's pad, filled with the title's bytes there when it may be
         // (it makes the copy after it coalesce).
-        let pad = if arena.is_some() && self.pending_small.is_empty() {
+        let pad = if fill && arena.is_some() {
             pad_fillable(len, to, end, &self.cards_own)
         } else {
             None
@@ -1142,6 +1145,7 @@ impl Feed {
             let beside = &mut model[from - start..from - start + queued as usize];
             take(from, beside.as_mut_ptr(), len);
             if let Some(pad) = pad {
+                // SAFETY: the model slice contains len + pad bytes.
                 take(to, unsafe { beside.as_mut_ptr().add(len) }, pad);
             }
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
@@ -3143,7 +3147,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let cards_own: &[(usize, usize)] = if own_spilled.is_empty() { &own_inline[..own_inline_len] } else { &own_spilled };
     queued = trim_sent_copies(queued, heap_start, cards_own);
     if !dirty.is_empty() {
-        let max_gap = coalesce_gap().unwrap_or(0);
+        let max_gap = if fill_allowed(cards_own, false) { coalesce_gap().unwrap_or(0) } else { 0 };
         let mut blocks = BLOCKS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
         coalesce_dirty_into(&mut dirty, cards_own, max_gap, MAX_COALESCE_BLOCK, &mut blocks);
         // Cut staging pieces under `FEED` (releasing lock if an arena must be
@@ -4042,6 +4046,16 @@ mod tests {
         );
     }
     #[test]
+    fn refuses_padding_and_gaps_before_registration_or_while_checking() {
+        let own = [(0x1F80, 0x1FA0)];
+        assert!(!fill_allowed(&[], false));
+        assert!(!fill_allowed(&own, true));
+        assert!(fill_allowed(&own, false));
+        assert_eq!(pad_fillable(20, 0x1FE0, 0x2000, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1100, 0x20, 0x1000, 0x2000, &[]), None);
+    }
+
+    #[test]
     fn pad_fill_only_inside_the_heap_and_outside_the_card_own() {
         let end = 0x2000;
         let own = [(0x1F80, 0x1FA0)];
@@ -4063,27 +4077,28 @@ mod tests {
     #[test]
     fn gap_fill_only_aligned_arena_backed_small_gaps_inside_the_heap_and_outside_the_card_own() {
         let (start, end) = (0x1000, 0x10000);
+        let own = [(0x8000, 0x9000)];
         // 4096 bytes (the most): filled; one more: not.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &own), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2001, 0x100, start, end, &own), None);
         // Not on the cut's bound: its cut is longer than the gap, so the pad
         // would lie over the next copy's destination (never filled).
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1011, 0x100, start, end, &own), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x101F, 0x100, start, end, &own), None);
         // The copy before the gap is a buffer of its own: nothing to coalesce with.
-        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(None, 0x1000, 0x2000, 0x100, start, end, &own), None);
         // The copy after the gap is a buffer of its own (over `ARENA_PIECE_MOST`): the gap cannot join it.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, (4 << 20) + 1, start, end, &own), None);
         // At `ARENA_PIECE_MOST` it is still an arena piece: filled.
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 4 << 20, start, end, &own), Some(0x1000));
         // Meets the card's own.
         assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1500, 0x1600)]), None);
         // Clear of it.
         assert_eq!(gap_fillable(Some(0), 0x1000, 0x1800, 0x100, start, end, &[(0x1900, 0x1A00)]), Some(0x800));
         // Outside the heap, or nothing to fill.
-        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &[]), None);
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x0800, 0x1000, 0x100, start, end, &own), None);
+        assert_eq!(gap_fillable(Some(0), 0xFF00, 0x10010, 0x100, start, end, &own), None);
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x1000, 0x100, start, end, &own), None);
     }
 
     #[test]
@@ -4166,7 +4181,7 @@ mod tests {
                 self.queue_cut(offset, (from - self.start) as u64, (to - from) as u64, pad);
             }
         }
-        let mut sim = Sim { start: 0x1000, end: 0x2000, own: Vec::new(), queued: Vec::new(), used: 0, waiting: 0 };
+        let mut sim = Sim { start: 0x1000, end: 0x2000, own: vec![(0x1F00, 0x1F80)], queued: Vec::new(), used: 0, waiting: 0 };
         // 16 bytes: no pad.
         sim.announce(0x1010, 0x1020);
         // 20 bytes: 12 of pad, which the next announcement begins on.
@@ -4186,10 +4201,11 @@ mod tests {
     #[test]
     fn a_gap_that_does_not_join_is_given_back() {
         let (start, end) = (0x1000, 0x2000);
+        let own = [(0x1F00, 0x1F80)];
         // 25 bytes of gap: not on the cut's bound, so not filled at all now.
-        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &[]), None);
+        assert_eq!(gap_fillable(Some(0), 0x1020, 0x1039, 0x100, start, end, &own), None);
         // 32 bytes: the cut is all of it, and the piece begins where it ends.
-        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &[]).unwrap();
+        let gap = gap_fillable(Some(0), 0x1020, 0x1040, 0x100, start, end, &own).unwrap();
         assert_eq!(gap, 0x20);
         assert!(gap_joins(Some(0), 0x10, gap as u64, Some(0), 0x10 + Staging::piece(gap as u64)));
         // The announced piece rolled over into another arena: given back.
@@ -4237,18 +4253,19 @@ mod tests {
     #[test]
     fn a_made_buffer_is_held_for_the_piece_and_never_cut_for_a_gap() {
         let (start, end) = (0x1000, 0x10000);
+        let own = [(0x8000, 0x9000)];
         // An aligned gap inside the heap, after an arena copy: cut when there
         // is no made buffer (a rollover cut is given back if it does not join).
-        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
-        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), Some(0x1000));
+        assert_eq!(gap_fillable(Some(0), 0x1000, 0x2000, 0x100, start, end, &own), Some(0x1000));
+        assert_eq!(gap_to_cut(false, Some(0), 0x1000, 0x2000, 0x100, start, end, &own), Some(0x1000));
         // With upload memory made for the copy after it, the gap is not cut:
         // the cut would come from made (a new arena, or one of its own), never
         // continuing the copy queued last, and made would be spent on a gap
         // then given back.
-        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x2000, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x2000, 0x100, start, end, &own), None);
         // Whatever the gap: made is never cut for it.
-        assert_eq!(gap_to_cut(true, None, 0x1000, 0x2000, 0x100, start, end, &[]), None);
-        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x1011, 0x100, start, end, &[]), None);
+        assert_eq!(gap_to_cut(true, None, 0x1000, 0x2000, 0x100, start, end, &own), None);
+        assert_eq!(gap_to_cut(true, Some(0), 0x1000, 0x1011, 0x100, start, end, &own), None);
     }
 
     #[test]
