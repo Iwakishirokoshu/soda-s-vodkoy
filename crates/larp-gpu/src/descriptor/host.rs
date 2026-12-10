@@ -1444,6 +1444,11 @@ impl HostHeap {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn free_dynamic_for_test(&self) -> u32 {
+        self.free.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Why slot `index` reads nothing although made from a placed texture
     /// view or a buffer view, or that its buffer view is structured and
     /// read raw (`crate::nullviews`; 0: it does not, or holds no such view).

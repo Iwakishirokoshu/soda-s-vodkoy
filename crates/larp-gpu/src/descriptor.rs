@@ -143,6 +143,25 @@ pub(crate) fn test_view_heap() -> Box<Heap> {
         start: 0, memory: None, host: Default::default(), pending: Default::default() })
 }
 
+#[cfg(test)]
+pub(crate) fn test_registered_view_heap() -> Box<Heap> {
+    #[repr(C)]
+    struct HeapWithPlacement {
+        desc: HeapDesc,
+        placement: Placement,
+    }
+
+    let desc = HeapWithPlacement {
+        desc: HeapDesc { kind: VIEWS_KIND, count: 32, flags: SHADER_VISIBLE, nodes: 0 },
+        placement: Placement { address: 0, size: 0 },
+    };
+    let mut heap = std::ptr::null();
+    let desc_ptr = std::ptr::from_ref(&desc).cast::<HeapDesc>();
+    assert_eq!(create_heap(std::ptr::null(), desc_ptr, &HEAP_IIDS[0], &mut heap), crate::object::S_OK);
+    // SAFETY: create_heap hands the caller the freshly boxed heap.
+    unsafe { Box::from_raw(heap.cast_mut().cast()) }
+}
+
 /// Shader-visible heaps by address range, for mirroring descriptor writes:
 /// start, end, heap. Changed when a heap is made or dropped, and held by
 /// [`release_dynamic`] over its use of one.

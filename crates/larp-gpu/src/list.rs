@@ -169,9 +169,14 @@ struct Part {
 const _: () = assert!(offset_of!(List, put) == 0x18);
 const _: () = assert!(offset_of!(List, pipeline_shadow) + 32 == 0x560);
 
-/// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU.
-pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+/// Runs `f` with the host list and draw state of a title list, marking it
+/// used unless the caller is resetting it.
+#[inline]
+fn with_state_raw(
+    this: This,
+    mark_used: bool,
+    f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
+) {
     // A title list written down: the list of ours, its stream translated so far.
     let this = thin::for_external(this);
     if this.is_null() {
@@ -185,9 +190,19 @@ pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
     let state = unsafe { &(*this.cast::<List>()).state };
-    f(list, &mut state.lock().unwrap_or_else(|e| e.into_inner()));
+    let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+    if mark_used {
+        guard.mark_used();
+    }
+    f(list, &mut guard);
     #[cfg(feature = "diagnostics")]
     crate::copystat::recorded(started);
+}
+
+/// Runs `f` with the host list and draw state of a title list, if there
+/// is a host GPU.
+pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
+    with_state_raw(this, true, f);
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -269,6 +284,7 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
+    state.mark_used();
     Some(f(host, &mut state))
 }
 
@@ -404,7 +420,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         let mut projected = idle_len;
         for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
             if let Some(mut state) = _state {
-                state.clear();
+                state.clear_for_recycle();
                 states.push(state);
             }
             drop(_uploads);
@@ -445,7 +461,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         // The descriptor slots and the upload memory its commands named
         // (the state cleared as dropping it did, and kept for another).
         if let Some(mut state) = _state {
-            state.clear();
+            state.clear_for_recycle();
             let mut spare = SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner());
             if spare.len() < IDLE_MOST.0 {
                 spare.push(state);
@@ -1059,7 +1075,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
-    with_state(this, |host, state| {
+    with_state_raw(this, false, |host, state| {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.reset();
         crate::cardzones::own(host, crate::cardzones::START);
@@ -3256,6 +3272,62 @@ mod pix_table_tests {
         assert_eq!(replacements, 2);
         assert_eq!(taken.iter().map(|part| part.host.list.as_raw()).collect::<Vec<_>>(), expected);
         assert_eq!(order, [0, 1, 2, 0, 1]);
+    }
+
+    #[test]
+    fn recycled_list_skips_only_the_clean_reset_and_releases_recording_data() {
+        use windows::core::Interface;
+
+        let Some(host) = crate::host::host() else {
+            eprintln!("list recycle test requires a D3D12 device");
+            return;
+        };
+        let heap = crate::descriptor::test_registered_view_heap();
+        let slots = heap.host().expect("a D3D12 view heap");
+        let free = slots.free_dynamic_for_test();
+        let kind = crate::allocators::DIRECT;
+        let mut first = test_list(host.new_title_list(true, kind).unwrap());
+        let original_host = first.host.as_ref().unwrap().list.as_raw();
+        let first_ptr: This = std::ptr::from_mut(&mut *first).cast();
+        assert!(!allocate_upload(first_ptr, 64, 16).is_null());
+        with_state(first_ptr, |_, state| state.take_descriptor_for_recycle_test(&heap));
+        assert!(slots.free_dynamic_for_test() < free);
+        assert_eq!(close(first_ptr), S_OK);
+
+        let (taken, order) = detach(&[first_ptr]);
+        assert_eq!(order, [0]);
+        assert_eq!(taken[0]._uploads.len(), 1);
+        assert_eq!(taken[0]._state.as_ref().unwrap().recycle_test_counts(), (0, 1, 1));
+        assert!(slots.free_dynamic_for_test() < free);
+        recycle(taken, &order);
+        assert_eq!(slots.free_dynamic_for_test(), free);
+
+        let mut next = test_list(host.new_title_list(true, kind).unwrap());
+        let next_ptr: This = std::ptr::from_mut(&mut *next).cast();
+        assert_eq!(close(next_ptr), S_OK);
+        let (detached, order) = detach(&[next_ptr]);
+        assert_eq!(order, [0]);
+        assert_eq!(next.host.as_ref().unwrap().list.as_raw(), original_host);
+        let counts = || next.state.lock().unwrap().recycle_test_counts();
+        assert_eq!(counts(), (1, 0, 0));
+
+        // Reset only checks that the title supplied a non-null allocator.
+        let allocator = std::ptr::NonNull::<u64>::dangling().as_ptr().cast_const().cast();
+        assert_eq!(reset(next_ptr, allocator, std::ptr::null()), S_OK);
+        assert_eq!(counts(), (1, 0, 0));
+        assert_eq!(slots.free_dynamic_for_test(), free);
+
+        assert!(!allocate_upload(next_ptr, 128, 16).is_null());
+        with_state(next_ptr, |_, state| state.take_descriptor_for_recycle_test(&heap));
+        assert_eq!(counts(), (1, 1, 1));
+        assert!(slots.free_dynamic_for_test() < free);
+        assert_eq!(close(next_ptr), S_OK);
+        assert_eq!(reset(next_ptr, allocator, std::ptr::null()), S_OK);
+        assert_eq!(counts(), (2, 0, 0));
+        assert_eq!(slots.free_dynamic_for_test(), free);
+        assert!(next.uploads.lock().unwrap().is_empty());
+        assert_eq!(close(next_ptr), S_OK);
+        drop(detached);
     }
 
     #[test]
