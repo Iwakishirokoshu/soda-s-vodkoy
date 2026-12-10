@@ -301,7 +301,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
         let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        drop(submitted);
+        crate::dlssfg::graphics_submitted(host, n_lists);
         return;
     }
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
@@ -309,7 +311,9 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     if !reaches_min_weight(&hosts) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        drop(submitted);
+        crate::dlssfg::graphics_submitted(host, n_lists);
         return;
     }
     let (written, by_copy) = {
@@ -318,10 +322,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
     let bounds = plan_bounds(&sums);
+    let mut graphics_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
-        host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
+        graphics_lists += host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
     }
+    drop(submitted);
+    crate::dlssfg::graphics_submitted(host, graphics_lists);
 }
 
 #[cfg(test)]
