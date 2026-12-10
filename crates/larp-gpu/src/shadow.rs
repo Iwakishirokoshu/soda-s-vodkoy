@@ -52,6 +52,27 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
+/// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
+mod objdirect;
+
+/// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
+pub(crate) fn object_direct_line(frames: f64) {
+    objdirect::line(frames);
+}
+
+/// Publishes the submission cut after previous object and heap writes.
+pub(crate) fn object_direct_cut(number: u64) {
+    let _sends = crate::bufobj::direct_wanted().then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
+    crate::heapfeed::cut(number);
+}
+
+/// Diagnostics, `LARP_OBJECT_DIRECT`: at a submission, the next copies
+/// written in place compared against title memory.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn object_check_sweep() {
+    objdirect::check::sweep();
+}
+
 /// A title buffer's host copy.
 pub(crate) struct Shadow {
     pub(crate) buffer: ID3D12Resource,
@@ -133,6 +154,9 @@ pub(crate) struct Shadow {
     /// first `Upload::Written` so static buffer objects pay zero RAM. Accessed
     /// only under `OWNED_SENDS` so updates stay strictly serialized with sends.
     bufobj_mirror: Mutex<Option<Vec<u8>>>,
+    /// Of such a copy, with `LARP_OBJECT_DIRECT`: in card memory the CPU
+    /// maps, written in place at closes ([`objdirect`]); `None` otherwise.
+    object_direct: Option<Box<objdirect::Direct>>,
     /// Of a taken buffer's copy: a readback object (`crate::copyback`),
     /// whose ranges the lists declare written are copied back into title
     /// memory behind their submission.
@@ -156,6 +180,9 @@ struct Lines {
     /// end. Made at the first view that needs it and kept while the copy
     /// stands.
     made: Mutex<Vec<(u64, ID3D12Resource)>>,
+    /// Where the CPU maps the copy's buffer, when it is in card memory
+    /// the CPU maps (`LARP_HEAP_DIRECT`, `crate::heapfeed`); 0 otherwise.
+    mapped: usize,
 }
 
 /// Bytes of a fed heap's host heap below its copy's buffer: two 64 KiB
@@ -2147,6 +2174,7 @@ impl Shadow {
             lines: None,
             uploaded: None,
             bufobj_mirror: Mutex::new(None),
+            object_direct: None,
             readback: None,
             held: Default::default(),
             slab: None,
@@ -2269,7 +2297,20 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_HEAP_DIRECT` (opt-in): in card memory the CPU maps,
+        // announcements written in place (`crate::heapfeed`); else, or where
+        // that cannot be had, the card's own memory fed through the copy queue.
+        let mapped = crate::heapfeed::direct_wanted()
+            .then(|| host.uav_buffer_in_mapped_heap(crate::hostmem::Pool::FedHeap, size, LEAD))
+            .flatten();
+        let (buffer, heap, mapped) = match mapped {
+            Some((buffer, heap, data)) => (buffer, heap, data as usize),
+            None => {
+                let (buffer, heap) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+                (buffer, heap, 0)
+            }
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2277,8 +2318,14 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
-        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
+        shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()), mapped });
         Some(shadow)
+    }
+
+    /// The fed heap's bytes as the CPU maps them, when they are in card
+    /// memory the CPU maps ([`Shadow::fed_copy`], `LARP_HEAP_DIRECT`).
+    pub(crate) fn fed_mapping(&self) -> Option<*mut u8> {
+        self.lines.as_ref().map(|l| l.mapped).filter(|&m| m != 0).map(|m| m as *mut u8)
     }
 
     /// Whether the copy's bytes can be had in a buffer on another element
@@ -2393,32 +2440,42 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mut slab = None;
-        let placed = if crate::perf_flags::copies_placed() && crate::ahead::running() {
-            crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
-                let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::poolheap::hold(b, &heap))?;
-                slab = Some(place);
-                Some(buffer)
-            })
+        let direct = if crate::bufobj::direct_wanted() {
+            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
         } else {
             None
         };
-        let buffer = match placed {
-            Some(buffer) => {
-                crate::ahead::count(BO_PLACED);
-                buffer
-            }
-            None => {
-                let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
-                crate::ahead::count(BO_COMMITTED);
-                if size > 1 << 20 {
-                    crate::ahead::count(BO_LARGE);
-                } else if crate::perf_flags::copies_placed() {
-                    // A copy that could have been placed: no room ahead, no thread, or a placement
-                    // the host refused.
-                    crate::ahead::count(BO_FALLBACK);
+        let (buffer, object_direct) = if let Some((buffer, map)) = direct {
+            (buffer, Some(Box::new(objdirect::Direct::new(map))))
+        } else {
+            let placed = if crate::perf_flags::copies_placed() && crate::ahead::running() {
+                crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
+                    let buffer = host.uav_buffer_from(&heap, offset, size).filter(|b| crate::poolheap::hold(b, &heap))?;
+                    slab = Some(place);
+                    Some(buffer)
+                })
+            } else {
+                None
+            };
+            let buffer = match placed {
+                Some(buffer) => {
+                    crate::ahead::count(BO_PLACED);
+                    buffer
                 }
-                buffer
-            }
+                None => {
+                    let buffer = host.uav_buffer(crate::hostmem::Pool::Copies, size)?;
+                    crate::ahead::count(BO_COMMITTED);
+                    if size > 1 << 20 {
+                        crate::ahead::count(BO_LARGE);
+                    } else if crate::perf_flags::copies_placed() {
+                        // A copy that could have been placed: no room ahead, no thread, or a placement
+                        // the host refused.
+                        crate::ahead::count(BO_FALLBACK);
+                    }
+                    buffer
+                }
+            };
+            (buffer, None)
         };
         crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
         // SAFETY: a live buffer.
@@ -2428,6 +2485,7 @@ impl Shadow {
         shadow.owned = true;
         shadow.uploaded = Some(object);
         shadow.slab = slab;
+        shadow.object_direct = object_direct;
         UPLOADED_LIVE[0].fetch_add(1, Ordering::Relaxed);
         UPLOADED_LIVE[1].fetch_add(size, Ordering::Relaxed);
         Some(shadow)
@@ -4238,9 +4296,14 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
-        if object.in_class() && (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
-            owned_upload_bufobj_written(shadow, object);
-            return;
+        if object.in_class() {
+            if objdirect::written(shadow) {
+                return;
+            }
+            if (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
+                owned_upload_bufobj_written(shadow, object);
+                return;
+            }
         }
         clear_bufobj_mirror(shadow);
     }
@@ -4364,6 +4427,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 spans: owned_spans,
                 arena,
             });
+            objdirect::queued(shadow);
             OWNED_WAITING.store(true, Ordering::Release);
             if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
                 cur.clear();
@@ -4472,6 +4536,7 @@ fn owned_upload_held(
         spans: OwnedSpans::Single { at: 0, offset, len },
         arena,
     });
+    objdirect::queued(shadow);
     OWNED_WAITING.store(true, Ordering::Release);
 }
 
@@ -4492,6 +4557,7 @@ pub(crate) fn owned_sends(number: u64) -> Vec<OwnedSend> {
     let sends = std::mem::take(&mut s.sends);
     for send in &sends {
         s.staging.taken(send.arena, number);
+        objdirect::taken(&send.copy, number);
     }
     sends
 }
