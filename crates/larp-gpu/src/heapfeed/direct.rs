@@ -119,11 +119,14 @@ impl Marks {
     }
 
     /// `[from, to)` written in place with submissions up to `cut` cut: the
-    /// next one is the first to see it.
+    /// next one is the first to see it. The feed lock serializes mark writers.
     fn wrote(&self, from: usize, to: usize, cut: u64) {
+        let next = cut + 1;
         for s in stripes_of(from, to) {
-            if let Some(d) = self.direct.get(s) {
-                d.fetch_max(cut + 1, Relaxed);
+            if let Some(d) = self.direct.get(s)
+                && d.load(Relaxed) < next
+            {
+                d.store(next, Relaxed);
             }
         }
     }
@@ -311,6 +314,9 @@ mod tests {
         m.sent([(0, 2 * SPAN as u64)].into_iter(), 1);
         // Written with submissions cut up to 7: 8 sees it first.
         m.wrote(10, 20, 7);
+        // Equal or earlier marks must preserve the newer first viewer.
+        m.wrote(10, 20, 7);
+        m.wrote(10, 20, 6);
         // 8 not cut (its call waits in submit-ahead's line): still in place.
         assert_eq!(m.check(0, 30, 7, 7), Verdict::InPlace);
         // 8 cut and running: queued.
