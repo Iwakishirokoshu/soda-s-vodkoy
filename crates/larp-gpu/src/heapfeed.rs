@@ -195,6 +195,8 @@ pub(crate) struct Queued {
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
     pub(crate) len: u64,
+    /// Bytes at the end of `len` added for alignment, outside the announcement.
+    pad: u32,
     /// Number of [`Staging`] arena cuts coalesced into this copy, so
     /// [`Staging::taken`] decrements `waiting` once per cut.
     pieces: u32,
@@ -598,9 +600,9 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
+    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, pad: u32) {
         let was_empty = self.queued.is_empty();
-        push_in_order(&mut self.queued, next_seq(), buffer, offset, arena, at, len);
+        push_in_order(&mut self.queued, Queued { seq: next_seq(), buffer, offset, arena, at, len, pad, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -677,7 +679,8 @@ impl Feed {
         arena: Option<usize>,
     ) -> Option<Owed> {
         let len = to - from;
-        let queued = (len + pad.unwrap_or(0)) as u64;
+        let pad_bytes = pad.unwrap_or(0) as u32;
+        let queued = len as u64 + u64::from(pad_bytes);
         // With the check: taken into the model, and from there into the
         // upload memory (write-combined: not read back).
         #[cfg(feature = "diagnostics")]
@@ -690,7 +693,7 @@ impl Feed {
             // SAFETY: `data` is mapped upload memory of the cut's bytes,
             // `queued` at most (`pad` is the cut's pad), apart from the model.
             unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), data, queued as usize) };
-            self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+            self.push_queued(buffer, offset, arena, (from - start) as u64, queued, pad_bytes);
             return None;
         }
         if let Some(pad) = pad {
@@ -698,25 +701,47 @@ impl Feed {
             // what lies of it past `len`.
             take(to, unsafe { data.add(len) }, pad);
         }
-        self.push_queued(buffer, offset, arena, (from - start) as u64, queued);
+        self.push_queued(buffer, offset, arena, (from - start) as u64, queued, pad_bytes);
         Some(Owed { src: from, dst: data, len })
     }
 }
 
-/// Merge only consecutive copies in global order; another shard may have
-/// queued an overlapping write between two adjacent cuts on this shard.
-fn push_in_order(queue: &mut Vec<Queued>, seq: u64, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
-    if let Some(prev) = queue.last_mut()
-        && prev.buffer == buffer
-        && prev.seq.checked_add(u64::from(prev.pieces)) == Some(seq)
-        && let Some(merged_len) =
-            can_coalesce_span(prev.arena, prev.offset, prev.at, prev.len, prev.pieces, arena, offset, at, len)
-    {
-        prev.len = merged_len;
-        prev.pieces += 1;
-        return;
+/// Trim unannounced trailing padding where the next copy begins inside it.
+fn pad_trim(at: u64, len: u64, pad: u32, next_at: u64) -> Option<(u64, u32)> {
+    if pad == 0 {
+        return None;
     }
-    queue.push(Queued { seq, buffer, offset, arena, at, len, pieces: 1 });
+    let announced_end = at.checked_add(len.checked_sub(u64::from(pad))?)?;
+    let queued_end = at.checked_add(len)?;
+    (announced_end..queued_end)
+        .contains(&next_at)
+        .then(|| (next_at - at, (next_at - announced_end) as u32))
+}
+
+/// Trim and merge only consecutive copies in global order; another shard may
+/// have queued an overlapping write between adjacent cuts on this shard.
+fn push_in_order(queue: &mut Vec<Queued>, copy: Queued) {
+    if let Some(prev) = queue.last_mut()
+        && prev.seq.checked_add(u64::from(prev.pieces)) == Some(copy.seq)
+    {
+        if copy.len != 0
+            && let Some((len, pad)) = pad_trim(prev.at, prev.len, prev.pad, copy.at)
+        {
+            prev.len = len;
+            prev.pad = pad;
+        }
+        if prev.buffer == copy.buffer
+            && let Some(merged_len) = can_coalesce_span(
+                prev.arena, prev.offset, prev.at, prev.len, prev.pieces, copy.arena, copy.offset, copy.at, copy.len,
+            )
+        {
+            prev.len = merged_len;
+            prev.pad = copy.pad;
+            prev.pieces += copy.pieces;
+            return;
+        }
+    }
+    queue.push(copy);
 }
 
 /// The order of every copy queued, across the feed and its shards.
@@ -878,7 +903,10 @@ fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool
                     Ok(Piece { buffer, offset, data, arena }) => {
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
-                        push_in_order(&mut s.queued, next_seq(), buffer, offset, arena, (a - start) as u64, (b - a) as u64);
+                        push_in_order(&mut s.queued, Queued {
+                            seq: next_seq(), buffer, offset, arena, at: (a - start) as u64, len: (b - a) as u64,
+                            pad: 0, pieces: 1,
+                        });
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
                         n += 1;
                         pieces.next();
@@ -1252,6 +1280,7 @@ fn trim_sent_copies(queued: Vec<Queued>, start: usize, own: &[(usize, usize)]) -
         }
         let mut pieces = q.pieces;
         for (a, b) in copy_parts(q.at, q.len, start, own) {
+            let pad = if b as u64 == q.at + q.len { q.pad.min((b - a) as u32) } else { 0 };
             kept.push(Queued {
                 seq: q.seq,
                 buffer: q.buffer.clone(),
@@ -1259,6 +1288,7 @@ fn trim_sent_copies(queued: Vec<Queued>, start: usize, own: &[(usize, usize)]) -
                 arena: q.arena,
                 at: a as u64,
                 len: (b - a) as u64,
+                pad,
                 pieces: std::mem::take(&mut pieces),
             });
         }
@@ -2680,6 +2710,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
                 arena: piece.arena,
                 at: (a - heap_start) as u64,
                 len: len as u64,
+                pad: 0,
                 pieces: 1,
             });
         }
@@ -2738,14 +2769,47 @@ mod tests {
         let (buffer, _, _, _) = list.scratch_view(256).unwrap();
         let mut a = Vec::new();
         let mut b = Vec::new();
-        push_in_order(&mut a, 0, buffer.to_owned(), 0, Some(0), 0, 4);
-        push_in_order(&mut b, 1, buffer.to_owned(), 64, Some(0), 4, 4);
-        push_in_order(&mut a, 2, buffer.to_owned(), 4, Some(0), 4, 4);
-        push_in_order(&mut a, 3, buffer.to_owned(), 8, Some(0), 8, 4);
+        let copy = |seq, offset, at| Queued {
+            seq, buffer: buffer.to_owned(), offset, arena: Some(0), at, len: 4, pad: 0, pieces: 1,
+        };
+        push_in_order(&mut a, copy(0, 0, 0));
+        push_in_order(&mut b, copy(1, 64, 4));
+        push_in_order(&mut a, copy(2, 4, 4));
+        push_in_order(&mut a, copy(3, 8, 8));
         a.extend(b);
         a.sort_unstable_by_key(|q| q.seq);
         let order: Vec<_> = a.iter().map(|q| (q.seq, q.len, q.pieces)).collect();
         assert_eq!(order, [(0, 4, 1), (1, 4, 1), (2, 8, 2)]);
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device"]
+    fn queued_copy_trims_padding_only_before_the_next_in_order_copy() {
+        let list = crate::host::host().expect("a D3D12 device").new_list().unwrap();
+        let (buffer, _, _, _) = list.scratch_view(256).unwrap();
+        let copy = |seq, offset, at, len, pad| Queued {
+            seq, buffer: buffer.to_owned(), offset, arena: Some(0), at, len, pad, pieces: 1,
+        };
+
+        for (next_seq, next_at, expected_len) in [
+            (1, 0x34, 20), // At the start of the pad.
+            (1, 0x38, 24), // In the middle of the pad.
+            (1, 0x30, 32), // In the announced bytes.
+            (2, 0x34, 32), // Another shard's copy intervenes.
+        ] {
+            let mut queue = Vec::new();
+            push_in_order(&mut queue, copy(0, 0, 0x20, 32, 12));
+            push_in_order(&mut queue, copy(next_seq, 32, next_at, 32, 7));
+            assert_eq!(queue.len(), 2);
+            assert_eq!((queue[0].len, queue[0].pad), (expected_len, (expected_len - 20) as u32));
+            assert_eq!((queue[1].at, queue[1].len, queue[1].pad), (next_at, 32, 7));
+        }
+
+        let mut queue = Vec::new();
+        push_in_order(&mut queue, copy(0, 0, 0x20, 32, 12));
+        push_in_order(&mut queue, copy(1, 32, 0x40, 32, 7));
+        assert_eq!(queue.len(), 1);
+        assert_eq!((queue[0].len, queue[0].pad, queue[0].pieces), (64, 7, 2));
     }
 
     #[test]
