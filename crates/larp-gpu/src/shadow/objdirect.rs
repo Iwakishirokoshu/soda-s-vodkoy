@@ -4,18 +4,15 @@
 //! the whole object written there in place at a write lock's close, where
 //! that is as safe as the queued upload it replaces.
 //!
-//! The rule is the fed heap's (`crate::heapfeed::direct_may_write`), with
-//! the object as its one stripe: the newest submission whose take of the
-//! queued uploads (`owned_sends`) took an upload of the copy, or pending
-//! while one waits for a take; and the first submission that can see the
-//! newest write in place, numbered by the host submissions' cut
-//! (`crate::heapfeed::direct_cut`). A close's upload is queued as before
-//! while a queued upload of the copy has not run or a submission in flight
-//! is the first to see the copy's newest write in place.
-//! The owned-upload lock orders the decision and stores before a following
-//! queued copy or submission cut.
+//! A close's upload is queued while a copy is pending or the most recent
+//! submission that can read the buffer has not finished. A shader using the
+//! address directory can reach any copy published there, even a copy the
+//! recording did not explicitly hold.
+//! Submission publishes the reader marks before taking the owned-upload lock
+//! at the cut. The lock drains direct writes already underway and makes the
+//! marks visible to writers before the submitted lists can run.
 
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 
 use super::{OWNED_SENDS, Shadow};
@@ -23,14 +20,20 @@ use super::{OWNED_SENDS, Shadow};
 /// A copy's mark while an upload of it waits for a take.
 const PENDING: u64 = u64::MAX;
 
+/// The last submission whose shaders used the address directory.
+static DIRECTORY_READER: AtomicU64 = AtomicU64::new(0);
+
 /// What a buffer object's copy in card memory the CPU maps has.
 pub(super) struct Direct {
     /// Where the CPU maps the copy's buffer (`len` bytes at least).
     map: usize,
-    /// The newest submission whose take took an upload of the copy
-    /// ([`PENDING`] while one waits), and the first one that can see its
-    /// newest write in place.
-    marks: [AtomicU64; 2],
+    /// The newest submission that took an upload, or [`PENDING`].
+    copy: AtomicU64,
+    /// The newest submission with a list that holds this buffer.
+    reader: AtomicU64,
+    /// Once published in the address directory, treat the buffer as reachable
+    /// through it for the rest of the buffer's lifetime.
+    in_directory: AtomicBool,
     /// Held while bytes are written in place (and by the check), so two
     /// closes write in turn. Taken with `OWNED_SENDS` held, in that order only.
     lock: Mutex<()>,
@@ -38,7 +41,45 @@ pub(super) struct Direct {
 
 impl Direct {
     pub(super) fn new(map: *mut u8) -> Direct {
-        Direct { map: map as usize, marks: [AtomicU64::new(0), AtomicU64::new(0)], lock: Mutex::new(()) }
+        Direct {
+            map: map as usize,
+            copy: AtomicU64::new(0),
+            reader: AtomicU64::new(0),
+            in_directory: AtomicBool::new(false),
+            lock: Mutex::new(()),
+        }
+    }
+
+    fn note_reader(&self, number: u64) {
+        // Submission is serialized. Skip stores for copies shared by several lists.
+        if self.reader.load(Relaxed) != number {
+            self.reader.store(number, Relaxed);
+        }
+    }
+
+    fn may_write(&self, finished: u64, directory_reader: &AtomicU64) -> bool {
+        self.copy.load(Relaxed) <= finished
+            && self.reader.load(Relaxed) <= finished
+            && (!self.in_directory.load(Relaxed) || directory_reader.load(Relaxed) <= finished)
+    }
+}
+
+pub(crate) fn note_reader(shadow: &Shadow, number: u64) {
+    if let Some(direct) = &shadow.object_direct {
+        direct.note_reader(number);
+    }
+}
+
+pub(crate) fn note_directory_reader(number: u64) {
+    DIRECTORY_READER.store(number, Relaxed);
+}
+
+/// Called before publishing a new directory entry. An earlier directory
+/// reader could reach it as soon as the entry is visible to the GPU.
+pub(crate) fn note_directory_entry(shadow: &Shadow) {
+    if let Some(direct) = &shadow.object_direct {
+        let _sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
+        direct.in_directory.store(true, Relaxed);
     }
 }
 
@@ -51,7 +92,7 @@ static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// take.
 pub(super) fn queued(shadow: &Shadow) {
     if let Some(d) = &shadow.object_direct {
-        d.marks[0].store(PENDING, Relaxed);
+        d.copy.store(PENDING, Relaxed);
     }
 }
 
@@ -59,27 +100,25 @@ pub(super) fn queued(shadow: &Shadow) {
 /// (under `OWNED_SENDS`; a take empties the list).
 pub(super) fn taken(shadow: &Shadow, number: u64) {
     if let Some(d) = &shadow.object_direct {
-        d.marks[0].store(number, Relaxed);
+        d.copy.store(number, Relaxed);
     }
 }
 
 /// The close of a write lock on the buffer object whose copy `shadow` is in
 /// card memory the CPU maps. If no queued upload of the copy is still to run
-/// and no submission in flight is the first to see its newest write in place,
-/// the write is completed under the owned-upload lock. False leaves the
+/// and no submission in flight can use it, the write is completed under
+/// the owned-upload lock. False leaves the
 /// caller to queue the upload.
 pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
     let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    let (finished, cut) = (crate::host::finished(), crate::heapfeed::direct_cut());
-    if !crate::heapfeed::direct_may_write(d.marks[0].load(Relaxed), d.marks[1].load(Relaxed), finished, cut) {
+    if !d.may_write(crate::host::finished(), &DIRECTORY_READER) {
         drop(sends);
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(len as u64, Relaxed);
         return false;
     }
-    d.marks[1].fetch_max(cut + 1, Relaxed);
     #[cfg(feature = "diagnostics")]
     check::written(shadow);
     let writing = d.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -160,7 +199,7 @@ pub(crate) mod check {
         let finished = crate::host::finished();
         for copy in picked {
             let (Some(object), Some(d)) = (&copy.uploaded, &copy.object_direct) else { continue };
-            let pending = d.marks[0].load(Relaxed) > finished;
+            let pending = d.copy.load(Relaxed) > finished;
             if object.lock_open() || !object.in_class() || pending {
                 COUNTS[1].fetch_add(1, Relaxed);
                 continue;
@@ -194,6 +233,36 @@ pub(crate) mod check {
                  {passed} passed over (a lock open, left the class or an upload pending), {copies} differing ({bytes} bytes)"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn object_cannot_be_overwritten_until_its_last_reader_finishes() {
+        let direct = Direct::new(std::ptr::null_mut());
+        let directory_reader = AtomicU64::new(0);
+        direct.copy.store(6, Relaxed);
+        direct.note_reader(7);
+        direct.note_reader(9);
+        direct.note_reader(9);
+        assert!(!direct.may_write(7, &directory_reader));
+        assert!(!direct.may_write(8, &directory_reader));
+        assert!(direct.may_write(9, &directory_reader));
+        direct.copy.store(PENDING, Relaxed);
+        assert!(!direct.may_write(9, &directory_reader));
+    }
+
+    #[test]
+    fn directory_reader_protects_only_copies_published_in_the_directory() {
+        let direct = Direct::new(std::ptr::null_mut());
+        let directory_reader = AtomicU64::new(12);
+        assert!(direct.may_write(11, &directory_reader));
+        direct.in_directory.store(true, Relaxed);
+        assert!(!direct.may_write(11, &directory_reader));
+        assert!(direct.may_write(12, &directory_reader));
     }
 }
 

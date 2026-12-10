@@ -80,31 +80,13 @@ pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
 }
 
 /// `Host::submit`, under the submission lock, right after its last take of
-/// the queued copies ([`take_for_send`], [`send`]) and of the buffer
-/// objects' uploads (`crate::shadow::owned_sends`): host submission `number`
-/// is cut, and a write in place decided from here on is first seen by the
-/// next one; the feed lock orders it after earlier writes ([`direct`]).
-/// Nothing with `LARP_HEAP_DIRECT` and `LARP_OBJECT_DIRECT` off (two loads).
+/// the queued copies ([`take_for_send`], [`send`]): publish the cut for
+/// host submission `number`. The feed lock orders it after earlier writes.
 pub(crate) fn cut(number: u64) {
     if direct::in_use() {
         let _feed = feed();
         direct::cut_locked(number);
-    } else if crate::bufobj::direct_wanted() {
-        direct::cut_locked(number);
     }
-}
-
-/// The newest host submission past its cut ([`cut`]): a write in place now
-/// is first seen by the next one.
-pub(crate) fn direct_cut() -> u64 {
-    direct::cut_now()
-}
-
-/// The rule of a write in place ([`direct`]), for the buffer objects'
-/// (`crate::shadow`, `LARP_OBJECT_DIRECT`): marks `copy` and `direct`
-/// against the submissions finished and cut.
-pub(crate) fn direct_may_write(copy: u64, direct: u64, finished: u64, cut: u64) -> bool {
-    direct::may_write(copy, direct, finished, cut)
 }
 
 /// What the title's announcement was (for the counts only).

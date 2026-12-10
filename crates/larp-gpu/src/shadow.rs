@@ -53,15 +53,16 @@ use crate::host::{HostList, host};
 use crate::watch::PAGE;
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
-mod objdirect;
+pub(crate) mod objdirect;
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
     objdirect::line(frames);
 }
 
-/// Publishes the submission cut after previous object and heap writes.
-pub(crate) fn object_direct_cut(number: u64) {
+/// Orders the recorded object readers before any further direct object writes
+/// and publishes the fed heap's cut after its previous writes.
+pub(crate) fn direct_uploads_cut(number: u64) {
     let _sends = crate::bufobj::direct_wanted().then(|| OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner()));
     crate::heapfeed::cut(number);
 }

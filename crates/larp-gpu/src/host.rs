@@ -13388,6 +13388,19 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        if crate::bufobj::direct_wanted() {
+            let mut reads_directory = false;
+            for list in runs {
+                let deferred = list.deferred();
+                reads_directory |= deferred.textures.contains(&crate::memory::DIRECTORY_USE);
+                for shadow in deferred.copies_held.values() {
+                    crate::shadow::objdirect::note_reader(shadow, this_submission);
+                }
+            }
+            if reads_directory {
+                crate::shadow::objdirect::note_directory_reader(this_submission);
+            }
+        }
         #[cfg(feature = "diagnostics")]
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
@@ -13418,7 +13431,7 @@ impl Host {
             }
             readback_owned
         };
-        crate::shadow::object_direct_cut(this_submission);
+        crate::shadow::direct_uploads_cut(this_submission);
         self.signal_copies();
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.

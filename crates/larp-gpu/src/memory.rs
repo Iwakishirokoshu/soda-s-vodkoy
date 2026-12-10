@@ -212,6 +212,9 @@ unsafe impl Send for Memory {}
 
 static MEMORY: Mutex<Option<Memory>> = Mutex::new(None);
 
+/// List-use key for shaders that can read buffers through the address directory.
+pub(crate) const DIRECTORY_USE: usize = usize::MAX - 0x6d;
+
 /// What a draw binds.
 pub(crate) struct Ready {
     pub(crate) directory: u64,
@@ -349,6 +352,7 @@ impl Memory {
                     key,
                     CopyNumber::try_from(n).expect("copy index is bounded by COPIES"),
                 );
+                crate::shadow::objdirect::note_directory_entry(&shadow);
                 // Every page the copy holds whole, not only the one asked
                 // for: a structure is more than 64 KiB.
                 // shortcut: a page of a title buffer inside this one that
@@ -743,8 +747,7 @@ pub(crate) fn ready(
         run.handed = handed;
     }
     let base = run.base;
-    const READ: usize = usize::MAX - 0x6d;
-    let first_read = list.first_use(READ);
+    let first_read = list.first_use(DIRECTORY_USE);
     // Each copy once per list, whichever list numbered it. The title records
     // its lists on several threads, so a copy can be numbered by another list
     // (or by the frame's fault notes) after this list's first dispatch: this
