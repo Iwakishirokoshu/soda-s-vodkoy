@@ -553,7 +553,7 @@ pub extern "system" fn AcpHalReleaseShapeContexts() -> HRESULT {
 // goes on from it, so the seam is not decoded from a cold state.
 //
 // The title sizes the buffer for the hardware's own state, which need not
-// hold our decoder's carry (half a frame per channel, about 1 KiB stereo):
+// hold our decoder's carry (half a frame per channel, 2 KiB stereo):
 // writing it all could run past the buffer into the title's memory, or not
 // fit the buffer's heap block and be lost. So the carry itself stays with
 // us, and the buffer holds only a small marker naming it
@@ -1231,14 +1231,15 @@ fn voice_log(xma: &Xma) {
 
 /// Starts the decoding thread on the first enabled voice, and has it fill
 /// rings now: a voice just enabled or read from. The thread runs at
-/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal). The GPU's
-/// helper and submission threads run above normal too
-/// (`LARP_HELPER_PRIORITY=1`), and on a CPU of 8 cores their ten-odd
-/// threads starved the decoder: a voice's output ring ran dry under a
-/// submission's load and the audio lagged and stuttered (#1970). At the
-/// helpers' level it takes its turn again; a user of many cores who
-/// rather keeps the decoder out of the way of everything sets 0. If the
-/// thread does not start, the log says so and there is nothing to wake.
+/// `LARP_XMA_PRIORITY=<-2..2>` (not given: above normal), above the GPU's
+/// helper and submission threads, which run below normal
+/// (`LARP_PIPELINE_HOLD_PRIORITY=normal` raises the compilation workers to
+/// normal only while the game is held at its menu). On a CPU of 8 cores
+/// their ten-odd threads once starved the decoder: a voice's output ring
+/// ran dry under a submission's load and the audio lagged and stuttered
+/// (#1970). A user of many cores who rather keeps the decoder out of the
+/// way of everything sets 0. If the thread does not start, the log says so
+/// and there is nothing to wake.
 fn wake_decoder() {
     static DECODER: OnceLock<Option<std::thread::Thread>> = OnceLock::new();
     static PARKED: AtomicBool = AtomicBool::new(false);

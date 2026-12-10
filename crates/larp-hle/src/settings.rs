@@ -337,10 +337,47 @@ fn env(s: &Setting) -> Option<(String, f64)> {
     };
     match value {
         Some(v) => Some((text.trim().to_owned(), v)),
+        // Blank (cmd keeps the space of `set LARP_UPSCALER= && ...`): unset,
+        // as the start options' variables take it (`extra::env_chooses`).
+        None if text.trim().is_empty() => None,
         None => {
-            tracing::warn!("settings: {var}={text} is not a value this option takes, not used");
+            tracing::warn!(
+                "settings: {var}={text} is not a value this option takes ({}), not used",
+                env_values(s)
+            );
             None
         }
+    }
+}
+
+/// What [`env`] takes for `s`, for its warning: `settings.ini`'s warning
+/// lists the file's values, and a variable takes some the file does not
+/// (numbers, ranges, shorthands).
+fn env_values(s: &Setting) -> String {
+    let names = || {
+        s.choices
+            .iter()
+            .map(|c| c.text)
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    match s.target {
+        Target::UpscalerScale => format!("{}, or a number from 0.33 to 1", names()),
+        Target::Field { .. } => "a whole number from 1 to 1000".to_owned(),
+        Target::Upscaler => format!("{}, or 0 to 3", names()),
+        Target::FrameGenerator => format!("{}, or 1 to 4", names()),
+        Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
+        Target::Exposure => "off, or a number from -2 to 2".to_owned(),
+        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Sharpener => names(),
+        Target::RayReconstruction => "on, off, 1, 0, true, false".to_owned(),
+        Target::FrameGeneration => format!("{}, or 0 to 6", names()),
+        Target::OutputSize { .. } => {
+            format!("{}, 4k, 2160p, 1440p, 1080p, 936p, 720p", names())
+        }
+        Target::TextureDetail => format!("{}, or 0 to 2", names()),
+        Target::FirstPerson => format!("{}, or 0 or 1", names()),
+        Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::Language => format!("auto, system, {}", names()),
     }
 }
 
@@ -427,7 +464,7 @@ fn ours_status(target: Target) -> String {
     }
 }
 
-pub use extra::{set_by_menu, shader_heap_is};
+pub use extra::{env_chooses, set_by_menu, shader_heap_is};
 
 /// The menu's own file beside the settings file (`menu::menu_file`).
 fn menu_path(settings: &Path) -> PathBuf {
@@ -1077,6 +1114,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let mut ours = Vec::new();
+    let mut own = Vec::new();
     for o in &mut s.opts {
         if o.def.key == LOD_KEY {
             lod_want(o.written());
@@ -1085,6 +1123,9 @@ pub unsafe fn applying(block: *mut u8) {
         let Some(was) = (unsafe { get(block, o.def.target) }) else {
             continue;
         };
+        if first {
+            own.push((o.def.key, o.number(was)));
+        }
         match o.written() {
             None => o.title = Some(was),
             Some(v) => {
@@ -1118,7 +1159,18 @@ pub unsafe fn applying(block: *mut u8) {
                 format!("ours put in: {}", ours.join(", "))
             }
         );
+        println!("{}", title_values_line(&own));
     }
+}
+
+/// The line of the title's own value of every option at its first apply,
+/// `key=value` in the options' order, for a launcher to show as "the
+/// game's value". The separator is `", "`; a choice word may hold spaces
+/// ("ultra performance") but none holds the separator, so a reader splits
+/// on it.
+fn title_values_line(pairs: &[(&str, String)]) -> String {
+    let list: Vec<String> = pairs.iter().map(|(k, v)| format!("{k}={v}")).collect();
+    format!("settings       the title's own values: {}", list.join(", "))
 }
 
 /// At the entry of `frame_settings_mgr_update(manager)`, in a diagnostics
@@ -1252,8 +1304,8 @@ mod tests {
     use larp_game::settings::{BLOCK_SIZE, SETTINGS, Setting, Target, size_of};
 
     use super::{
-        Opt, Pick, State, applying, env, file, get, legacy_ui_size, lod_hold, lod_say, menu,
-        parse, put, state,
+        Opt, Pick, State, applying, env, env_values, file, get, legacy_ui_size, lod_hold, lod_say,
+        menu, parse, put, state,
     };
 
     #[test]
@@ -1309,6 +1361,22 @@ mod tests {
         assert_eq!(said.load(Ordering::Relaxed), 16);
         assert!(!lod_say(&said), "sixteen lines a run");
         assert_eq!(said.load(Ordering::Relaxed), 16);
+    }
+
+    /// The line of the title's own values: `key=value`, in order, split on
+    /// `", "`.
+    #[test]
+    fn title_values_line_lists_every_pair_in_order() {
+        let pairs = [
+            ("taa", "high".to_owned()),
+            ("resolution", "2560x1440".to_owned()),
+            ("upscaler", "ultra performance".to_owned()),
+        ];
+        assert_eq!(
+            super::title_values_line(&pairs),
+            "settings       the title's own values: taa=high, resolution=2560x1440, upscaler=ultra performance"
+        );
+        assert!(super::title_values_line(&[]).ends_with("values: "));
     }
 
     /// The title's first [`applying`] of a block holding its own `taa`:
@@ -1397,6 +1465,89 @@ mod tests {
         assert_eq!(scale_from_env("0.75"), Some(("0.75".to_owned(), 0.75)));
         assert_eq!(scale_from_env("0.2"), None);
         assert_eq!(scale_from_env("junk"), None);
+    }
+
+    /// `s` read from a variable of its own (`LARP_TEST_ENV_<key>`), so no
+    /// other test or the user's environment can race it.
+    fn own_env(def: &Setting, value: &str) -> Option<(String, f64)> {
+        let var: &'static str =
+            Box::leak(format!("LARP_TEST_ENV_{}", def.key.to_ascii_uppercase()).into_boxed_str());
+        let s = Setting {
+            env: Some(var),
+            ..*def
+        };
+        // SAFETY: only this test reads or writes this variable.
+        unsafe { std::env::set_var(var, value) };
+        let got = env(&s);
+        // SAFETY: as above.
+        unsafe { std::env::remove_var(var) };
+        got
+    }
+
+    /// Every value a variable's warning lists by name is one the variable
+    /// takes, and a blank variable counts as unset.
+    #[test]
+    fn env_warning_lists_values_the_variable_takes() {
+        // `resolution` also reads LARP_NATIVE_OUTPUT/LARP_NATIVE_SIZE first.
+        for def in SETTINGS
+            .iter()
+            .filter(|s| s.env.is_some() && !matches!(s.target, Target::OutputSize { .. }))
+        {
+            let listed = env_values(def);
+            for c in def.choices {
+                assert!(
+                    own_env(def, c.text).is_some(),
+                    "{}: {} not taken",
+                    def.key,
+                    c.text
+                );
+                let named = !matches!(
+                    def.target,
+                    Target::Field { .. } | Target::Sharpening | Target::Exposure
+                );
+                if named {
+                    assert!(
+                        listed.split(", ").any(|v| v == c.text),
+                        "{}: {} not listed in `{listed}`",
+                        def.key,
+                        c.text
+                    );
+                }
+            }
+            assert_eq!(own_env(def, " "), None, "{}", def.key);
+        }
+        let by_key = |k: &str| SETTINGS.iter().find(|s| s.key == k).unwrap();
+        assert_eq!(
+            env_values(by_key("upscaler_mode")),
+            "native, ultra quality, quality, balanced, performance, ultra performance, or a number from 0.33 to 1"
+        );
+        assert_eq!(
+            env_values(by_key("upscaler")),
+            "off, dlss, fsr, dittosr, or 0 to 3"
+        );
+        assert_eq!(own_env(by_key("upscaler_mode"), "perf"), None);
+        assert_eq!(own_env(by_key("upscaler"), "dlss3"), None);
+        // The numbers the lists name are taken too.
+        assert_eq!(
+            own_env(by_key("upscaler"), "3"),
+            Some(("3".to_owned(), 3.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generator"), "4"),
+            Some(("4".to_owned(), 4.0))
+        );
+        assert_eq!(
+            own_env(by_key("frame_generation"), "6"),
+            Some(("6".to_owned(), 5.0))
+        );
+        assert_eq!(
+            own_env(by_key("texture_detail"), "2"),
+            Some(("2".to_owned(), 2.0))
+        );
+        assert_eq!(
+            own_env(by_key("language"), "auto"),
+            Some(("auto".to_owned(), -1.0))
+        );
     }
 }
 
