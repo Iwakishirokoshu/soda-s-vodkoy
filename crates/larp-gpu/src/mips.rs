@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -623,7 +623,13 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
+        None => {
+            let hosted = shape.as_deref().and_then(Hosted::for_handle);
+            if let Some(texture) = &hosted {
+                precreate_ahead(texture);
+            }
+            (hosted, false, None)
+        }
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -651,6 +657,44 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
+}
+
+/// Let host allocation overlap storage reads and detiling. A full queue or
+/// a failed speculative allocation leaves the normal synchronous path intact.
+fn precreate_ahead(hosted: &Arc<Hosted>) {
+    static MAKER: OnceLock<Option<mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
+    let maker = MAKER.get_or_init(|| {
+        // Queued requests do not keep cancelled mip changes alive.
+        let (send, receive) = mpsc::sync_channel::<Weak<Hosted>>(128);
+        let work = move || {
+            let mut first = true;
+            while let Ok(queued) = receive.recv() {
+                let Some(texture) = queued.upgrade() else { continue };
+                if texture.made().is_some() || texture.unmade() {
+                    continue;
+                }
+                // Leave the streamed-texture reserve and the normal budget
+                // margin available to allocations required by the game.
+                if crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(f.reserve()) < f.target())
+                    && texture.try_precreate()
+                    && first
+                {
+                    tracing::info!("mips: background pre-creation made its first host texture");
+                    first = false;
+                }
+            }
+        };
+        match std::thread::Builder::new().name("larp-mips-textures".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(error) => {
+                tracing::warn!(%error, "mips: could not start the texture pre-creation worker");
+                None
+            }
+        }
+    });
+    if let Some(maker) = maker {
+        let _ = maker.try_send(Arc::downgrade(hosted));
+    }
 }
 
 /// The levels of `r`'s description.
@@ -1907,7 +1951,7 @@ pub(crate) fn kept_bytes() -> u64 {
 pub(crate) fn submission() {
     static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
     let frame = crate::frame::current();
-    if LAST_TRIM_FRAME.swap(frame, std::sync::atomic::Ordering::Relaxed) == frame {
+    if LAST_TRIM_FRAME.load(Relaxed) == frame || LAST_TRIM_FRAME.swap(frame, Relaxed) == frame {
         return;
     }
     with_mips(|m| m.store.trim());
@@ -2081,6 +2125,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
+            precreate_ahead(hosted);
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
