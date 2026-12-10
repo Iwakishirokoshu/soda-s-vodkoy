@@ -20,12 +20,34 @@
 //!   prefix is still executing on the GPU).
 
 use crate::object::This;
+use std::sync::OnceLock;
 
-/// Number of target groups for a large submission (2 groups -> single cut at 50%
-/// weight, balancing CPU/GPU overlap against per-group pre-submission overhead).
-const PARTS: usize = 2;
-/// Minimum total submission weight before splitting is worthwhile.
-const MIN_WEIGHT: u64 = 96;
+#[derive(Clone, Copy)]
+struct Split {
+    parts: usize,
+    min_weight: u64,
+}
+
+impl Split {
+    fn for_threads(logical_threads: usize) -> Self {
+        // Smaller CPUs need fewer submits to trade off against the overlap.
+        if logical_threads <= 12 {
+            Self { parts: 2, min_weight: 512 }
+        } else {
+            Self { parts: 3, min_weight: 256 }
+        }
+    }
+}
+
+fn split() -> Split {
+    static SPLIT: OnceLock<Split> = OnceLock::new();
+    *SPLIT.get_or_init(|| {
+        let logical_threads = std::thread::available_parallelism().map_or(8, |n| n.get());
+        let split = Split::for_threads(logical_threads);
+        tracing::info!(logical_threads, parts = split.parts, min_weight = split.min_weight, "adaptive sendprep enabled");
+        split
+    })
+}
 /// Maximum failed cut checks before sending the remainder as one group.
 const MAX_TRIES: usize = 4;
 
@@ -225,17 +247,20 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
 }
 
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
-fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+fn plan_bounds(sums: &[Summary], split: Split) -> Vec<usize> {
     let n = sums.len();
     if n < 2 {
         return vec![0, n];
     }
     let total: u64 = sums.iter().map(|s| s.weight).sum();
-    if total < MIN_WEIGHT {
+    if total < split.min_weight {
         return vec![0, n];
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
-    let mut bounds = vec![0];
+    let thirds = [total / 3, total - total.div_ceil(3)];
+    let half = [total / 2];
+    let targets: &[u64] = if split.parts == 3 { &thirds } else { &half };
+    let mut bounds = Vec::with_capacity(split.parts + 1);
+    bounds.push(0);
     let mut t = 0;
     let mut weight = 0u64;
     let mut prefix = Prefix::default();
@@ -251,6 +276,9 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
             while t < targets.len() && weight >= targets[t] {
                 t += 1;
             }
+            if t == targets.len() {
+                break;
+            }
         } else {
             tries += 1;
             if tries >= MAX_TRIES {
@@ -263,22 +291,22 @@ fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
 }
 
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
-/// reaches `MIN_WEIGHT`, stopping as soon as the threshold is crossed so small
+/// reaches `min_weight`, stopping as soon as the threshold is crossed so small
 /// submissions skip cloning `line` and allocating per-list `Summary` vectors.
-fn reaches_min_weight(hosts: &[Vec<&super::HostList>]) -> bool {
+fn reaches_min_weight(hosts: &[Vec<&super::HostList>], min_weight: u64) -> bool {
     let mut weight = 0u64;
     for group in hosts {
         for h in group {
             let d = h.deferred();
             weight += 1 + d.copies.len() as u64;
-            if weight >= MIN_WEIGHT {
+            if weight >= min_weight {
                 return true;
             }
             for step in &d.copies {
                 match step {
                     &super::Step::Copy(_, _, len, _) | &super::Step::Fill(_, _, len, _) => {
                         weight += (len >> 16) as u64;
-                        if weight >= MIN_WEIGHT {
+                        if weight >= min_weight {
                             return true;
                         }
                     }
@@ -306,9 +334,10 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         crate::dlssfg::graphics_submitted(host, n_lists);
         return;
     }
+    let split = split();
     let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
     let hosts: Vec<Vec<&super::HostList>> = lists.iter().map(|&l| crate::list::host_lists_of(l)).collect();
-    if !reaches_min_weight(&hosts) {
+    if !reaches_min_weight(&hosts, split.min_weight) {
         drop(hosts);
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
@@ -321,7 +350,11 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         (line.written.clone(), line.by_copy.clone())
     };
     let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
+    let bounds = plan_bounds(&sums, split);
+    if bounds.len() > 2 {
+        static FIRST_SPLIT: std::sync::Once = std::sync::Once::new();
+        FIRST_SPLIT.call_once(|| tracing::info!(groups = bounds.len() - 1, title_lists = n, "adaptive sendprep selected split groups"));
+    }
     let mut graphics_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
@@ -333,7 +366,27 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{K_COPY, K_REFRESH, Split, Summary, page_align};
+
+    fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+        super::plan_bounds(sums, Split { parts: 2, min_weight: 96 })
+    }
+
+    #[test]
+    fn adaptive_policy_uses_more_groups_on_larger_cpus() {
+        let sums: Vec<Summary> = (0..9).map(|_| Summary { weight: 64, ..Default::default() }).collect();
+        assert_eq!(super::plan_bounds(&sums[..6], Split::for_threads(12)), [0, 6]);
+        assert_eq!(super::plan_bounds(&sums, Split::for_threads(12)), [0, 5, 9]);
+        assert_eq!(super::plan_bounds(&sums, Split::for_threads(32)), [0, 3, 6, 9]);
+    }
+
+    #[test]
+    fn third_group_still_respects_prefix_writes() {
+        let mut sums: Vec<Summary> = (0..9).map(|_| Summary { weight: 64, ..Default::default() }).collect();
+        sums[4].writes.push((1, 0x40000, 0x50000));
+        sums[8].reads.push((2, 0x40000, 0x50000, K_REFRESH));
+        assert_eq!(super::plan_bounds(&sums, Split::for_threads(32)), [0, 3, 9]);
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
