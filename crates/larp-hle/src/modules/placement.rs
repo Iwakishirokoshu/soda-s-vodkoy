@@ -504,6 +504,23 @@ fn report() {
 /// `CREATE_SUSPENDED`.
 const CREATE_SUSPENDED: u32 = 4;
 
+fn resume_created_thread(
+    thread: *mut c_void,
+    flags: u32,
+    resume: impl FnOnce(*mut c_void) -> u32,
+    close: impl FnOnce(*mut c_void),
+) -> bool {
+    if flags & CREATE_SUSPENDED != 0 {
+        return true;
+    }
+    if resume(thread) == u32::MAX {
+        close(thread);
+        false
+    } else {
+        true
+    }
+}
+
 /// A title image's new thread, bound where the title's threads run (the
 /// module's text) before it runs: created suspended, bound, then let go
 /// unless the title asked for it suspended.
@@ -524,8 +541,16 @@ pub extern "system" fn CreateThread(
         return thread;
     }
     bind(thread, Side::Title);
-    if flags & CREATE_SUSPENDED == 0 {
-        host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread);
+    if !resume_created_thread(
+        thread,
+        flags,
+        |thread| host!("kernel32.dll", "ResumeThread": extern "system" fn(*mut c_void) -> u32)(thread),
+        |thread| {
+            host!("kernel32.dll", "CloseHandle": extern "system" fn(*mut c_void) -> i32)(thread);
+        },
+    ) {
+        tracing::warn!("thread placement: ResumeThread failed; closing the suspended title thread");
+        return std::ptr::null_mut();
     }
     thread
 }
@@ -677,8 +702,11 @@ pub(crate) fn module() -> HleModule {
 
 #[cfg(test)]
 mod tests {
-    use super::{CONSOLE_PROCESSORS, Mode, apart_of, largest_cache_mask, parse_mode};
-    use std::ffi::OsStr;
+    use super::{
+        CONSOLE_PROCESSORS, CREATE_SUSPENDED, Mode, apart_of, largest_cache_mask, parse_mode,
+        resume_created_thread,
+    };
+    use std::ffi::{OsStr, c_void};
 
     #[test]
     fn cores_mode_reads_each_word_whatever_its_case() {
@@ -725,6 +753,30 @@ mod tests {
         assert_eq!(apart_of(0xffff, 0xffff | 0x00ff_0000), None);
         // No better processors: nothing to keep apart from.
         assert_eq!(apart_of(0, 0xffff), None);
+    }
+
+    #[test]
+    fn failed_resume_closes_the_new_thread() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        let mut closed = std::ptr::null_mut();
+        assert!(!resume_created_thread(
+            thread,
+            0,
+            |_| u32::MAX,
+            |handle| closed = handle,
+        ));
+        assert_eq!(closed, thread);
+    }
+
+    #[test]
+    fn caller_suspended_threads_are_not_resumed_or_closed() {
+        let thread = std::ptr::NonNull::<c_void>::dangling().as_ptr();
+        assert!(resume_created_thread(
+            thread,
+            CREATE_SUSPENDED,
+            |_| panic!("a caller-suspended thread must stay suspended"),
+            |_| panic!("a caller-suspended thread must stay open"),
+        ));
     }
 
     #[test]

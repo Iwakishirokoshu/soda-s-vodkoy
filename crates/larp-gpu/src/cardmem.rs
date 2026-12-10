@@ -375,14 +375,11 @@ impl Drop for Reservation {
 /// title's resources share pages (`crate::poolheap`): on a card whose
 /// budget is under [`SHARE_UNDER`]. Sharing saves memory and nothing else,
 /// so a card with room keeps a host copy of its own for each resource.
-/// `LARP_ALIAS_SHARE=1` or `0` says it for the run, whatever the card.
+/// `LARP_ALIAS_SHARE=1` or `0` (also `true`/`on`/`yes` or `false`/`off`/`no`)
+/// says it for the run, whatever the card.
 pub(crate) fn share_pool() -> bool {
     static ASKED: std::sync::LazyLock<Option<bool>> =
-        std::sync::LazyLock::new(|| match std::env::var("LARP_ALIAS_SHARE").as_deref() {
-            Ok("1") => Some(true),
-            Ok("0") => Some(false),
-            _ => None,
-        });
+        std::sync::LazyLock::new(|| parse_alias_share_override(std::env::var_os("LARP_ALIAS_SHARE").as_deref()));
     // By the first figures there are, and then for the run: the budget
     // moves while the title runs, and a pool laid out is not taken apart.
     static BY_BUDGET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -390,6 +387,17 @@ pub(crate) fn share_pool() -> bool {
         Some(&share) => share,
         None => figures().is_some_and(|f| *BY_BUDGET.get_or_init(|| f.budget < SHARE_UNDER)),
     })
+}
+
+/// Parses `LARP_ALIAS_SHARE` using the shared switch words (case-insensitive,
+/// surrounding whitespace ignored). Blank or unrecognised values return `None`
+/// so the automatic `< 10 GiB` budget rule applies.
+fn parse_alias_share_override(value: Option<&std::ffi::OsStr>) -> Option<bool> {
+    match larp_core::switch::word_in("LARP_ALIAS_SHARE", value, &["1", "true", "on", "yes", "0", "false", "off", "no"]) {
+        Some("1" | "true" | "on" | "yes") => Some(true),
+        Some("0" | "false" | "off" | "no") => Some(false),
+        _ => None,
+    }
 }
 
 /// The budget under which the alias pool's host copies share memory
@@ -475,6 +483,8 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+
     use super::*;
 
     /// A look with a budget of 1,000 MB, 700 MB in use: four fifths leave 100 MB.
@@ -526,5 +536,18 @@ mod tests {
         assert_eq!((l.placed_since, l.in_flight), (16 << 20, 16 << 20));
         l.cancel(16 << 20);
         assert_eq!((l.placed_since, l.in_flight), (16 << 20, 0));
+    }
+
+    #[test]
+    fn alias_share_override_accepts_switch_words_and_whitespace() {
+        for on in ["1", "true", "TRUE", "on", " yes ", " 1 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(on))), Some(true), "{on:?}");
+        }
+        for off in ["0", "false", "FALSE", "off", " no ", " 0 "] {
+            assert_eq!(parse_alias_share_override(Some(OsStr::new(off))), Some(false), "{off:?}");
+        }
+        for auto in [None, Some(""), Some("   "), Some("auto"), Some("maybe")] {
+            assert_eq!(parse_alias_share_override(auto.map(OsStr::new)), None, "{auto:?}");
+        }
     }
 }

@@ -1655,14 +1655,16 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
-            self.present();
+            self.present(host);
         }
     }
 
-    fn present(&self) {
+    fn present(&self, host: &Host) {
         let _zone = larp_tracy::zone!("frame generation: swap chain Present");
-        // SAFETY: our swap chain, whose current buffer a list on the queue writes.
-        crate::host::presented(unsafe { self.swap_chain.Present(0, crate::host::present_flags()) });
+        // Serialize Present against concurrent GRAPHICS queue submissions
+        // (`Host::graphics_queue_lock`) to avoid driver-internal queue races
+        // (`nvwgf2umx.dll` crash #4785 / #2568).
+        crate::host::presented(host.present_swap_chain(&self.swap_chain));
         PRESENTED.fetch_add(1, Relaxed);
     }
 
@@ -2652,6 +2654,17 @@ fn anchor_wait_cap(interval: Duration, each: u32) -> Duration {
     slot.saturating_sub(margin)
 }
 
+/// Safety fallback deadline for midframe-paced `Kept(N)` once `Gen(N)` completes
+/// on the GPU at `since + took` (`took >= step / 2`).
+///
+/// While GPU-bound, `graphics_submitted()` normally injects `Kept(N)` earlier at
+/// the 50% command-list mark of frame N+1. If the CPU stalls before reaching that
+/// mark, holding `Kept(N)` past `Gen_completed + step` (`since + took + step`)
+/// cannot improve pacing and only leaves the GPU idle until the stall clears.
+fn midframe_safety_deadline(since: Instant, took: Duration, step: Duration) -> Instant {
+    since + took + step
+}
+
 /// The thread that shows the pictures that wait, each at its time.
 fn pacer() {
     crate::host::frame_thread();
@@ -2693,8 +2706,9 @@ fn pacer() {
                     } else {
                         // Deep GPU queue (GPU-bound): keep midframe injection armed so
                         // `graphics_submitted` inserts `Kept` at the 50% GPU-work mark;
-                        // push timer deadline out as a pause/stall safety net only.
-                        let safety = since + p.interval.mul_f32(1.5);
+                        // bound the fallback timer to `Gen_completed + step` so a CPU
+                        // hitch before the 50% mark never leaves the GPU sitting idle.
+                        let safety = midframe_safety_deadline(since, took, step);
                         for (at, _) in p.waiting.iter_mut() {
                             *at = safety;
                         }
@@ -3218,7 +3232,7 @@ mod streamline_camera_tests {
 
 #[cfg(test)]
 mod pacing_tests {
-    use super::{Duration, anchor_wait_cap, clamp_step};
+    use super::{Duration, Instant, anchor_wait_cap, clamp_step, midframe_safety_deadline};
 
     #[test]
     fn clamp_step_bounds_low_fps_and_spikes() {
@@ -3254,6 +3268,19 @@ mod pacing_tests {
         assert_eq!(anchor_wait_cap(Duration::from_millis(34), 1), Duration::from_millis(16));
         // At 4x (each=3), cap stays below 1/4 interval so 4x never overflows the next present.
         assert_eq!(anchor_wait_cap(Duration::from_millis(64), 3), Duration::from_millis(15));
+    }
+
+    #[test]
+    fn midframe_safety_deadline_matches_gen_completed_plus_step() {
+        let since = Instant::now();
+        let interval = Duration::from_millis(30);
+        let step = interval / 2; // 15 ms
+        // Borderline CPU/GPU case: Gen(N) finishes after 10 ms (took >= step/2).
+        // Safety deadline must be Gen_completed + step (25 ms), not 1.5 * interval (45 ms).
+        let took = Duration::from_millis(10);
+        let deadline = midframe_safety_deadline(since, took, step);
+        assert_eq!(deadline.duration_since(since), Duration::from_millis(25));
+        assert!(deadline < since + interval.mul_f32(1.5));
     }
 }
 
