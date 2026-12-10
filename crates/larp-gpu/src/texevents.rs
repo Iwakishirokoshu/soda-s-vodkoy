@@ -592,6 +592,7 @@ impl Hosted {
             desc: D3D12_RESOURCE_DESC::default(),
             title: [0; 14],
             made: OnceLock::new(),
+            make_lock: Mutex::new(()),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -599,8 +600,7 @@ impl Hosted {
             left: AtomicBool::new(false),
             entries: Default::default(),
             rest: SHADER_READ,
-            #[cfg(feature = "diagnostics")]
-            present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
+            present: std::sync::atomic::AtomicU32::new(NEVER_READ),
         })
     }
 

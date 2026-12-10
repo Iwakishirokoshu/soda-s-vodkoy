@@ -10482,6 +10482,7 @@ mod lasts_tests {
 #[cfg(test)]
 mod heap_pass_tests {
     use super::{AtomicU64, HeapPass, Mutex, Ordering};
+    use std::sync::Arc;
 
     #[test]
     fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
