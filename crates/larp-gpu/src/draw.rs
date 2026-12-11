@@ -8830,6 +8830,28 @@ thread_local! {
     static HOST_SIGNATURES: std::cell::RefCell<HostSignatures> = const { std::cell::RefCell::new(Vec::new()) };
 }
 
+/// Give a deferred recording worker its own plain dispatch signature before
+/// it takes work. The process also keeps a reference for submitted lists.
+pub(crate) fn prepare_worker_dispatch_signature(worker: usize) {
+    const KIND: u32 = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+    const STRIDE: u32 = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32;
+    static LIVE: Mutex<Vec<ID3D12CommandSignature>> = Mutex::new(Vec::new());
+
+    let signature = crate::host::host_if_initialized()
+        .and_then(|host| make_host_signature(&host.device, KIND, STRIDE));
+    let Some(signature) = signature else {
+        tracing::warn!(target: "larp_gpu::list::thin", worker, "worker dispatch signature unavailable, using the shared cache");
+        return;
+    };
+    let identity = signature.as_raw() as usize;
+    LIVE.lock().unwrap_or_else(|e| e.into_inner()).push(signature.clone());
+    HOST_SIGNATURES.with_borrow_mut(|m| m.push(((KIND, STRIDE), signature)));
+    tracing::info!(
+        target: "larp_gpu::list::thin", worker, stride = STRIDE,
+        signature = format_args!("{identity:#x}"), "worker dispatch signature ready"
+    );
+}
+
 /// Ensures the host command signature for `(kind, stride)` exists in this
 /// thread's cache without cloning its COM interface.
 fn has_host_signature(kind: u32, stride: u32) -> bool {
@@ -8852,7 +8874,7 @@ fn with_host_signature<R>(kind: u32, stride: u32, f: impl FnOnce(&ID3D12CommandS
     HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| f(s)))
 }
 
-/// [`host_signature`], from the signatures every thread shares.
+/// The fallback signature shared by threads without a prepared entry.
 fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     static MADE: std::sync::Mutex<Vec<((u32, u32), ID3D12CommandSignature)>> =
         std::sync::Mutex::new(Vec::new());
@@ -8860,6 +8882,12 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     if let Some((_, s)) = made.iter().find(|(k, _)| *k == (kind, stride)) {
         return Some(s.clone());
     }
+    let signature = make_host_signature(&crate::host::host()?.device, kind, stride)?;
+    made.push(((kind, stride), signature.clone()));
+    Some(signature)
+}
+
+fn make_host_signature(device: &ID3D12Device, kind: u32, stride: u32) -> Option<ID3D12CommandSignature> {
     let argument = D3D12_INDIRECT_ARGUMENT_DESC {
         Type: D3D12_INDIRECT_ARGUMENT_TYPE(kind as i32),
         ..Default::default()
@@ -8872,13 +8900,7 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     };
     let mut signature: Option<ID3D12CommandSignature> = None;
     // SAFETY: a description of one argument; no root arguments.
-    let result = unsafe {
-        crate::host::host()?.device.CreateCommandSignature(
-            &desc,
-            None::<&ID3D12RootSignature>,
-            &mut signature,
-        )
-    };
+    let result = unsafe { device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut signature) };
     if let Err(e) = result {
         once!(error = %e, kind, stride, "host command signature: refused");
         return None;
@@ -8886,7 +8908,6 @@ fn host_signature_made(kind: u32, stride: u32) -> Option<ID3D12CommandSignature>
     let signature = signature?;
     #[cfg(feature = "diagnostics")]
     crate::passes::signature(&signature, kind);
-    made.push(((kind, stride), signature.clone()));
     Some(signature)
 }
 

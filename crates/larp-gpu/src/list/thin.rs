@@ -443,6 +443,7 @@ fn start() {
         let worker = move || {
             TRANSLATOR.set(true);
             SHARD.set(i.min(MOST_THREADS - 1));
+            crate::draw::prepare_worker_dispatch_signature(i);
             loop {
                 let recording = {
                     let mut ready = held(&READY);
