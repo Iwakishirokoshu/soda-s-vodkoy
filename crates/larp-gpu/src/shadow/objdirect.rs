@@ -22,6 +22,39 @@ const PENDING: u64 = u64::MAX;
 
 /// The last submission whose shaders used the address directory.
 static DIRECTORY_READER: AtomicU64 = AtomicU64::new(0);
+static DIRECTORY_READERS: ReaderHistory = ReaderHistory::new();
+
+/// Logical submissions, by host queue. The newest may be the submission
+/// currently publishing its CPU-write guard, which COPY cannot wait for.
+/// Only the thread holding the submission lock changes or consults these.
+struct ReaderHistory {
+    latest: [AtomicU64; 2],
+    previous: [AtomicU64; 2],
+}
+
+impl ReaderHistory {
+    const fn new() -> Self {
+        Self {
+            latest: [const { AtomicU64::new(0) }; 2],
+            previous: [const { AtomicU64::new(0) }; 2],
+        }
+    }
+
+    fn note(&self, queue: usize, number: u64) {
+        let latest = self.latest[queue].load(Relaxed);
+        if latest != number {
+            self.previous[queue].store(latest, Relaxed);
+            self.latest[queue].store(number, Relaxed);
+        }
+    }
+
+    fn before(&self, number: u64) -> [u64; 2] {
+        std::array::from_fn(|queue| {
+            let latest = self.latest[queue].load(Relaxed);
+            if latest == number { self.previous[queue].load(Relaxed) } else { latest }
+        })
+    }
+}
 
 /// What a buffer object's copy in card memory the CPU maps has.
 pub(super) struct Direct {
@@ -31,6 +64,7 @@ pub(super) struct Direct {
     copy: AtomicU64,
     /// The newest submission with a list that holds this buffer.
     reader: AtomicU64,
+    readers: ReaderHistory,
     /// Once published in the address directory, treat the buffer as reachable
     /// through it for the rest of the buffer's lifetime.
     in_directory: AtomicBool,
@@ -45,14 +79,16 @@ impl Direct {
             map: map as usize,
             copy: AtomicU64::new(0),
             reader: AtomicU64::new(0),
+            readers: ReaderHistory::new(),
             in_directory: AtomicBool::new(false),
             lock: Mutex::new(()),
         }
     }
 
-    fn note_reader(&self, number: u64) {
+    fn note_reader(&self, queue: usize, number: u64) {
         // Submission is serialized. Skip stores for copies shared by several lists.
         if self.reader.load(Relaxed) != number {
+            self.readers.note(queue, number);
             self.reader.store(number, Relaxed);
         }
     }
@@ -64,14 +100,23 @@ impl Direct {
     }
 }
 
-pub(crate) fn note_reader(shadow: &Shadow, number: u64) {
+pub(crate) fn note_reader(shadow: &Shadow, queue: usize, number: u64) {
     if let Some(direct) = &shadow.object_direct {
-        direct.note_reader(number);
+        direct.note_reader(queue, number);
     }
 }
 
-pub(crate) fn note_directory_reader(number: u64) {
+pub(crate) fn note_directory_reader(queue: usize, number: u64) {
+    DIRECTORY_READERS.note(queue, number);
     DIRECTORY_READER.store(number, Relaxed);
+}
+
+pub(crate) fn prior_directory_readers(number: u64) -> [u64; 2] {
+    DIRECTORY_READERS.before(number)
+}
+
+pub(crate) fn prior_readers(shadow: &Shadow, number: u64) -> [u64; 2] {
+    shadow.object_direct.as_ref().expect("mapped object upload").readers.before(number)
 }
 
 /// Called before publishing a new directory entry. An earlier directory
@@ -88,13 +133,14 @@ pub(crate) fn note_directory_entry(shadow: &Shadow) {
 /// (count, bytes).
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-/// Mapped-object COPY batches, their bytes, and waits actually put on COPY.
-static PROTECTED_COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+/// Mapped-object COPY batches, bytes, actual waits and unresolved reader fences.
+static PROTECTED_COPIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-pub(crate) fn copied_behind_readers(bytes: u64, waits: u64) {
+pub(crate) fn copied_behind_readers(bytes: u64, waits: u64, unresolved: u64) {
     PROTECTED_COPIES[0].fetch_add(1, Relaxed);
     PROTECTED_COPIES[1].fetch_add(bytes, Relaxed);
     PROTECTED_COPIES[2].fetch_add(waits, Relaxed);
+    PROTECTED_COPIES[3].fetch_add(unresolved, Relaxed);
 }
 
 /// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
@@ -254,14 +300,29 @@ mod tests {
         let direct = Direct::new(std::ptr::null_mut());
         let directory_reader = AtomicU64::new(0);
         direct.copy.store(6, Relaxed);
-        direct.note_reader(7);
-        direct.note_reader(9);
-        direct.note_reader(9);
+        direct.note_reader(0, 7);
+        direct.note_reader(1, 9);
+        direct.note_reader(1, 9);
         assert!(!direct.may_write(7, &directory_reader));
         assert!(!direct.may_write(8, &directory_reader));
         assert!(direct.may_write(9, &directory_reader));
         direct.copy.store(PENDING, Relaxed);
         assert!(!direct.may_write(9, &directory_reader));
+    }
+
+    #[test]
+    fn reader_history_preserves_prior_reader_on_each_queue() {
+        let readers = ReaderHistory::new();
+        readers.note(0, 7);
+        readers.note(1, 9);
+        readers.note(0, 12);
+        readers.note(0, 12);
+        assert_eq!(readers.before(12), [7, 9]);
+        assert_eq!(readers.before(13), [12, 9]);
+
+        readers.note(1, 13);
+        assert_eq!(readers.before(13), [12, 9]);
+        assert_eq!(readers.before(14), [12, 13]);
     }
 
     #[test]
@@ -293,10 +354,10 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
-    let [batches, bytes, waits] = PROTECTED_COPIES.each_ref().map(|n| n.swap(0, Relaxed));
+    let [batches, bytes, waits, unresolved] = PROTECTED_COPIES.each_ref().map(|n| n.swap(0, Relaxed));
     if batches != 0 {
         tracing::info!(
-            batches, bytes, waits,
+            batches, bytes, waits, unresolved,
             "mapped buffer object uploads ordered behind earlier GPU readers"
         );
     }

@@ -5295,6 +5295,33 @@ fn fence_wait_needed(
     Some(sent)
 }
 
+/// Resolve each recorded reader to an already signalled host fence. A flight
+/// can leave the line before FINISHED advances, so an unmatched live reader
+/// keeps the conservative earlier fence of that queue.
+fn mapped_reader_fences(
+    readers: [u64; 2],
+    submitted_before: [u64; 2],
+    finished: u64,
+    mut lookup: impl FnMut(usize, u64) -> Option<u64>,
+) -> ([u64; 2], u64) {
+    let mut unresolved = 0;
+    let fences = std::array::from_fn(|queue| {
+        let reader = readers[queue];
+        if reader <= finished {
+            return 0;
+        }
+        let prior = submitted_before[queue];
+        match lookup(queue, reader) {
+            Some(fence) if fence != 0 && fence <= prior => fence,
+            _ => {
+                unresolved += 1;
+                prior
+            }
+        }
+    });
+    (fences, unresolved)
+}
+
 /// Order a mapped object's queued write after the work submitted on each
 /// host queue before this submission. Never use a fence from this submission:
 /// its lists wait for the copy fence themselves.
@@ -5317,8 +5344,8 @@ fn order_mapped_uploads(
 #[cfg(test)]
 mod scatter_range_tests {
     use super::{
-        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, fence_wait_needed, order_mapped_uploads,
-        partition_scatter_copies,
+        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, fence_wait_needed, mapped_reader_fences,
+        order_mapped_uploads, partition_scatter_copies,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -5404,6 +5431,23 @@ mod scatter_range_tests {
         );
         assert_eq!(count, 1);
         assert_eq!(waits, [(0, 5), (1, 4)]);
+    }
+
+    #[test]
+    fn mapped_uploads_resolve_prior_readers_without_waiting_for_newer_lists() {
+        let fences = mapped_reader_fences([11, 12], [8, 6], 10, |queue, reader| {
+            assert_eq!(reader, [11, 12][queue]);
+            [Some(5), Some(4)][queue]
+        });
+        assert_eq!(fences, ([5, 4], 0));
+        assert_eq!(
+            mapped_reader_fences([9, 10], [8, 6], 10, |_, _| unreachable!()),
+            ([0, 0], 0),
+        );
+        assert_eq!(
+            mapped_reader_fences([11, 12], [8, 6], 10, |queue, _| [None, Some(7)][queue]),
+            ([8, 6], 2),
+        );
     }
 
     #[test]
@@ -9962,10 +10006,17 @@ impl Host {
             return;
         }
 
+        // An older directory reader may see an object first published while
+        // COPY is still waiting or executing. Include directory readers for
+        // every mapped upload, even if its entry has not been published yet.
+        let mut readers = crate::shadow::objdirect::prior_directory_readers(number);
         let mut copies = Vec::with_capacity(uploads.iter().map(|send| send.spans.copy_count()).sum());
         let mut bytes = 0;
         let mut owned_bytes = 0usize;
         for send in &uploads {
+            for (latest, reader) in readers.iter_mut().zip(crate::shadow::objdirect::prior_readers(&send.copy, number)) {
+                *latest = (*latest).max(reader);
+            }
             let len = send.spans.total_len();
             bytes += len;
             if send.own_buffer() {
@@ -9982,8 +10033,17 @@ impl Host {
                 });
             });
         }
+        let (fences, unresolved) = {
+            let mut flights = None;
+            mapped_reader_fences(readers, prior, finished(), |queue, reader| {
+                flights.get_or_insert_with(line).line.iter().rev().find_map(|flight| match flight {
+                    Late::Run(flight) if flight.queue == queue && flight.number == reader => Some(flight.fence),
+                    _ => None,
+                })
+            })
+        };
         let waits = order_mapped_uploads(
-            prior,
+            fences,
             &self.object_copy_waited,
             // SAFETY: the fences belong to the live host queues.
             |queue| unsafe { self.fences[queue].GetCompletedValue() },
@@ -9996,7 +10056,7 @@ impl Host {
             },
         );
         self.copy_send_refs(number, &copies);
-        crate::shadow::objdirect::copied_behind_readers(bytes, waits);
+        crate::shadow::objdirect::copied_behind_readers(bytes, waits, unresolved);
         retire_release(owned_bytes, uploads);
     }
 
@@ -13512,11 +13572,11 @@ impl Host {
                 let deferred = list.deferred();
                 reads_directory |= deferred.textures.contains(&crate::memory::DIRECTORY_USE);
                 for shadow in deferred.copies_held.values() {
-                    crate::shadow::objdirect::note_reader(shadow, this_submission);
+                    crate::shadow::objdirect::note_reader(shadow, queue, this_submission);
                 }
             }
             if reads_directory {
-                crate::shadow::objdirect::note_directory_reader(this_submission);
+                crate::shadow::objdirect::note_directory_reader(queue, this_submission);
             }
         }
         #[cfg(feature = "diagnostics")]
