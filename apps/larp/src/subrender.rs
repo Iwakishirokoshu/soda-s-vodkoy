@@ -44,7 +44,8 @@
 //! at five: the moved arrays alone change nothing it does.
 
 use std::cell::Cell;
-use std::sync::OnceLock;
+use std::collections::HashMap;
+use std::sync::{OnceLock, RwLock};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_game::subrender::{Act, By, Fill, Subrender, Table};
@@ -106,27 +107,58 @@ impl Live {
 
 type TrackCells = [AtomicU64; 6];
 type TrackEntry = Option<(usize, &'static TrackCells)>;
+type TrackMap = HashMap<usize, &'static TrackCells>;
+type ShadowKey = (usize, usize, usize);
+type ShadowEntry = Option<(ShadowKey, usize)>;
+type ShadowMap = HashMap<ShadowKey, usize>;
+
+const REGISTRY_SHARDS: usize = 64;
 const TRACK_TLS_SIZE: usize = 2048;
+const SHADOW_TLS_SIZE: usize = 512;
+const ADDRESS_HASH_MULTIPLIER: usize = 0x9E37_79B9_7F4A_7C15;
 
 thread_local! {
     // Allocate on first use by a recording thread. The entries point into TRACK.
     static TRACK_TLS: Box<[Cell<TrackEntry>; TRACK_TLS_SIZE]> =
         vec![Cell::new(None); TRACK_TLS_SIZE].into_boxed_slice().try_into().unwrap();
+    static SHADOW_TLS: Box<[Cell<ShadowEntry>; SHADOW_TLS_SIZE]> =
+        vec![Cell::new(None); SHADOW_TLS_SIZE].into_boxed_slice().try_into().unwrap();
+}
+
+#[inline]
+fn address_hash(address: usize) -> usize {
+    // Mix higher bits so that regularly spaced records use different entries.
+    let hash = (address >> 4).wrapping_mul(ADDRESS_HASH_MULTIPLIER);
+    hash ^ (hash >> 32) ^ (hash >> 16)
+}
+
+#[inline]
+fn shadow_hash((row, thread, index): ShadowKey) -> usize {
+    let hash = (address_hash(row) ^ thread.wrapping_mul(0x517C_C1B7_2722_0A95))
+        .wrapping_mul(ADDRESS_HASH_MULTIPLIER)
+        ^ index;
+    hash ^ (hash >> 32) ^ (hash >> 16)
 }
 
 /// The pointers a texture's state record would hold for the queue slots
 /// behind the build's five (two for each: `first_use_rec`, `worker_xrec`),
 /// by the record's address. A record's cells are never taken away: the
 /// title clears a record it allocates, and so are they then.
-static TRACK: std::sync::RwLock<Option<std::collections::HashMap<usize, &'static TrackCells>>> =
-    std::sync::RwLock::new(None);
+static TRACK: [RwLock<Option<TrackMap>>; REGISTRY_SHARDS] =
+    [const { RwLock::new(None) }; REGISTRY_SHARDS];
 
 #[cold]
-fn track_cells(entry: usize) -> &'static TrackCells {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+fn track_cells(entry: usize, hash: usize) -> &'static TrackCells {
+    let shard = &TRACK[hash & (REGISTRY_SHARDS - 1)];
+    if let Some(cells) = shard
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&entry).copied())
+    {
         return cells;
     }
-    let mut map = TRACK.write().unwrap_or_else(|e| e.into_inner());
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
     *map.get_or_insert_with(Default::default)
         .entry(entry)
         .or_insert_with(|| Box::leak(Box::new([const { AtomicU64::new(0) }; 6])))
@@ -136,9 +168,8 @@ fn track_cells(entry: usize) -> &'static TrackCells {
 /// (5 to 7).
 extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const AtomicU64 {
     let at = ((slot - BUILT) * 2 + kind).min(5);
-    // Mix higher bits so that regularly spaced records use different entries.
-    let hash = (entry >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15usize);
-    let index = (hash ^ (hash >> 32) ^ (hash >> 16)) & (TRACK_TLS_SIZE - 1);
+    let hash = address_hash(entry);
+    let index = hash & (TRACK_TLS_SIZE - 1);
     let cells = TRACK_TLS
         .try_with(|table| {
             let cached = &table[index];
@@ -147,17 +178,23 @@ extern "C" fn track_cell(entry: usize, slot: usize, kind: usize) -> *const Atomi
             {
                 return cells;
             }
-            let cells = track_cells(entry);
+            let cells = track_cells(entry, hash);
             cached.set(Some((entry, cells)));
             cells
         })
-        .unwrap_or_else(|_| track_cells(entry));
+        .unwrap_or_else(|_| track_cells(entry, hash));
     &cells[at]
 }
 
 /// After the title cleared a record it just allocated (`entry`).
 fn track_made(entry: usize, _: usize) {
-    if let Some(cells) = TRACK.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&entry)) {
+    let shard = &TRACK[address_hash(entry) & (REGISTRY_SHARDS - 1)];
+    if let Some(cells) = shard
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&entry).copied())
+    {
         for cell in cells.iter() {
             cell.store(0, Ordering::Relaxed);
         }
@@ -171,7 +208,25 @@ struct View([u8; 32]);
 
 /// An added thread's views of the shadow maps' depth targets, by the row,
 /// the thread and the target.
-static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, usize, usize), usize>>> = std::sync::RwLock::new(None);
+static SHADOW_VIEWS: [RwLock<Option<ShadowMap>>; REGISTRY_SHARDS] =
+    [const { RwLock::new(None) }; REGISTRY_SHARDS];
+
+#[cold]
+fn shadow_view_address(key: ShadowKey, hash: usize) -> usize {
+    let shard = &SHADOW_VIEWS[hash & (REGISTRY_SHARDS - 1)];
+    if let Some(view) = shard
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .and_then(|map| map.get(&key).copied())
+    {
+        return view;
+    }
+    let mut map = shard.write().unwrap_or_else(|e| e.into_inner());
+    *map.get_or_insert_with(Default::default)
+        .entry(key)
+        .or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
+}
 
 /// The view of target `index` of the row at `row` for the thread whose
 /// index byte is `scaled / 16`. The title's five views of a target differ
@@ -181,11 +236,20 @@ static SHADOW_VIEWS: std::sync::RwLock<Option<std::collections::HashMap<(usize, 
 /// again at every use so that it follows the title's making the views anew.
 extern "C" fn shadow_view(row: usize, scaled: usize, index: usize) -> usize {
     let key = (row, scaled >> 4, index);
-    let known = SHADOW_VIEWS.read().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|map| map.get(&key).copied());
-    let view = known.unwrap_or_else(|| {
-        let mut map = SHADOW_VIEWS.write().unwrap_or_else(|e| e.into_inner());
-        *map.get_or_insert_with(Default::default).entry(key).or_insert_with(|| Box::leak(Box::new(View([0; 32]))) as *mut View as usize)
-    });
+    let hash = shadow_hash(key);
+    let view = SHADOW_TLS
+        .try_with(|table| {
+            let cached = &table[hash & (SHADOW_TLS_SIZE - 1)];
+            if let Some((cached_key, view)) = cached.get()
+                && cached_key == key
+            {
+                return view;
+            }
+            let view = shadow_view_address(key, hash);
+            cached.set(Some((key, view)));
+            view
+        })
+        .unwrap_or_else(|_| shadow_view_address(key, hash));
     unsafe {
         let first = *((*(row as *const usize) + index * 8) as *const usize);
         std::ptr::copy_nonoverlapping(first as *const u8, view as *mut u8, 32);
@@ -837,7 +901,7 @@ mod tests {
     #[test]
     fn track_tls_uses_the_same_cells_after_collision_and_reset() {
         let entry = 0x1000_2040;
-        let cells = track_cells(entry);
+        let cells = track_cells(entry, address_hash(entry));
         assert_eq!(track_cell(entry, BUILT, 0), std::ptr::from_ref(&cells[0]));
 
         // The two keys share a cache index because the hash discards four low bits.
@@ -857,5 +921,26 @@ mod tests {
         assert_eq!(track_cell(entry, BUILT, 0), std::ptr::from_ref(&cells[0]));
         assert_eq!(cells[0].load(Ordering::Relaxed), 0);
         assert_eq!(cells[5].load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn shadow_view_cache_reuses_the_address_and_refreshes_the_copy() {
+        let first = [0xA5u8; 32];
+        let updated = [0x5Au8; 32];
+        let target = Cell::new(first.as_ptr() as usize);
+        let table = target.as_ptr() as usize;
+        let row = std::ptr::from_ref(&table) as usize;
+
+        let view = shadow_view(row, BUILT << 4, 0);
+        // SAFETY: shadow_view returns a live, initialized View for this key.
+        assert_eq!(unsafe { (view as *const [u8; 32]).read() }, first);
+
+        target.set(updated.as_ptr() as usize);
+        let other_thread_view = shadow_view(row, (BUILT + 1) << 4, 0);
+        assert_ne!(other_thread_view, view);
+        assert_eq!(shadow_view(row, BUILT << 4, 0), view);
+        // SAFETY: both returned addresses are distinct live Views.
+        assert_eq!(unsafe { (view as *const [u8; 32]).read() }, updated);
+        assert_eq!(unsafe { (other_thread_view as *const [u8; 32]).read() }, updated);
     }
 }
