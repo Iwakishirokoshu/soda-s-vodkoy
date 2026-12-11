@@ -14826,9 +14826,25 @@ impl HostList {
             named.entry(std::sync::Arc::as_ptr(depth) as usize).or_insert_with(|| Named::of(depth)).write = true;
         }
         crate::cardzones::own(self, "layer: depth textures and their twins");
-        self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
-        record_twin_copy(&self.list, depth, twin, sub, colour);
-        self.own_use(&twin.colour, UNORDERED_ACCESS);
+        if twin.enhanced {
+            let [to, back] = crate::barriers::around(
+                &twin.colour.texture,
+                crate::barriers::WHOLE,
+                crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                if colour {
+                    crate::barriers::ACCESS_COPY_DEST
+                } else {
+                    crate::barriers::ACCESS_COPY_SOURCE
+                },
+            );
+            crate::barriers::record_twin_textures(self, &[to]);
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+            crate::barriers::record_twin_textures(self, &[back]);
+        } else {
+            self.own_use(&twin.colour, if colour { COPY_DEST } else { COPY_SOURCE });
+            record_twin_copy(&self.list, depth, twin, sub, colour);
+            self.own_use(&twin.colour, UNORDERED_ACCESS);
+        }
         true
     }
 
@@ -14871,11 +14887,23 @@ impl HostList {
         let Some(plane) = &twin.plane else { return };
         crate::query::outside(self, || {
             let [write, back] = crate::barriers::depth_written(depth);
-            crate::barriers::record_textures(&self.list, &[write]);
-            self.own_use(plane, PIXEL_SHADER_RESOURCE);
-            record_plane_pass(&self.list, &depth.texture, &plane.texture);
-            self.own_use(plane, UNORDERED_ACCESS);
-            crate::barriers::record_textures(&self.list, &[back]);
+            if twin.enhanced {
+                let [plane_to, plane_back] = crate::barriers::around(
+                    &plane.texture,
+                    crate::barriers::WHOLE,
+                    crate::barriers::LAYOUT_UNORDERED_ACCESS,
+                    crate::barriers::ACCESS_SHADER_RESOURCE,
+                );
+                crate::barriers::record_twin_textures(self, &[write, plane_to]);
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+                crate::barriers::record_twin_textures(self, &[plane_back, back]);
+            } else {
+                crate::barriers::record_textures(&self.list, &[write]);
+                self.own_use(plane, PIXEL_SHADER_RESOURCE);
+                record_plane_pass(&self.list, &depth.texture, &plane.texture);
+                self.own_use(plane, UNORDERED_ACCESS);
+                crate::barriers::record_textures(&self.list, &[back]);
+            }
         });
         self.pass_state.store(true, Ordering::Relaxed);
     }

@@ -1288,8 +1288,17 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         if prefer_twin
             && let Some(twin) = twin
         {
-            #[cfg(feature = "diagnostics")]
-            let _ = crate::resource::twin_resource(r);
+            twin.note_uav();
+            if twin.enhanced {
+                // Only a single-resource UAV barrier can request the twin.
+                // Keep both textures alive and omit the legacy barrier.
+                list.holds_twin(&twin);
+                crate::barriers::record_twin_uav(list, &twin.colour.texture);
+                if let Some(plane) = &twin.plane {
+                    crate::barriers::record_twin_uav(list, &plane.texture);
+                }
+                return None;
+            }
             return Some(LegacyBarrierHost::Twin(
                 twin.colour.texture.as_raw().cast_const().cast(),
                 twin,
