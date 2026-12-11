@@ -651,6 +651,10 @@ pub(crate) struct Read {
     /// Texture entries whose texture has no host texture (the host refused
     /// it): not passed.
     refused: u32,
+    /// Single-entry cache of the last resolved texture in this call so
+    /// consecutive subresource/mip barriers on the same texture skip repeated
+    /// `host_side` / `copies` / `depth_and_unordered` lookups.
+    last_tex: Option<(usize, usize, *mut std::ffi::c_void, bool, Option<std::sync::Arc<crate::resource::Twin>>)>,
     /// Diagnostics: what the call's texture entries that name a whole
     /// texture state of its layout, one entry a texture in the title's
     /// order: the resource and the layout its last entry goes to; and the
@@ -676,6 +680,7 @@ pub(crate) fn read(count: u32, groups: *const u8, read: &mut Read) {
     read.says.clear();
     read.twins.clear();
     read.refused = 0;
+    read.last_tex = None;
     #[cfg(feature = "diagnostics")]
     {
         read.told.clear();
@@ -843,25 +848,35 @@ impl Read {
     /// says to the list and to the texture's twin.
     fn texture(&mut self, r: &TextureRecord) {
         use windows::core::Interface;
-        let resource = r.resource as crate::object::This;
-        let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten() else {
-            self.refused += 1;
-            return;
-        };
-        // A texture of the layer's own (an object at a loaded handle,
-        // `crate::resource::HostTexture::rest`): its uses move it.
-        if copy.rest().is_some() {
-            return;
-        }
-        let depth_unordered = crate::resource::depth_and_unordered(resource);
-        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
-        let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
-            Some(at) => at,
-            None => {
-                self.copies.push(copy.clone());
-                self.copies.len() - 1
+        let (at, raw, depth_unordered, twin) = if let Some((cached, at, raw, du, ref twin)) = self.last_tex
+            && cached == r.resource
+        {
+            (at, raw, du, twin.clone())
+        } else {
+            let resource = r.resource as crate::object::This;
+            let Some((copy, twin)) = (!resource.is_null()).then(|| crate::resource::host_side(resource)).flatten()
+            else {
+                self.refused += 1;
+                return;
+            };
+            // A texture of the layer's own (an object at a loaded handle,
+            // `crate::resource::HostTexture::rest`): its uses move it.
+            if copy.rest().is_some() {
+                return;
             }
+            let depth_unordered = crate::resource::depth_and_unordered(resource);
+            let raw = copy.texture.as_raw();
+            let at = match self.copies.iter().position(|c| std::sync::Arc::ptr_eq(c, &copy)) {
+                Some(at) => at,
+                None => {
+                    self.copies.push(copy);
+                    self.copies.len() - 1
+                }
+            };
+            self.last_tex = Some((r.resource, at, raw, depth_unordered, twin.clone()));
+            (at, raw, depth_unordered, twin)
         };
+        let [before, after] = [0, 1].map(|i| side(r.layout[i], r.access[i], r.sync[i], depth_unordered));
         if let Some(twin) = twin {
             // The shaders' unordered access is the twin's, a texture the
             // entry does not name: its sync and access also as a global
@@ -879,7 +894,7 @@ impl Read {
             sync: [before.2, after.2],
             access: [before.1, after.1],
             layout: [before.0, after.0],
-            resource: copy.texture.as_raw(),
+            resource: raw,
             sub: r.sub,
             flags: r.flags,
         });
@@ -1261,6 +1276,7 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         read.textures.clear();
         read.copies.clear();
         read.twins.clear();
+        read.last_tex = None;
         read.orders_indirect
     })
 }
@@ -1904,6 +1920,43 @@ pub(crate) mod stats {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn last_texture_hit_preserves_each_mip_transition_and_expires_at_next_call() {
+        // Seed just the lookup result. Zero is a sentinel key that a real
+        // lookup always refuses, so a cache miss here is safe to exercise.
+        // Only inspect the recorded fields, never submit the synthetic entry.
+        let mut readback = Read {
+            last_tex: Some((0, 7, std::ptr::null_mut(), false, None)),
+            ..Default::default()
+        };
+        let mut r = TextureRecord {
+            sync: [SYNC_ALL; 2],
+            access: [ACCESS_COMMON; 2],
+            layout: [LAYOUT_COMMON, LAYOUT_COPY_DEST],
+            resource: 0,
+            sub: [2, 1, 0, 1, 0, 1],
+            flags: 1,
+            _pad: 0,
+        };
+        readback.texture(&r);
+        r.sub[0] = 3;
+        r.layout = [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE];
+        r.flags = 0;
+        readback.texture(&r);
+        assert_eq!(readback.says, [(7, true), (7, false)]);
+        assert_eq!(readback.textures[0].sub[0], 2);
+        assert_eq!(readback.textures[0].flags, 1);
+        assert_eq!(readback.textures[1].sub[0], 3);
+        assert_eq!(readback.textures[1].flags, 0);
+        assert_ne!(readback.textures[0].layout, readback.textures[1].layout);
+
+        let group = Group { kind: GROUP_TEXTURE, count: 1, records: std::ptr::from_ref(&r).cast() };
+        read(1, std::ptr::from_ref(&group).cast(), &mut readback);
+        assert!(readback.last_tex.is_none());
+        assert!(readback.textures.is_empty() && readback.says.is_empty());
+        assert_eq!(readback.refused, 1);
+    }
 
     #[test]
     fn sync_none_is_kept_only_with_no_access() {
