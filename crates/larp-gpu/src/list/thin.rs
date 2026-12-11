@@ -51,6 +51,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 mod wait_trace;
+pub(crate) use wait_trace::DriverCall;
 
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).

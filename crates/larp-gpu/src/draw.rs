@@ -23,6 +23,7 @@ use windows::core::Interface;
 
 use crate::host::HostList;
 use crate::object::This;
+use crate::list::DriverCall;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
@@ -4564,7 +4565,9 @@ impl State {
         let pso_raw = p.pso.as_raw() as usize;
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
-            unsafe { l.SetPipelineState(&p.pso) };
+            DriverCall::SetPipelineState.measure(p, || unsafe {
+                l.SetPipelineState(&p.pso)
+            });
             self.host_pipeline = pso_raw;
             let list_id = list.id();
             if self.kept_pipelines_list != list_id {
@@ -8670,30 +8673,29 @@ impl State {
         if let (Some((param, _)), Some(signature)) = (parts, counted) {
             list.keep(signature);
             // The preparation shader wrote the records and their count to this same slot.
-            unsafe {
+            DriverCall::ExecuteIndirect.measure(p, || unsafe {
                 list.list.ExecuteIndirect(signature, crate::indirect::SPLIT, bounded, at, bounded, at + crate::indirect::COUNT_OFFSET);
-            }
+            });
             self.sent.forget(true, param);
         } else if let Some((param, dword)) = parts {
             with_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32, |signature| unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    DriverCall::ExecuteIndirect.measure(p, || {
+                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
+                    });
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             });
             self.sent.forget(true, param);
         } else {
-            with_host_signature(kind, stride, |signature| unsafe {
-                list.list.ExecuteIndirect(
-                    signature,
-                    max,
-                    bounded,
-                    at,
-                    counter.as_ref().map(|(s, _)| &s.buffer),
-                    counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
-                )
+            with_host_signature(kind, stride, |signature| {
+                let count_buffer = counter.as_ref().map(|(s, _)| &s.buffer);
+                let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
+                DriverCall::ExecuteIndirect.measure(p, || unsafe {
+                    list.list.ExecuteIndirect(signature, max, bounded, at, count_buffer, count_offset);
+                });
             });
         }
         #[cfg(feature = "diagnostics")]
