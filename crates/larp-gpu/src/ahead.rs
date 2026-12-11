@@ -38,6 +38,8 @@ pub(crate) enum Job {
     /// Sample the figures the line says, and the host's RAM state (and trim kept upload heaps
     /// below its floor).
     Stats = 4,
+    /// A mapped 64 KiB buffer for a direct copy of a title buffer object.
+    ObjectUpload = 5,
 }
 
 /// What a job did.
@@ -65,12 +67,13 @@ const OVERDUE_MS: u64 = 250;
 /// The jobs and what runs them, in priority order: copies first (title
 /// threads wait for them), then the storage workers' upload memory, then
 /// releases and figures.
-const JOBS: [(Job, fn() -> Step); 5] = [
+const JOBS: [(Job, fn() -> Step); 6] = [
     (Job::CopiesHeap, crate::ownedslab::make_ahead),
     (Job::Arena, crate::texevents::make_ahead),
     (Job::UploadHeap, crate::heaps::make_upload_ahead),
     (Job::Release, crate::heaps::release_one),
     (Job::Stats, sample),
+    (Job::ObjectUpload, crate::shadow::objdirect::prefill::make_ahead),
 ];
 const N: usize = JOBS.len();
 
@@ -145,6 +148,9 @@ fn start() {
     // The first heap for copies, before the first burst of them.
     if crate::perf_flags::copies_placed() {
         want(Job::CopiesHeap);
+    }
+    if crate::shadow::objdirect::prefill::enabled() {
+        want(Job::ObjectUpload);
     }
 }
 

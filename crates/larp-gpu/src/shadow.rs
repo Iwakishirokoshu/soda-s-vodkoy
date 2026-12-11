@@ -2441,13 +2441,15 @@ impl Shadow {
         let size = len.next_multiple_of(1 << 16);
         let host = host()?;
         let mut slab = None;
+        let prefilled = objdirect::prefill::take(size);
+        let from_pool = prefilled.is_some();
         let direct = if crate::bufobj::direct_wanted() {
-            host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true)
+            prefilled.or_else(|| host.card_mapped_buffer_as(crate::hostmem::Pool::Copies, size, true))
         } else {
             None
         };
         let (buffer, object_direct) = if let Some((buffer, map)) = direct {
-            (buffer, Some(Box::new(objdirect::Direct::new(map))))
+            (buffer, Some(Box::new(objdirect::Direct::new(map, from_pool))))
         } else {
             let placed = if crate::perf_flags::copies_placed() && crate::ahead::running() {
                 crate::ownedslab::place(size, crate::ownedslab::CopyKind::Uploaded).and_then(|(heap, offset, place)| {
@@ -2478,7 +2480,9 @@ impl Shadow {
             };
             (buffer, None)
         };
-        crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        if !from_pool {
+            crate::host::name(&buffer, || format!("buffer object {start:#x}+{len:#x}, uploaded"));
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
         let mut shadow = Shadow::new(buffer, std::ptr::null_mut(), gpu, start, len);
@@ -5237,12 +5241,21 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
 /// A copy [`lookup`] made and did not store, let go with no lock of the
 /// table held (counted, diagnostics builds). The fed heap's copy is not
 /// lost: the feed holds it.
-fn lost(copy: Arc<Shadow>) {
+fn lost(mut copy: Arc<Shadow>) {
     #[cfg(feature = "diagnostics")]
     if !copy.fed {
         LOST.fetch_add(1, Ordering::Relaxed);
     }
+    // Both callers abandon the candidate before its first upload and publication.
+    let spare = copy
+        .object_direct
+        .as_deref()
+        .and_then(objdirect::Direct::prefilled_mapping)
+        .and_then(|map| Arc::get_mut(&mut copy).map(|copy| (copy.buffer.clone(), map)));
     drop(copy);
+    if let Some((buffer, map)) = spare {
+        objdirect::prefill::give_unpublished(buffer, map);
+    }
 }
 
 /// The fed heap's copy for the title buffer `[start, start + len)` of the

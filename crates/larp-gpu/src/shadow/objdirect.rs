@@ -17,6 +17,8 @@ use std::sync::{Arc, Mutex};
 
 use super::{OWNED_SENDS, Shadow};
 
+pub(crate) mod prefill;
+
 /// A copy's mark while an upload of it waits for a take.
 const PENDING: u64 = u64::MAX;
 
@@ -60,6 +62,8 @@ impl ReaderHistory {
 pub(super) struct Direct {
     /// Where the CPU maps the copy's buffer (`len` bytes at least).
     map: usize,
+    /// Eligible for return if lookup abandons the copy before publishing it.
+    prefilled: bool,
     /// The newest submission that took an upload, or [`PENDING`].
     copy: AtomicU64,
     /// The newest submission with a list that holds this buffer.
@@ -74,15 +78,20 @@ pub(super) struct Direct {
 }
 
 impl Direct {
-    pub(super) fn new(map: *mut u8) -> Direct {
+    pub(super) fn new(map: *mut u8, prefilled: bool) -> Direct {
         Direct {
             map: map as usize,
+            prefilled,
             copy: AtomicU64::new(0),
             reader: AtomicU64::new(0),
             readers: ReaderHistory::new(),
             in_directory: AtomicBool::new(false),
             lock: Mutex::new(()),
         }
+    }
+
+    pub(super) fn prefilled_mapping(&self) -> Option<usize> {
+        self.prefilled.then_some(self.map)
     }
 
     fn note_reader(&self, queue: usize, number: u64) {
@@ -297,7 +306,7 @@ mod tests {
 
     #[test]
     fn object_cannot_be_overwritten_until_its_last_reader_finishes() {
-        let direct = Direct::new(std::ptr::null_mut());
+        let direct = Direct::new(std::ptr::null_mut(), false);
         let directory_reader = AtomicU64::new(0);
         direct.copy.store(6, Relaxed);
         direct.note_reader(0, 7);
@@ -327,7 +336,7 @@ mod tests {
 
     #[test]
     fn directory_reader_protects_only_copies_published_in_the_directory() {
-        let direct = Direct::new(std::ptr::null_mut());
+        let direct = Direct::new(std::ptr::null_mut(), false);
         let directory_reader = AtomicU64::new(12);
         assert!(direct.may_write(11, &directory_reader));
         direct.in_directory.store(true, Relaxed);
@@ -341,6 +350,7 @@ pub(crate) fn line(frames: f64) {
     if !crate::bufobj::direct_wanted() {
         return;
     }
+    prefill::line();
     #[cfg(feature = "diagnostics")]
     check::line();
     let c: [u64; 4] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));
