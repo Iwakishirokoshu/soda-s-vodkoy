@@ -1023,6 +1023,111 @@ const PIECE: usize = 64 << 10;
 
 type Job = Box<dyn FnOnce() + Send>;
 
+/// Lock-free index-cursor work batch shared between the calling thread and
+/// `larp-wide-*` workers. Workers acquire `Workers::jobs` once per batch and
+/// claim items atomically until exhausted, avoiding per-item queue locking and
+/// double-boxing.
+trait BatchRunner: Send + Sync {
+    /// Claims and executes the next unclaimed item, returning `true` if one ran.
+    fn run_one(&self) -> bool;
+    /// Whether every item in the batch has already been claimed.
+    fn exhausted(&self) -> bool;
+}
+
+struct TypedBatch<T, S, F> {
+    items: Box<[std::cell::UnsafeCell<Option<T>>]>,
+    next: AtomicUsize,
+    remaining: AtomicUsize,
+    failed: AtomicBool,
+    done: (Mutex<bool>, std::sync::Condvar),
+    state: S,
+    f: F,
+}
+
+// SAFETY: Each slot `0..items.len()` is claimed at most once via
+// `next.fetch_add(1, Relaxed)`, so no two threads ever access the same
+// `UnsafeCell`. `T: Send` permits moving items to worker threads, and
+// `S: Sync` / `F: Sync` permit sharing `&self.state` and `&self.f` concurrently.
+unsafe impl<T: Send, S: Sync, F: Sync> Sync for TypedBatch<T, S, F> {}
+
+impl<T, S, F> TypedBatch<T, S, F> {
+    fn new(items: Vec<T>, state: S, f: F) -> Self {
+        let len = items.len();
+        let boxed: Box<[std::cell::UnsafeCell<Option<T>>]> = items
+            .into_iter()
+            .map(|item| std::cell::UnsafeCell::new(Some(item)))
+            .collect();
+        Self {
+            items: boxed,
+            next: AtomicUsize::new(0),
+            remaining: AtomicUsize::new(len),
+            failed: AtomicBool::new(false),
+            done: (Mutex::new(len == 0), std::sync::Condvar::new()),
+            state,
+            f,
+        }
+    }
+
+    fn finish_one(&self) {
+        if self.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+            let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            self.done.1.notify_all();
+        }
+    }
+
+    fn wait(&self) {
+        if self.remaining.load(Ordering::Acquire) != 0 {
+            let mut done = self.done.0.lock().unwrap_or_else(|e| e.into_inner());
+            let _noted = crate::stall::doing(
+                crate::stall::Doing::WideWait,
+                self.remaining.load(Ordering::Relaxed) as u64,
+            );
+            while !*done {
+                done = self.done.1.wait(done).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+        assert!(!self.failed.load(Ordering::Relaxed), "a shadow refresh batch did not finish");
+    }
+}
+
+struct FinishGuard<'a, T, S, F> {
+    batch: &'a TypedBatch<T, S, F>,
+    completed: bool,
+}
+
+impl<T, S, F> Drop for FinishGuard<'_, T, S, F> {
+    fn drop(&mut self) {
+        // Wake the caller on unwind too. A failed refresh must not be submitted.
+        if !self.completed {
+            self.batch.failed.store(true, Ordering::Relaxed);
+        }
+        self.batch.finish_one();
+    }
+}
+
+impl<T: Send, S: Send + Sync, F: Fn(&S, T) + Send + Sync> BatchRunner for TypedBatch<T, S, F> {
+    fn run_one(&self) -> bool {
+        let idx = self.next.fetch_add(1, Ordering::Relaxed);
+        if idx >= self.items.len() {
+            return false;
+        }
+        let mut finish = FinishGuard { batch: self, completed: false };
+        // SAFETY: `idx` was uniquely claimed by `fetch_add(1)` and is in bounds.
+        let item = unsafe { (*self.items[idx].get()).take() };
+        if let Some(item) = item {
+            let _zone = larp_tracy::zone!("refresh job");
+            (self.f)(&self.state, item);
+        }
+        finish.completed = true;
+        true
+    }
+
+    fn exhausted(&self) -> bool {
+        self.next.load(Ordering::Relaxed) >= self.items.len()
+    }
+}
+
 /// Threads kept for [`wide`]: what they are to do, a batch to each call
 /// of it, and the word that there is something.
 struct Workers {
@@ -1031,10 +1136,10 @@ struct Workers {
 }
 
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
-/// the jobs.
+/// its shared lock-free runner.
 struct WideBatch {
     id: u64,
-    jobs: std::collections::VecDeque<Job>,
+    work: Arc<dyn BatchRunner>,
 }
 
 thread_local! {
@@ -1061,14 +1166,6 @@ pub(crate) fn wide_stats() -> [u64; 7] {
     std::array::from_fn(|i| WIDE_POOL[i].swap(0, Ordering::Relaxed))
 }
 
-/// The next job: the first batch's; empty batches are let go.
-fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
-    let pick = batches.iter().position(|b| !b.jobs.is_empty())?;
-    let job = batches[pick].jobs.pop_front();
-    batches.retain(|b| !b.jobs.is_empty());
-    job
-}
-
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1084,18 +1181,18 @@ fn workers() -> &'static Workers {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
                 loop {
-                    let job = {
+                    let work = {
                         let mut jobs = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
                         let _noted = crate::stall::doing(crate::stall::Doing::Idle, 0);
                         loop {
-                            if let Some(job) = next_job(&mut jobs) {
-                                break job;
+                            jobs.retain(|b| !b.work.exhausted());
+                            if let Some(batch) = jobs.first() {
+                                break Arc::clone(&batch.work);
                             }
                             jobs = workers.more.wait(jobs).unwrap_or_else(|e| e.into_inner());
                         }
                     };
-                    let _zone = larp_tracy::zone!("refresh job");
-                    job();
+                    while work.run_one() {}
                 }
             });
         }
@@ -1103,77 +1200,72 @@ fn workers() -> &'static Workers {
     workers
 }
 
-/// Runs `jobs` on the kept threads and on this one, and returns when all
-/// of them are done. The jobs copy and compare memory; they do not panic.
-fn wide(jobs: Vec<Job>) {
+/// Runs `f(&state, item)` for every element of `items` on the kept threads and
+/// on this one, returning `finish(&state)` once all items have completed. Uses
+/// a single shared batch with lock-free atomic index claiming (no per-item
+/// boxing or queue-lock contention).
+pub(crate) fn wide_for_each_with<T, S, F, R>(items: Vec<T>, state: S, f: F, finish: impl FnOnce(&S) -> R) -> R
+where
+    T: Send + 'static,
+    S: Send + Sync + 'static,
+    F: Fn(&S, T) + Send + Sync + 'static,
+{
     let _zone = larp_tracy::zone!("refreshes spread over threads");
-    if jobs.len() < 2 {
-        for job in jobs {
-            job();
+    if items.len() < 2 {
+        for item in items {
+            f(&state, item);
         }
-        return;
+        return finish(&state);
     }
     static CALLS: AtomicU64 = AtomicU64::new(0);
     let id = CALLS.fetch_add(1, Ordering::Relaxed);
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
-    let left = Arc::new((Mutex::new(jobs.len()), std::sync::Condvar::new()));
+    let batch = Arc::new(TypedBatch::new(items, state, f));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-        let jobs = jobs
-            .into_iter()
-            .map(|job| {
-                let left = left.clone();
-                Box::new(move || {
-                    job();
-                    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-                    *n -= 1;
-                    if *n == 0 {
-                        left.1.notify_all();
-                    }
-                }) as Job
-            })
-            .collect();
-        queue.push(WideBatch { id, jobs });
+        queue.retain(|b| !b.work.exhausted());
+        queue.push(WideBatch {
+            id,
+            work: Arc::clone(&batch) as Arc<dyn BatchRunner>,
+        });
     }
     workers.more.notify_all();
     loop {
-        let job = {
+        let pick = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
-            // Whatever is at the head of the line.
-            let foreign = queue.iter().position(|b| !b.jobs.is_empty()).is_some_and(|i| queue[i].id != id);
-            let job = next_job(&mut queue);
-            if foreign && job.is_some() {
-                WIDE_POOL[6].fetch_add(1, Ordering::Relaxed);
-            }
-            job
+            queue.retain(|b| !b.work.exhausted());
+            queue.first().map(|b| (b.id, Arc::clone(&b.work)))
         };
-        match job {
-            Some(job) => {
-                let _zone = larp_tracy::zone!("refresh job");
-                job()
+        let Some((batch_id, work)) = pick else {
+            break;
+        };
+        if batch_id == id {
+            while work.run_one() {}
+        } else {
+            let mut ran = 0u64;
+            while work.run_one() {
+                ran += 1;
             }
-            None => break,
+            if ran > 0 {
+                WIDE_POOL[6].fetch_add(ran, Ordering::Relaxed);
+            }
         }
     }
     let ran = started.elapsed();
-    let mut n = left.0.lock().unwrap_or_else(|e| e.into_inner());
-    let _noted = crate::stall::doing(crate::stall::Doing::WideWait, *n as u64);
-    while *n > 0 {
-        n = left.1.wait(n).unwrap_or_else(|e| e.into_inner());
-    }
-    drop(n);
+    batch.wait();
     let at = if behind { 3 } else { 0 };
     WIDE_POOL[at].fetch_add(1, Ordering::Relaxed);
     WIDE_POOL[at + 1].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
     WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
+    finish(&batch.state)
 }
 
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
-    wide(jobs);
+/// Runs `jobs` on the kept threads and on this one, and returns when all
+/// of them are done. The jobs copy and compare memory; they do not panic.
+fn wide(jobs: Vec<Job>) {
+    wide_for_each_with(jobs, (), |(), job| job(), |()| {});
 }
 
 /// About this many bytes to a piece of work for [`wide`].
@@ -6374,6 +6466,71 @@ mod retire_tests {
         drop(stale);
         assert!(dropped.load(Ordering::SeqCst));
     }
+
+    #[test]
+    fn wide_for_each_with_runs_every_item_once_across_concurrent_batches() {
+        use std::sync::atomic::AtomicU64;
+        use super::wide_for_each_with;
+
+        // 0 and 1 item fast paths.
+        for (items, expected) in [(vec![], 0), (vec![42u64], 42)] {
+            let total = wide_for_each_with(
+                items,
+                AtomicU64::new(0),
+                |sum, value| {
+                    sum.fetch_add(value, Ordering::Relaxed);
+                },
+                |sum| sum.load(Ordering::Relaxed),
+            );
+            assert_eq!(total, expected);
+        }
+
+        // Concurrent multi-item batches from 4 caller threads simultaneously.
+        let handles: Vec<_> = (0..4)
+            .map(|round| {
+                std::thread::spawn(move || {
+                    let count = 128usize;
+                    let items: Vec<usize> = (0..count).collect();
+                    let seen: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
+                    let total = wide_for_each_with(
+                        items,
+                        seen,
+                        |seen, idx| {
+                            seen[idx].fetch_add(1, Ordering::Relaxed);
+                        },
+                        |seen| {
+                            for (idx, slot) in seen.iter().enumerate() {
+                                assert_eq!(slot.load(Ordering::Relaxed), 1, "round {round} item {idx}");
+                            }
+                            seen.len()
+                        },
+                    );
+                    assert_eq!(total, count);
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().expect("wide batch thread panicked");
+        }
+    }
+
+    #[test]
+    fn a_failed_worker_prevents_a_partial_refresh_batch_from_returning() {
+        use super::{BatchRunner, TypedBatch};
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let batch = Arc::new(TypedBatch::new(vec![false, true], (), |_: &(), fail: bool| {
+            assert!(!fail, "test refresh failed");
+        }));
+        let worker_batch = Arc::clone(&batch);
+        let worker = std::thread::spawn(move || {
+            assert!(worker_batch.run_one());
+            assert!(catch_unwind(AssertUnwindSafe(|| worker_batch.run_one())).is_err());
+        });
+        worker.join().unwrap();
+        assert!(catch_unwind(AssertUnwindSafe(|| batch.wait())).is_err());
+    }
+
 }
 
 #[cfg(test)]

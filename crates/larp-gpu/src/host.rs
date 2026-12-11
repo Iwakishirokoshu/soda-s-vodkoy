@@ -16456,31 +16456,29 @@ impl Batch {
             // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
             // and the submitting thread's own share.
             let me = std::thread::current().id();
-            let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
             let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
+            let items: Vec<Gathered> = self.refreshes.drain(..).collect();
+            let [sum_us, max_us, me_us] = crate::shadow::wide_for_each_with(
+                items,
+                [const { std::sync::atomic::AtomicU64::new(0) }; 3],
+                move |times, gathered| {
+                    let at = std::time::Instant::now();
+                    Self::update(gathered);
+                    let us = at.elapsed().as_micros() as u64;
+                    times[0].fetch_add(us, Ordering::Relaxed);
+                    times[1].fetch_max(us, Ordering::Relaxed);
+                    if std::thread::current().id() == me {
+                        times[2].fetch_add(us, Ordering::Relaxed);
+                    }
+                },
+                |times| [
+                    times[0].load(Ordering::Relaxed),
+                    times[1].load(Ordering::Relaxed),
+                    times[2].load(Ordering::Relaxed),
+                ],
+            );
             let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
-            {
+            for (i, v) in [1, wall, n, sum_us, max_us, me_us].into_iter().enumerate() {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
             let summed = PREPARING[0].load(Ordering::Relaxed).saturating_sub(before);
