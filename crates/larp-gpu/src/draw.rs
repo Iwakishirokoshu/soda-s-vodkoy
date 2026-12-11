@@ -9,7 +9,7 @@
 //! title sets it.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use larp_shader::{ResourceType, RootType, UsedResource};
 
@@ -1932,12 +1932,64 @@ fn program_of(pipeline: usize, t: &crate::pipeline::Translated) -> String {
         .map_or_else(|| "?".to_owned(), |s| s.shader.hash.to_string())
 }
 
-/// Draws recorded on the host GPU since the last frame line.
-static DRAWN: AtomicU64 = AtomicU64::new(0);
+const COMMAND_COUNT_SLOTS: usize = 64;
+
+/// On separate cache lines so recording threads do not contend when counting commands.
+#[repr(align(64))]
+struct CommandCounts {
+    draws: AtomicU64,
+    dispatches: AtomicU64,
+}
+
+struct RecordedCommands {
+    claimed: AtomicUsize,
+    slots: [CommandCounts; COMMAND_COUNT_SLOTS],
+}
+
+impl RecordedCommands {
+    const fn new() -> Self {
+        Self {
+            claimed: AtomicUsize::new(0),
+            slots: [const { CommandCounts { draws: AtomicU64::new(0), dispatches: AtomicU64::new(0) } };
+                COMMAND_COUNT_SLOTS],
+        }
+    }
+
+    fn claim(&self) -> &CommandCounts {
+        let slot = self.claimed.fetch_add(1, Ordering::Relaxed);
+        // Keep counts from exited threads. The last slot counts any excess
+        // writers without allocating, resetting or reusing the other slots.
+        &self.slots[slot.min(COMMAND_COUNT_SLOTS - 1)]
+    }
+
+    fn total(&self, counter: impl Fn(&CommandCounts) -> &AtomicU64) -> u64 {
+        let claimed = self.claimed.load(Ordering::Relaxed).min(COMMAND_COUNT_SLOTS);
+        self.slots[..claimed].iter().map(|slot| counter(slot).load(Ordering::Relaxed)).sum()
+    }
+}
+
+static RECORDED: RecordedCommands = RecordedCommands::new();
+
+thread_local! {
+    static COMMAND_COUNTS: &'static CommandCounts = RECORDED.claim();
+}
+
+fn note_draw() {
+    COMMAND_COUNTS.with(|counts| counts.draws.fetch_add(1, Ordering::Relaxed));
+}
+
+fn note_dispatch() {
+    COMMAND_COUNTS.with(|counts| counts.dispatches.fetch_add(1, Ordering::Relaxed));
+}
 
 /// Draws run on the host so far.
 pub(crate) fn drawn() -> u64 {
-    DRAWN.load(Ordering::Relaxed)
+    RECORDED.total(|counts| &counts.draws)
+}
+
+/// Dispatches run on the host so far.
+pub(crate) fn dispatched() -> u64 {
+    RECORDED.total(|counts| &counts.dispatches)
 }
 
 /// The draws traced since the last present (diagnostics builds, with
@@ -2348,13 +2400,6 @@ fn dropped(pipeline: usize) {
     if let Some(last) = FRAME.lock().unwrap_or_else(|e| e.into_inner()).last_mut() {
         last.push_str(" DROPPED");
     }
-}
-
-/// Dispatches run on the host so far.
-static DISPATCHED: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn dispatched() -> u64 {
-    DISPATCHED.load(Ordering::Relaxed)
 }
 
 /// The host address of a root constant buffer view: its buffer's host
@@ -5652,7 +5697,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        DISPATCHED.fetch_add(1, Ordering::Relaxed);
+        note_dispatch();
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6471,7 +6516,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    DRAWN.fetch_add(1, Ordering::Relaxed);
+                    note_draw();
                     true
                 }
                 Err(_) => false,
@@ -8102,7 +8147,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_draw();
         }
         self.queried(list, ran);
         if !ran {
@@ -8404,7 +8449,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_draw();
         }
         self.queried(list, ran);
         if !ran {
@@ -8659,9 +8704,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if let Some(h) = horizon { h.after(list); }
         if kind == DISPATCH {
-            DISPATCHED.fetch_add(1, Ordering::Relaxed);
+            note_dispatch();
         } else {
-            DRAWN.fetch_add(1, Ordering::Relaxed);
+            note_draw();
         }
         true
     }
@@ -9721,6 +9766,28 @@ mod slot_table_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn recorded_commands_include_exited_threads_and_shared_slot() {
+        let recorded = RecordedCommands::new();
+        // Leave the last two slots for three recording threads, so at least
+        // two writers share the overflow slot.
+        for _ in 0..COMMAND_COUNT_SLOTS - 2 {
+            recorded.claim().draws.fetch_add(1, Ordering::Relaxed);
+        }
+        std::thread::scope(|scope| {
+            let recorded = &recorded;
+            for _ in 0..3 {
+                scope.spawn(move || {
+                    let slot = recorded.claim();
+                    slot.draws.fetch_add(2, Ordering::Relaxed);
+                    slot.dispatches.fetch_add(3, Ordering::Relaxed);
+                });
+            }
+        });
+        assert_eq!(recorded.total(|slot| &slot.draws), COMMAND_COUNT_SLOTS as u64 + 4);
+        assert_eq!(recorded.total(|slot| &slot.dispatches), 9);
+    }
 
     /// Valid draws keep the exact products the unchecked code computed:
     /// `rects * 3 * stride` (vertices) and `rects * 6 * stride` (scratch).
