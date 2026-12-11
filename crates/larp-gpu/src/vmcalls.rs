@@ -192,23 +192,32 @@ mod stats {
 /// phase.
 #[inline]
 pub(crate) fn timed<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Vm) -> T {
+    timed_if(f, |r| Some(kind(r)))
+}
+
+/// `f`, timed and counted in the thread's phase when `kind(&result)` names a
+/// call.
+#[inline]
+pub(crate) fn timed_if<T>(f: impl FnOnce() -> T, kind: impl FnOnce(&T) -> Option<Vm>) -> T {
     #[cfg(feature = "diagnostics")]
     {
         use std::sync::atomic::Ordering::Relaxed;
         let started = std::time::Instant::now();
         let r = f();
-        let us = started.elapsed().as_micros() as u64;
-        let k = kind(&r) as usize;
-        let phase = stats::NOW.with(|n| n.get().0) as usize;
-        let c = &stats::CALLS[phase][k];
-        c[0].fetch_add(1, Relaxed);
-        c[1].fetch_add(us, Relaxed);
-        if us >= 1000 {
-            c[2].fetch_add(1, Relaxed);
-            c[3].fetch_add(us, Relaxed);
-        }
-        if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
-            stats::LONGEST[1].store(k as u64, Relaxed);
+        if let Some(k) = kind(&r) {
+            let us = started.elapsed().as_micros() as u64;
+            let k = k as usize;
+            let phase = stats::NOW.with(|n| n.get().0) as usize;
+            let c = &stats::CALLS[phase][k];
+            c[0].fetch_add(1, Relaxed);
+            c[1].fetch_add(us, Relaxed);
+            if us >= 1000 {
+                c[2].fetch_add(1, Relaxed);
+                c[3].fetch_add(us, Relaxed);
+            }
+            if stats::LONGEST[0].fetch_max(us, Relaxed) < us {
+                stats::LONGEST[1].store(k as u64, Relaxed);
+            }
         }
         r
     }

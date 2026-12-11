@@ -1196,6 +1196,20 @@ pub fn system(address: u64) -> Option<u64> {
     Some(p.system as u64 + (address - a))
 }
 
+/// A CPU-only fixture for reading through a real piece lookup. The caller
+/// keeps both the unbacked piece address and its system memory reserved.
+#[cfg(test)]
+pub(super) fn install_test_piece(address: usize, system: usize, len: usize) {
+    open(address, LARGE as usize);
+    let p = Piece {
+        id: 1, slot: 0, offset: 0, len: len as u64, system, used: len, object: 0, bind: 0,
+        kind: Kind::Other, written: false, span: None,
+        #[cfg(feature = "diagnostics")]
+        bound: false,
+    };
+    state().get_or_insert_with(State::default).pieces.insert(address as u64, p);
+}
+
 /// Who reads at an address it was given ([`readable`]).
 #[derive(Clone, Copy)]
 pub(crate) enum Reader {

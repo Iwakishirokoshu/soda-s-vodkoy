@@ -1082,6 +1082,9 @@ extern "system" fn pager_init(window_size: u64, _pool_size: u64) -> u64 {
         larp_hle::pager::not_reserved(size);
         return 0;
     }
+    // SAFETY: this reservation stays in the pager for the run. Hand-outs
+    // commit PAGE_READWRITE and returns only decommit individual pages.
+    unsafe { larp_hle::bvh::register_rt_read_range(arena as usize, size) };
     larp_hle::pager::open(arena as usize, size);
     let pieces =
         larp_hle::modules::xmem::XMemVirtualAlloc(std::ptr::null_mut(), size, MEM_RESERVE, 0x21, PAGE_READWRITE);

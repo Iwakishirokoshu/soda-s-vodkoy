@@ -763,6 +763,27 @@ static EXEC_READ_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 /// Lock-free snapshot of merged [`GRAPHICS_HEAP`] address runs.
 static GRAPHICS_HEAP_FAST: RangeSnapshot<HEAP_INLINE> = RangeSnapshot::new();
 
+/// Extra reservations for BVH/RT reads: the streaming pager's system
+/// memory and the main title image's readable data sections.
+static RT_READ_RANGES: RangeSet<4> = RangeSet::new();
+
+/// Registers a range in which BVH/RT may try a fault-contained copy.
+///
+/// # Safety
+/// Keep the entire range reserved for the process lifetime. Its pages
+/// may be unreadable or decommitted, but must never become guard pages.
+pub unsafe fn register_rt_read_range(base: usize, len: usize) {
+    if len == 0 {
+        return;
+    }
+    RT_READ_RANGES.add(base, len);
+}
+
+#[inline]
+pub(super) fn in_rt_read_range(at: usize, len: usize) -> bool {
+    RT_READ_RANGES.contains(at, len)
+}
+
 /// The write-combined heap's reservations.
 static WC_HEAPS: RangeSet<HEAP_INLINE> = RangeSet::new();
 
@@ -855,10 +876,11 @@ pub(crate) fn in_committed_heap(at: usize, len: usize) -> bool {
 /// is the write-combined heap's or one labelled GPU coherent, and the call
 /// commits it readable and writable.
 fn committed_heap(base: usize, len: usize, kind: u32, flags: u64, protect: u32) {
-    const MEM_COMMIT: u32 = 0x1000;
-    const PAGE_READWRITE: u32 = 4;
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, PAGE_GUARD, PAGE_READWRITE};
     let heap = (kind, flags, protect) == WC_HEAP || protect & GPU_COHERENT != 0;
-    if !heap || kind & MEM_COMMIT == 0 || protect & 0xff != PAGE_READWRITE {
+    // XMemVirtualAlloc preserves PAGE_GUARD in addition to the base
+    // protection. A coherent tag alone cannot make such a page readable.
+    if !heap || kind & MEM_COMMIT == 0 || protect & (0xff | PAGE_GUARD) != PAGE_READWRITE {
         return;
     }
     COMMITTED.add(base, len);

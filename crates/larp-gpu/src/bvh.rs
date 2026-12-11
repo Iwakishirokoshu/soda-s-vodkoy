@@ -30,16 +30,25 @@ pub(crate) fn hooked() -> bool {
     HOOKED.load(Ordering::Relaxed)
 }
 
-/// Reads a `T` of title memory at `at` (any title address); None if it is
-/// not readable.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
-        return None;
-    }
+pub use crate::regions::register_rt_read_range;
+
+/// Plain title data read by the BVH hooks.
+///
+/// # Safety
+/// Every bit pattern must be valid and the type must contain no padding.
+pub(super) unsafe trait ReadValue: Copy + Default {}
+// SAFETY: unsigned integers and contiguous arrays of them meet both requirements.
+unsafe impl ReadValue for u32 {}
+unsafe impl ReadValue for u64 {}
+unsafe impl<const N: usize> ReadValue for [u32; N] where [u32; N]: Default {}
+unsafe impl<const N: usize> ReadValue for [u64; N] where [u64; N]: Default {}
+
+#[track_caller]
+pub(super) fn read<T: ReadValue>(at: u64) -> Option<T> {
     let mut v = T::default();
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
+    crate::host::read_rt_into(at, bytes).then_some(v)
 }
 
 /// The bytes of an index buffer in the console's packed format (DXGI
@@ -56,18 +65,21 @@ pub(crate) fn packed_indices(ib: u64) -> u64 {
     // A piece's address is not memory: its system copy is read
     // (`crate::pieces`).
     let ib = crate::pieces::readable(ib, 12, crate::pieces::Reader::PackedIndices);
-    let (Some(d0), Some(d1)) = (read::<u32>(ib), read::<u32>(ib + 4)) else {
-        return 0;
-    };
-    let blocks = u64::from(d0 & 0x1FFFF);
-    let mut records = vec![0u8; (blocks * 16) as usize];
-    if records.is_empty() || crate::host::read_into((ib + 12) as *const u8, &mut records) {
-        packed_indices_len(d0, d1, &records)
-    } else {
-        // The records could not be read: the furthest placement falls back
-        // to the format's maximum.
-        packed_indices_len(d0, d1, &[])
+    let Some([d0, d1]) = read::<[u32; 2]>(ib) else { return 0 };
+    let len = (d0 as usize & 0x1FFFF) * 16;
+    if len == 0 {
+        return packed_indices_len(d0, d1, &[]);
     }
+    let mut stack = [0u8; 4096];
+    let mut heap;
+    let records = if len <= stack.len() {
+        &mut stack[..len]
+    } else {
+        heap = vec![0u8; len];
+        &mut heap[..]
+    };
+    let complete = crate::host::read_rt_into(ib + 12, records);
+    packed_indices_len(d0, d1, if complete { records } else { &[] })
 }
 
 /// The header and block-record arithmetic of [`packed_indices`], pure: the
@@ -201,16 +213,41 @@ pub fn arena_at(global: usize, failures: Option<usize>) {
 /// The title's arena object and its vtable entry at `slot`; `None` without one (not known for
 /// this build, none made yet, or after the device's end).
 fn arena_entry(slot: u64) -> Option<(u64, u64)> {
+    arena_entry_at(ARENA.load(Ordering::Acquire) as u64, slot)
+}
+
+fn arena_entry_at(global: u64, slot: u64) -> Option<(u64, u64)> {
+    let arena = read::<u64>(global).filter(|&a| a != 0)?;
+    let entry = read::<u64>(read::<u64>(arena)?.checked_add(slot)?).filter(|&f| f != 0)?;
+    Some((arena, entry))
+}
+
+/// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0)
+/// and, if so, the size of the handed-out range at `at` (its vtable's +0x48,
+/// 0 if not handed out or unreadable). `None` without an arena or when outside it.
+pub(crate) fn arena_handed_out(at: u64) -> Option<u64> {
     let global = ARENA.load(Ordering::Acquire) as u64;
     let arena = read::<u64>(global).filter(|&a| a != 0)?;
-    let entry = read::<u64>(read::<u64>(arena)? + slot).filter(|&f| f != 0)?;
-    Some((arena, entry))
+    let vtable = read::<u64>(arena)?;
+    let owns_entry = read::<u64>(vtable.checked_add(0xC0)?).filter(|&f| f != 0)?;
+    // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
+    let owns: extern "system" fn(u64, u64) -> u8 = unsafe { std::mem::transmute(owns_entry as usize) };
+    if owns(arena, at) == 0 {
+        return None;
+    }
+    let Some(size_entry) = vtable.checked_add(0x48).and_then(|p| read::<u64>(p)).filter(|&f| f != 0) else {
+        return Some(0);
+    };
+    // SAFETY: the title's allocator's size entry, called as the title calls it.
+    let size: extern "system" fn(u64, u64) -> u64 = unsafe { std::mem::transmute(size_entry as usize) };
+    Some(size(arena, at))
 }
 
 /// The size of the range the title's structure arena handed out at `at` (on its 256 bytes), 0
 /// for an address it did not hand out or without an arena. By the allocator's own size entry
 /// (its vtable's +0x48, (this, address)), which takes a lock of the title's: call it with no
 /// lock of the layer held.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn handed_out(at: u64) -> u64 {
     let Some((arena, entry)) = arena_entry(0x48) else { return 0 };
     // SAFETY: the title's allocator's size entry, called as the title calls it.
@@ -221,6 +258,7 @@ pub(crate) fn handed_out(at: u64) -> u64 {
 /// Whether `at` lies in the title's structure arena's block (its vtable's +0xC0, (this,
 /// address), what `xmem_free_bvh` asks); false without an arena. A title lock, as
 /// [`handed_out`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn in_arena(at: u64) -> bool {
     let Some((arena, entry)) = arena_entry(0xC0) else { return false };
     // SAFETY: the title's allocator's owns entry, called as `xmem_free_bvh` calls it.
@@ -237,7 +275,8 @@ pub(crate) fn alloc_failures() -> Option<u64> {
     if at == 0 {
         return None;
     }
-    Some(read::<u64>(at)?.max(read::<u64>(at + 8)?))
+    let [a, b] = read::<[u64; 2]>(at)?;
+    Some(a.max(b))
 }
 
 /// Binds since the last report of each program that walks structures ([`walker_bound`]).
@@ -330,6 +369,9 @@ pub(crate) fn timing_line(by: &[(String, (u64, u64, u64))], frames: f64) {
         if walk_text.is_empty() { "none".to_owned() } else { walk_text.join(", ") },
     );
 }
+
+#[cfg(test)]
+mod read_tests;
 
 #[cfg(test)]
 mod tests {

@@ -1636,7 +1636,7 @@ pub(crate) fn freed(at: u64) -> bool {
         return true;
     }
     // The title's arena first: its entries take a lock of the title's.
-    if crate::bvh::in_arena(at) && crate::bvh::handed_out(at) != 0 {
+    if crate::bvh::arena_handed_out(at).is_some_and(|n| n != 0) {
         end_at(at);
         arrays_end(at, 1);
         return true;
@@ -1688,8 +1688,9 @@ pub(crate) fn freed(at: u64) -> bool {
 /// entries, which take a lock of the title's: with no lock of the layer held.
 #[allow(clippy::type_complexity)]
 fn range_at(dest: u64) -> Option<(ID3D12Resource, u64, Option<(Arc<Sparse>, u64)>)> {
-    let in_arena = crate::bvh::in_arena(dest);
-    let handed = if in_arena { crate::bvh::handed_out(dest) } else { 0 };
+    let arena_size = crate::bvh::arena_handed_out(dest);
+    let in_arena = arena_size.is_some();
+    let handed = arena_size.unwrap_or(0);
     let mut b = blocks();
     let (&base, block) = b.by_gpu.range_mut(..=dest).next_back()?;
     if dest >= base + block.len {
@@ -2092,16 +2093,7 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
-        return None;
-    }
-    let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
-}
+use crate::bvh::read;
 
 /// One structure of a call, as the host builds it.
 struct Job {
@@ -2150,6 +2142,37 @@ struct Job {
     sources: Vec<Source>,
 }
 
+fn read_build_descs<'a>(
+    base: u64,
+    count: usize,
+    inline: &'a mut [[u32; 20]; 32],
+    heap: &'a mut Vec<[u32; 20]>,
+) -> Option<&'a [[u32; 20]]> {
+    const _: () = assert!(size_of::<[u32; 20]>() == 80);
+    if count == 0 {
+        return None;
+    }
+    let dst = if count <= inline.len() {
+        &mut inline[..count]
+    } else {
+        heap.resize(count, [0u32; 20]);
+        heap.as_mut_slice()
+    };
+    // SAFETY: `[u32; 20]` is plain POD data with size 80 bytes and no padding.
+    let bytes = unsafe { std::slice::from_raw_parts_mut(dst.as_mut_ptr().cast::<u8>(), count * 80) };
+    crate::host::read_rt_into(base, bytes).then_some(&*dst)
+}
+
+fn parse_build_desc_header(w: &[u32; 20]) -> (u64, Vec<u64>, Option<Job>) {
+    let dest = u64::from(w[0]) | (u64::from(w[1]) << 32);
+    if dest == 0 {
+        return (0, Vec::new(), None);
+    }
+    let posts = post_asks_from([w[12], w[13], w[14], w[15]]);
+    let built_job = job_with_header(dest, header_from_words([w[2], w[3], w[4], w[5], w[6], w[7]]));
+    (dest, posts, built_job)
+}
+
 /// In place of the DLL's `BuildRaytracingAccelerationStructureBatched2X(list, count, descs)`:
 /// the title's asks for compacted sizes (the descriptions' post-build information) are
 /// answered from the host structures.
@@ -2162,15 +2185,32 @@ pub(crate) fn built(list: usize, count: u32, descs: *const u8) {
     let Some(ready) = ready() else { return };
     C[C_CALL_BUILDS].fetch_add(1, Ordering::Relaxed);
     let count = u64::from(count.min(4096));
+    let descs_base = descs as u64;
+    let mut inline_descs = [[0u32; 20]; 32];
+    let mut heap_descs = Vec::new();
+    let batch = read_build_descs(descs_base, count as usize, &mut inline_descs, &mut heap_descs);
     // Every description's scratch address (+0x28): each build's range ends where the next of
     // the call begins.
-    let scratches: Vec<u64> = (0..count).map(|i| read::<u64>(descs as u64 + i * 80 + 0x28).unwrap_or(0)).collect();
+    let scratches: Vec<u64> = match batch {
+        Some(b) => b.iter().map(|w| u64::from(w[10]) | (u64::from(w[11]) << 32)).collect(),
+        None => (0..count).map(|i| read::<u64>(descs_base.saturating_add(i * 80 + 0x28)).unwrap_or(0)).collect(),
+    };
     let mut jobs = Vec::new();
     for i in 0..count {
-        let d = descs as u64 + i * 80;
-        let Some(dest) = read::<u64>(d).filter(|&a| a != 0) else { continue };
-        let posts = post_asks(d);
-        if let Some(mut job) = job(dest, d + 8) {
+        let (dest, posts, built_job) = match batch {
+            Some(b) => parse_build_desc_header(&b[i as usize]),
+            None => {
+                let d = descs_base.saturating_add(i * 80);
+                match read::<u64>(d).filter(|&a| a != 0) {
+                    Some(dest) => (dest, post_asks(d), job(dest, d + 8)),
+                    None => continue,
+                }
+            }
+        };
+        if dest == 0 {
+            continue;
+        }
+        if let Some(mut job) = built_job {
             job.posts = posts;
             size_job(ready, &mut job);
             // An update writes where its source stands and needs the source's bytes (D3D12: "the
@@ -2244,10 +2284,16 @@ fn title_scratch(dest: u64, at: u64, all: &[u64]) -> Option<(u64, u64)> {
 /// then the info type). Asks of another type are counted and not answered (the first of each
 /// type said once).
 fn post_asks(d: u64) -> Vec<u64> {
-    let (Some(n), Some(at)) = (read::<u32>(d + 0x30), read::<u64>(d + 0x38)) else { return Vec::new() };
+    let Some(words) = read::<[u32; 4]>(d.saturating_add(0x30)) else { return Vec::new() };
+    post_asks_from(words)
+}
+
+fn post_asks_from([n, _, lo, hi]: [u32; 4]) -> Vec<u64> {
+    let at = u64::from(lo) | (u64::from(hi) << 32);
     let mut asks = Vec::new();
     for p in 0..u64::from(n.min(16)) {
-        let (Some(dest), Some(kind)) = (read::<u64>(at + p * 16), read::<u32>(at + p * 16 + 8)) else { continue };
+        let Some([lo, hi, kind]) = read::<[u32; 3]>(at.saturating_add(p * 16)) else { continue };
+        let dest = u64::from(lo) | (u64::from(hi) << 32);
         if dest == 0 {
             continue;
         }
@@ -2284,7 +2330,7 @@ pub(crate) fn rehydrated(list: usize, count: u32, descs: *const u8, cpu: *const 
     // (the description's index, its address, its destination)
     let dests: Vec<(u64, u64, u64)> = (0..u64::from(count.min(4096)))
         .filter_map(|i| {
-            let d = descs as u64 + i * 48;
+            let d = (descs as u64).saturating_add(i * 48);
             read::<u64>(d).filter(|&a| a != 0).map(|dest| (i, d, dest))
         })
         .collect();
@@ -2489,12 +2535,16 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
 /// The host form of the D3D12 inputs at `inputs` (type, flags, count, layout, pointer) for a
 /// structure at `dest`; `None` (the structure loses any host structure it had) when refused.
 fn job(dest: u64, inputs: u64) -> Option<Job> {
+    job_with_header(dest, header(inputs))
+}
+
+fn job_with_header(dest: u64, parsed: Result<Header, Refusal>) -> Option<Job> {
     let refuse = |r: Refusal| -> Option<Job> {
         r.count();
         map().as_mut().and_then(|m| gone(m, dest));
         None
     };
-    let Header { top, flags, count, descs: at } = match header(inputs) {
+    let Header { top, flags, count, descs: at } = match parsed {
         Ok(h) => h,
         Err(r) => return refuse(r),
     };
@@ -2550,7 +2600,7 @@ fn job(dest: u64, inputs: u64) -> Option<Job> {
     }
     let mut copies = Vec::new();
     for i in 0..u64::from(count.min(MOST_GEOMETRIES)) {
-        match geometry(at + i * 56, &mut copies) {
+        match geometry(at.saturating_add(i * 56), &mut copies) {
             Ok((g, decode, positions, transform, seen)) => {
                 if let Some((source, triangles, swap)) = decode {
                     job.decodes.push((job.geometries.len(), source, triangles, swap));
@@ -2648,11 +2698,11 @@ struct Header {
 }
 
 fn header(at: u64) -> Result<Header, Refusal> {
-    let (Some(kind), Some(flags), Some(count), Some(layout), Some(descs)) =
-        (read::<u32>(at), read::<u32>(at + 4), read::<u32>(at + 8), read::<u32>(at + 12), read::<u64>(at + 16))
-    else {
-        return Err(Refusal::Unreadable);
-    };
+    header_from_words(read::<[u32; 6]>(at).ok_or(Refusal::Unreadable)?)
+}
+
+fn header_from_words([kind, flags, count, layout, lo, hi]: [u32; 6]) -> Result<Header, Refusal> {
+    let descs = u64::from(lo) | (u64::from(hi) << 32);
     if count > 0 && layout != 0 {
         return Err(Refusal::Layout);
     }
@@ -2683,6 +2733,24 @@ struct Described {
     swap: bool,
 }
 
+#[derive(Clone, Copy, Default)]
+#[repr(C)]
+struct GeometryInput {
+    kind: u32,
+    flags: u32,
+    transform: u64,
+    index_format: u32,
+    vertex_format: u32,
+    indices: u32,
+    vertices: u32,
+    ib: u64,
+    vb: u64,
+    stride_word: u64,
+}
+const _: () = assert!(size_of::<GeometryInput>() == 56);
+// SAFETY: all fields are unsigned integers, totaling exactly 56 bytes.
+unsafe impl crate::bvh::ReadValue for GeometryInput {}
+
 /// The geometry description (56 bytes: type, flags, transform, index format, vertex format,
 /// index count, vertex count, index buffer, vertex buffer, stride) at `g` in host form, reading
 /// no buffer: what the build takes ([`geometry`] sets its addresses) and the prebuild sizes
@@ -2694,17 +2762,18 @@ struct Described {
 /// field is not 0, an index buffer where there is an index format, a vertex buffer where there
 /// are vertices) is `stand_in` here, the others 0.
 fn describe(g: u64, stand_in: u64) -> Result<Described, Refusal> {
-    let r = |at: u64| read::<u32>(at).ok_or(Refusal::Unreadable);
-    let r64 = |at: u64| read::<u64>(at).ok_or(Refusal::Unreadable);
-    if r(g)? != 0 {
+    let Some(GeometryInput { kind, flags, transform, index_format, vertex_format, indices, vertices, ib, vb, stride_word }) =
+        read::<GeometryInput>(g)
+    else {
+        // Procedural geometry only needs a readable type to be refused.
+        return Err(match read::<u32>(g) {
+            Some(kind) if kind != 0 => Refusal::Procedural,
+            _ => Refusal::Unreadable,
+        });
+    };
+    if kind != 0 {
         return Err(Refusal::Procedural);
     }
-    let flags = r(g + 4)?;
-    let transform = r64(g + 8)?;
-    let (index_format, vertex_format) = (r(g + 16)?, r(g + 20)?);
-    let (indices, vertices) = (r(g + 24)?, r(g + 28)?);
-    let (ib, vb) = (r64(g + 32)?, r64(g + 40)?);
-    let stride_word = r64(g + 48)?;
     // The console's stride is the low 15 bits; bit 15 swaps corners 0 and 2 of a packed
     // index buffer's triangles.
     let stride = stride_word & 0x7FFF;
@@ -2799,7 +2868,7 @@ pub(crate) fn prebuild(inputs: u64, stream: u64) -> Option<[u64; 3]> {
         let mut geometries = Vec::new();
         if !h.top {
             for i in 0..u64::from(h.count.min(MOST_GEOMETRIES)) {
-                geometries.push(describe(h.descs + i * 56, stand_in)?.desc);
+                geometries.push(describe(h.descs.saturating_add(i * 56), stand_in)?.desc);
             }
         }
         let instances = if h.top && h.count > 0 { stand_in } else { 0 };
@@ -3064,6 +3133,133 @@ fn next_indexed<'a, T>(items: &'a [(usize, T)], cursor: &mut usize, index: usize
     }
     *cursor += 1;
     Some(item)
+}
+
+#[cfg(test)]
+mod input_read_tests {
+    use super::*;
+
+    #[test]
+    fn header_and_geometry_decode_packed_title_layout() {
+        let words = [1u32, 0x7f, 17, 0, 0x9876_5432, 0xfedc_ba09];
+        let h = header(words.as_ptr() as u64).unwrap();
+        assert!(!h.top);
+        assert_eq!((h.flags, h.count, h.descs), (0x3f, 17, 0xfedc_ba09_9876_5432));
+        let words = [0u32, 3, 1, 2, 53, 16, 9, 6, 3, 4, 5, 6, 0x8030, 0];
+        let g = describe(words.as_ptr() as u64, 256).unwrap();
+        assert_eq!((g.index_format, g.vertex_format, g.indices, g.vertices), (53, 16, 9, 6));
+        assert_eq!((g.transform, g.ib, g.vb), ((2 << 32) + 1, (4 << 32) + 3, (6 << 32) + 5));
+        assert!(g.swap);
+        assert_eq!(g.stride, 48);
+        let tri = unsafe { g.desc.Anonymous.Triangles };
+        assert_eq!((tri.Transform3x4, tri.IndexBuffer, tri.VertexBuffer.StartAddress), (256, 256, 256));
+    }
+
+    #[test]
+    fn truncated_procedural_descriptor_still_reports_its_kind() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        unsafe {
+            let base = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!base.is_null());
+            assert_eq!(VirtualAlloc(base, 4096, MEM_COMMIT, PAGE_READWRITE), base);
+            let last = base.cast::<u8>().add(4092).cast::<u32>();
+            last.write(1);
+            assert_eq!(describe(last as u64, 0).err(), Some(Refusal::Procedural));
+            last.write(0);
+            assert_eq!(describe(last as u64, 0).err(), Some(Refusal::Unreadable));
+            assert_ne!(VirtualFree(base, 0, MEM_RELEASE), 0);
+        }
+    }
+
+    #[test]
+    fn malformed_rt_inputs_keep_their_refusals() {
+        for at in [0, u64::MAX] {
+            assert_eq!(read::<u64>(at), None);
+            assert_eq!(header(at).err(), Some(Refusal::Unreadable));
+            assert_eq!(describe(at, 0).err(), Some(Refusal::Unreadable));
+            assert!(post_asks(at).is_empty());
+        }
+        let words = [0u32, 0, 1, 1, 0, 0];
+        assert_eq!(header(words.as_ptr() as u64).err(), Some(Refusal::Layout));
+        let mut desc = [0u64; 8];
+        desc[6] = 2;
+        desc[7] = u64::MAX;
+        assert!(post_asks(desc.as_ptr() as u64).is_empty());
+        let kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+        let post = [0x7654_3210, 0xfedc_ba98, kind, 0];
+        desc[6] = 1;
+        desc[7] = post.as_ptr() as u64;
+        assert_eq!(post_asks(desc.as_ptr() as u64), [0xfedc_ba98_7654_3210]);
+    }
+
+    #[test]
+    fn batch_build_desc_parsing_matches_individual_reads_and_falls_back_on_tail_fault() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+
+        let kind = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE.0 as u32;
+        let post = [0x1122_3344, 0x5566_7788, kind, 0];
+
+        // 40-desc batch (> 32 inline threshold -> exercises both inline and heap batch paths).
+        let mut descs = [[0u32; 20]; 40];
+        for (i, d) in descs.iter_mut().enumerate() {
+            let i = i as u32;
+            // +0x00 dest (leave index 7 == 0 to verify zero-dest short-circuit)
+            d[0] = if i == 7 { 0 } else { 0x1000_0000 + i * 0x100 };
+            d[1] = if i == 7 { 0 } else { 0x1 };
+            // +0x08 header: top-level with count=0 and build flags=0x25 (0x65 masked with 0x3f)
+            d[2] = if i.is_multiple_of(2) { 0 } else { 1 };
+            d[3] = 0x65;
+            d[4] = 0; // count == 0 so job_with_header returns Some(Job) without shadow lookup
+            d[5] = if i == 9 { 1 } else { 0 }; // layout=1 (harmless when count==0)
+            d[6] = 0xaaaa_0000 + i;
+            d[7] = 0x2;
+            // +0x28 scratch
+            d[10] = 0x2000_0000 + i * 0x200;
+            d[11] = 0x3;
+            // +0x30 post_asks
+            d[12] = if i == 7 || i.is_multiple_of(3) { 1 } else { 0 };
+            d[14] = post.as_ptr() as u32;
+            d[15] = (post.as_ptr() as u64 >> 32) as u32;
+        }
+
+        let base = descs.as_ptr() as u64;
+        let mut inline = [[0u32; 20]; 32];
+        let mut heap = Vec::new();
+        assert!(read_build_descs(base, 0, &mut inline, &mut heap).is_none());
+        for count in [1usize, 10, 40] {
+            let slice = read_build_descs(base, count, &mut inline, &mut heap).unwrap();
+            assert_eq!(slice.len(), count);
+            for (i, w) in slice.iter().enumerate() {
+                let d = base + (i as u64) * 80;
+                let expected_dest = read::<u64>(d).unwrap_or(0);
+                let expected_scratch = read::<u64>(d + 0x28).unwrap_or(0);
+                let expected_posts = if expected_dest == 0 { Vec::new() } else { post_asks(d) };
+                let expected_job = (expected_dest != 0).then(|| job(expected_dest, d + 8)).flatten();
+                let (dest, posts, got_job) = parse_build_desc_header(w);
+                if i == 7 {
+                    assert!(dest == 0 && posts.is_empty() && got_job.is_none());
+                }
+                let scratch = u64::from(w[10]) | (u64::from(w[11]) << 32);
+                assert_eq!((dest, scratch, posts), (expected_dest, expected_scratch, expected_posts));
+                assert_eq!(
+                    got_job.as_ref().map(|j| (j.dest, j.top, j.flags, j.count)),
+                    expected_job.as_ref().map(|j| (j.dest, j.top, j.flags, j.count)),
+                );
+            }
+        }
+
+        // Partial tail past committed page: read_build_descs rejects batch cleanly so per-field fallback works.
+        unsafe {
+            let mem = VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE);
+            assert!(!mem.is_null());
+            assert_eq!(VirtualAlloc(mem, 4096, MEM_COMMIT, PAGE_READWRITE), mem);
+            let at = mem.cast::<u8>().add(4096 - 64);
+            std::ptr::copy_nonoverlapping(descs[0].as_ptr().cast::<u8>(), at, 64);
+            assert!(read_build_descs(at as u64, 1, &mut inline, &mut heap).is_none());
+            assert_eq!(read::<u64>(at as u64), Some(u64::from(descs[0][0]) | (u64::from(descs[0][1]) << 32)));
+            assert_ne!(VirtualFree(mem, 0, MEM_RELEASE), 0);
+        }
+    }
 }
 
 #[cfg(test)]

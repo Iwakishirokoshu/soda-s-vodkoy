@@ -278,7 +278,7 @@ unsafe fn copy_in_place(dst: *mut u8, src: *const u8, len: usize) -> u32 {
 }
 
 #[cfg(target_arch = "x86_64")]
-fn install() {
+fn install() -> bool {
     use windows_sys::Win32::Foundation::{EXCEPTION_ACCESS_VIOLATION, EXCEPTION_IN_PAGE_ERROR, NTSTATUS};
     use windows_sys::Win32::System::Diagnostics::Debug::{
         AddVectoredExceptionHandler, EXCEPTION_CONTINUE_EXECUTION, EXCEPTION_CONTINUE_SEARCH, EXCEPTION_POINTERS,
@@ -315,12 +315,10 @@ fn install() {
             EXCEPTION_CONTINUE_SEARCH
         }
     }
-    static ONCE: std::sync::Once = std::sync::Once::new();
+    static INSTALLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // SAFETY: the handler reads the exception and moves only a thread that
     // faulted within our copy routines to that routine's failure return.
-    ONCE.call_once(|| unsafe {
-        AddVectoredExceptionHandler(1, Some(on_fault));
-    });
+    *INSTALLED.get_or_init(|| unsafe { !AddVectoredExceptionHandler(1, Some(on_fault)).is_null() })
 }
 
 /// Since the last frame-rate line, reads of title memory that went through
@@ -474,14 +472,17 @@ pub(crate) fn steps_line(frames: f64) {
 /// runtime's views when its card buffer was made, and reserved for the
 /// run), or for one that may be gone, where a failed read is the answer
 /// (a piece's system copy in the streaming allocator's arena, read by the
-/// rectangle expansion at submission: `crate::draw`). False if a page
+/// rectangle expansion or packed-index scan). BVH/RT also reads the
+/// main image's registered data sections. False if a page
 /// faulted (the vectored handler's backstop; part of `dst` may be
 /// written): the caller then reads through the kernel or gives up. `dst`
 /// is mapped writable memory of ours of `len` bytes. The ranges must not overlap.
 pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // SAFETY: `dst` is the caller's mapped writable memory of `len`
         // bytes; a fault reading the source goes to the failure return.
         unsafe { copy_in_place(dst, src, len) == 0 }
@@ -520,7 +521,9 @@ pub(crate) fn copy_known(src: *const u8, dst: *mut u8, len: usize) -> bool {
 pub(crate) fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
     #[cfg(target_arch = "x86_64")]
     {
-        install();
+        if !install() {
+            return false;
+        }
         // A heap the title committed at its reservation: no view of the
         // runtime's, so nothing there is remapped or guarded and neither is
         // asked.

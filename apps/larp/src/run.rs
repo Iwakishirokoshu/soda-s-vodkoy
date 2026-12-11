@@ -440,6 +440,19 @@ fn bvh_builder(image: &larp_loader::LoadedImage, hash: &str) -> Result<()> {
         }
         tracing::debug!("hook: {symbol} (host ray tracing)");
     }
+    use windows_sys::Win32::System::Diagnostics::Debug::{IMAGE_SCN_MEM_DISCARDABLE, IMAGE_SCN_MEM_READ};
+    for s in &image.info().sections {
+        let len = if s.virtual_size == 0 { s.file_size } else { s.virtual_size } as usize;
+        if matches!(s.name.as_str(), ".rdata" | ".data")
+            && s.characteristics & IMAGE_SCN_MEM_READ != 0
+            && s.characteristics & IMAGE_SCN_MEM_DISCARDABLE == 0
+            && len != 0
+        {
+            // SAFETY: the main title image stays mapped for the run. Its
+            // globals and vtables are in data sections never used as guards.
+            unsafe { bvh::register_rt_read_range(image.base() + s.rva as usize, len) };
+        }
+    }
     bvh::now_hooked(console_prebuild);
     Ok(())
 }

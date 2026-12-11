@@ -16778,9 +16778,37 @@ fn wait_card(event: HANDLE, what: &'static str) {
 /// readable.
 #[track_caller]
 pub(crate) fn read_into(src: *const u8, dst: &mut [u8]) -> bool {
+    read_into_maybe_known(src, dst, false)
+}
+
+/// A BVH/RT read into our own memory. Only the pager and main image add
+/// eligible ranges to the normal guarded reader. Other addresses (including
+/// thread stacks) keep its kernel fallback. A failed copy may be partial.
+#[track_caller]
+pub(super) fn read_rt_into(at: u64, dst: &mut [u8]) -> bool {
+    const USER_END: u64 = 0x0000_7fff_ffff_0000;
+    let Some(end) = at.checked_add(dst.len() as u64) else { return false };
+    if !(0x10000..USER_END).contains(&at) || end > USER_END || usize::try_from(end).is_err() {
+        return false;
+    }
+    let at = at as usize;
+    read_into_maybe_known(at as *const u8, dst, crate::regions::in_rt_read_range(at, dst.len()))
+}
+
+#[track_caller]
+fn read_into_maybe_known(src: *const u8, dst: &mut [u8], known: bool) -> bool {
     // In a buffer the GPU owns (`crate::wcheap`): counted by reader.
     if crate::regions::touches_taken(src as usize, dst.len()) {
         crate::regions::stale_read(src as usize, dst.len(), std::panic::Location::caller());
+    }
+    if known {
+        let ok = crate::vmcalls::timed_if(
+            || crate::safecopy::copy_known(src, dst.as_mut_ptr(), dst.len()),
+            |&ok| ok.then_some(crate::vmcalls::Vm::ReadInPlace),
+        );
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read_any(src as usize, dst.len());
+        return ok || read_kernel(src, dst.as_mut_ptr(), dst.len());
     }
     read_title(src, dst)
 }
@@ -16803,8 +16831,6 @@ fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
 /// [`read`]; in place ([`crate::safecopy`]) only with `in_place` (the
 /// destination is memory of ours) and where the source is known readable.
 fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
-    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
-    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     // In place, with no call into the system (`crate::safecopy`), where
     // the source is known readable; else the kernel, as before.
     if in_place && crate::safecopy::read(src, dst, len) {
@@ -16814,6 +16840,12 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
         crate::safecopy::not_in_place(0, len);
         crate::safecopy::step_read(crate::safecopy::how::TITLE_DST);
     }
+    read_kernel(src, dst, len)
+}
+
+fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
+    use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
