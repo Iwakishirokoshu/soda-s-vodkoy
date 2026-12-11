@@ -4138,6 +4138,11 @@ pub(crate) struct OwnedSend {
 }
 
 impl OwnedSend {
+    /// A queued upload into a buffer that also supports direct CPU writes.
+    pub(crate) fn mapped_object(&self) -> bool {
+        self.copy.object_direct.is_some()
+    }
+
     /// Whether `upload` is a buffer of its own (retired by the caller).
     pub(crate) fn own_buffer(&self) -> bool {
         self.arena.is_none()

@@ -88,6 +88,15 @@ pub(crate) fn note_directory_entry(shadow: &Shadow) {
 /// (count, bytes).
 static COUNTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+/// Mapped-object COPY batches, their bytes, and waits actually put on COPY.
+static PROTECTED_COPIES: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+
+pub(crate) fn copied_behind_readers(bytes: u64, waits: u64) {
+    PROTECTED_COPIES[0].fetch_add(1, Relaxed);
+    PROTECTED_COPIES[1].fetch_add(bytes, Relaxed);
+    PROTECTED_COPIES[2].fetch_add(waits, Relaxed);
+}
+
 /// An upload of `shadow` was queued (under `OWNED_SENDS`): pending until a
 /// take.
 pub(super) fn queued(shadow: &Shadow) {
@@ -284,4 +293,11 @@ pub(crate) fn line(frames: f64) {
         c[3] as f64 / 1e6 / frames,
         if all == 0 { 0.0 } else { 100.0 * c[0] as f64 / all as f64 },
     );
+    let [batches, bytes, waits] = PROTECTED_COPIES.each_ref().map(|n| n.swap(0, Relaxed));
+    if batches != 0 {
+        tracing::info!(
+            batches, bytes, waits,
+            "mapped buffer object uploads ordered behind earlier GPU readers"
+        );
+    }
 }

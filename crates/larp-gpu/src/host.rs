@@ -261,6 +261,9 @@ pub(crate) struct Host {
     /// Per host queue, the value of `copy_fence` it was told to wait for
     /// last, or found reached ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
+    /// The host fences COPY has waited for or found reached before updating
+    /// mapped buffer objects. Only accessed under the submission lock.
+    object_copy_waited: [std::sync::atomic::AtomicU64; 2],
     /// Signalled on the graphics queue behind each send that maps chunks
     /// of the pieces' buffers ([`Host::geometry_tiles_sent`]): the last
     /// value signalled, and the value the copy queue was told to wait for
@@ -3513,6 +3516,7 @@ fn create() -> windows::core::Result<Host> {
             copy_fence,
             copy_sent: std::sync::atomic::AtomicU64::new(0),
             copy_waited: Mutex::new([0; 2]),
+            object_copy_waited: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
@@ -5268,10 +5272,10 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
     mask
 }
 
-/// Determines whether another queue needs a `Wait(&scatter_fence, sent)` for
-/// an outstanding graphics-queue heap scatter. Returns `None` if no scatter was
-/// sent, if this queue already waited for `sent`, or if `completed >= sent`.
-fn scatter_wait_needed(
+/// Reads a fence's completion only for a new value on the waiting queue.
+/// Returns that value if it still needs a wait. The caller serializes the
+/// check, the watermark update and the GPU wait with the queue's sends.
+fn fence_wait_needed(
     sent: u64,
     waited: &std::sync::atomic::AtomicU64,
     completed: impl FnOnce() -> u64,
@@ -5291,9 +5295,31 @@ fn scatter_wait_needed(
     Some(sent)
 }
 
+/// Order a mapped object's queued write after the work submitted on each
+/// host queue before this submission. Never use a fence from this submission:
+/// its lists wait for the copy fence themselves.
+fn order_mapped_uploads(
+    prior: [u64; 2],
+    waited: &[std::sync::atomic::AtomicU64; 2],
+    mut completed: impl FnMut(usize) -> u64,
+    mut wait: impl FnMut(usize, u64),
+) -> u64 {
+    let mut count = 0;
+    for (queue, sent) in prior.into_iter().enumerate() {
+        if let Some(value) = fence_wait_needed(sent, &waited[queue], || completed(queue)) {
+            wait(queue, value);
+            count += 1;
+        }
+    }
+    count
+}
+
 #[cfg(test)]
 mod scatter_range_tests {
-    use super::{MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, partition_scatter_copies, scatter_wait_needed};
+    use super::{
+        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, fence_wait_needed, order_mapped_uploads,
+        partition_scatter_copies,
+    };
     use std::sync::atomic::AtomicU64;
 
     #[test]
@@ -5339,13 +5365,45 @@ mod scatter_range_tests {
             panic!("a fence with no new signal was queried");
         }
 
-        assert_eq!(scatter_wait_needed(0, &waited, unexpected_query), None);
-        assert_eq!(scatter_wait_needed(1, &waited, || 0), Some(1));
-        assert_eq!(scatter_wait_needed(1, &waited, unexpected_query), None);
-        assert_eq!(scatter_wait_needed(2, &waited, || 2), None);
-        assert_eq!(scatter_wait_needed(1, &waited, unexpected_query), None);
-        assert_eq!(scatter_wait_needed(2, &waited, unexpected_query), None);
-        assert_eq!(scatter_wait_needed(3, &waited, || 2), Some(3));
+        assert_eq!(fence_wait_needed(0, &waited, unexpected_query), None);
+        assert_eq!(fence_wait_needed(1, &waited, || 0), Some(1));
+        assert_eq!(fence_wait_needed(1, &waited, unexpected_query), None);
+        assert_eq!(fence_wait_needed(2, &waited, || 2), None);
+        assert_eq!(fence_wait_needed(1, &waited, unexpected_query), None);
+        assert_eq!(fence_wait_needed(2, &waited, unexpected_query), None);
+        assert_eq!(fence_wait_needed(3, &waited, || 2), Some(3));
+    }
+
+    #[test]
+    fn mapped_uploads_wait_for_outstanding_prior_fences_on_each_queue() {
+        let waited = [const { AtomicU64::new(0) }; 2];
+        let mut waits = Vec::new();
+        let prior = [5, 3];
+        let count = order_mapped_uploads(
+            prior,
+            &waited,
+            |queue| [4, 3][queue],
+            |queue, value| waits.push((queue, value)),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(waits, [(0, 5)]);
+
+        let count = order_mapped_uploads(
+            prior, &waited, |_| panic!("already covered fence"), |_, _| unreachable!(),
+        );
+        assert_eq!(count, 0);
+
+        let count = order_mapped_uploads(
+            [5, 4],
+            &waited,
+            |queue| {
+                assert_eq!(queue, 1);
+                3
+            },
+            |queue, value| waits.push((queue, value)),
+        );
+        assert_eq!(count, 1);
+        assert_eq!(waits, [(0, 5), (1, 4)]);
     }
 
     #[test]
@@ -5617,7 +5675,7 @@ mod scatter_range_tests {
         let scatter_val = 7u64;
         ops.borrow_mut().push(Op::Signal(scatter_val));
         let waited = AtomicU64::new(0);
-        if let Some(wait_val) = scatter_wait_needed(scatter_val, &waited, || 6) {
+        if let Some(wait_val) = fence_wait_needed(scatter_val, &waited, || 6) {
             ops.borrow_mut().push(Op::ConsumerWait(wait_val));
         }
 
@@ -9750,9 +9808,9 @@ impl Host {
     /// Unified path (`LARP_OPT_COPY_BATCH`): drains disjoint `pieces_send`,
     /// `small_send` (non-readback), and `heapfeed` copies into a single
     /// `copy_send_refs` submission on the COPY queue with zero per-copy COM
-    /// clones and batched retirement. Returns any readback-object uploads
-    /// (`owned`) for the caller to submit on the GRAPHICS queue in their
-    /// original position after `texture_send` ([`Host::send_readback_owned`]).
+    /// clones and batched retirement. Returns the mapped-object copies that
+    /// need ordering after prior GPU reads, and the readback-object uploads
+    /// that run on GRAPHICS after `texture_send`.
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -9763,7 +9821,7 @@ impl Host {
         };
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
-            .partition(|send| send.copy.readback().is_some());
+            .partition(|send| send.copy.readback().is_some() || send.mapped_object());
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
@@ -9855,16 +9913,17 @@ impl Host {
         owned
     }
 
-    /// Sends non-readback taken-buffer/buffer-object uploads on the COPY queue
-    /// and returns any pending readback-object uploads for
-    /// [`Host::send_readback_owned`].
+    /// Sends regular taken-buffer/buffer-object uploads on COPY, returning
+    /// mapped-object and readback-object uploads for their ordered paths.
     fn small_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
         let _zone = larp_tracy::zone!("small_send");
         let owned = if crate::shadow::owned_sends_waiting() { crate::shadow::owned_sends(number) } else { Vec::new() };
         if owned.is_empty() {
             return Vec::new();
         }
-        let (owned, up): (Vec<_>, Vec<_>) = owned.into_iter().partition(|send| send.copy.readback().is_some());
+        let (owned, up): (Vec<_>, Vec<_>) = owned
+            .into_iter()
+            .partition(|send| send.copy.readback().is_some() || send.mapped_object());
         if !up.is_empty() {
             let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
             let mut copies: Vec<CopyUp> = Vec::with_capacity(up_copies);
@@ -9894,6 +9953,51 @@ impl Host {
             }
         }
         owned
+    }
+
+    /// Ordinary COPY/scatter work is sent first. This batch alone needs to
+    /// wait before writing buffers that an earlier list might still read.
+    fn send_mapped_object_uploads(&self, number: u64, uploads: Vec<crate::shadow::OwnedSend>, prior: [u64; 2]) {
+        if uploads.is_empty() {
+            return;
+        }
+
+        let mut copies = Vec::with_capacity(uploads.iter().map(|send| send.spans.copy_count()).sum());
+        let mut bytes = 0;
+        let mut owned_bytes = 0usize;
+        for send in &uploads {
+            let len = send.spans.total_len();
+            bytes += len;
+            if send.own_buffer() {
+                owned_bytes = owned_bytes.saturating_add(len as usize);
+            }
+            send.spans.for_each(|at, offset, len| {
+                copies.push(CopyRef {
+                    class: CopyClass::Object,
+                    to: &send.copy.buffer,
+                    from: &send.upload,
+                    offset,
+                    at,
+                    len,
+                });
+            });
+        }
+        let waits = order_mapped_uploads(
+            prior,
+            &self.object_copy_waited,
+            // SAFETY: the fences belong to the live host queues.
+            |queue| unsafe { self.fences[queue].GetCompletedValue() },
+            |queue, value| {
+                // SAFETY: the signal on this fence was enqueued before this
+                // submission started, so the reader cannot wait on our write.
+                if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[queue], value) } {
+                    fail(format_args!("the copy queue could not wait for mapped object readers ({e})"));
+                }
+            },
+        );
+        self.copy_send_refs(number, &copies);
+        crate::shadow::objdirect::copied_behind_readers(bytes, waits);
+        retire_release(owned_bytes, uploads);
     }
 
     /// Submits pending readback-object uploads on the GRAPHICS queue behind
@@ -12599,7 +12703,7 @@ impl Host {
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_scatter(&self) {
         let sent = self.scatter_sent.load(Ordering::Acquire);
-        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_copy, || {
+        if let Some(value) = fence_wait_needed(sent, &self.scatter_waited_copy, || {
             // SAFETY: a plain fence completion query.
             unsafe { self.scatter_fence.GetCompletedValue() }
         }) {
@@ -12612,7 +12716,7 @@ impl Host {
 
     fn queue_behind_scatter(&self, queue: usize) {
         let sent = self.scatter_sent.load(Ordering::Acquire);
-        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_queues[queue], || {
+        if let Some(value) = fence_wait_needed(sent, &self.scatter_waited_queues[queue], || {
             // SAFETY: a plain fence completion query.
             unsafe { self.scatter_fence.GetCompletedValue() }
         }) {
@@ -12626,7 +12730,7 @@ impl Host {
     fn scatter_behind_copies(&self) {
         self.signal_copies();
         let sent = self.copy_sent.load(Ordering::Acquire);
-        if let Some(value) = scatter_wait_needed(sent, &self.copy_waited_scatter, || {
+        if let Some(value) = fence_wait_needed(sent, &self.copy_waited_scatter, || {
             // SAFETY: a plain fence completion query.
             unsafe { self.copy_fence.GetCompletedValue() }
         }) {
@@ -13062,6 +13166,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
+        let prior_readers = *submitted;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
@@ -13424,7 +13529,7 @@ impl Host {
         // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
         // are returned and submitted after `texture_send` so mip/texture
         // uploads keep their original graphics-queue ordering.
-        let readback_owned = if crate::perf_flags::opt_copy_batch() {
+        let mut deferred_owned = if crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.small_and_heap_send(this_submission)
         } else {
@@ -13444,6 +13549,8 @@ impl Host {
             }
             readback_owned
         };
+        let mapped = deferred_owned.extract_if(.., |send| send.mapped_object()).collect();
+        self.send_mapped_object_uploads(this_submission, mapped, prior_readers);
         crate::shadow::direct_uploads_cut(this_submission);
         self.signal_copies();
         // Textures of the title's events (`crate::texevents`): their copies
@@ -13452,9 +13559,9 @@ impl Host {
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
-        if !readback_owned.is_empty() {
+        if !deferred_owned.is_empty() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.send_readback_owned(this_submission, readback_owned, prelude_sends.as_mut());
+            self.send_readback_owned(this_submission, deferred_owned, prelude_sends.as_mut());
         }
         // Tile mappings of reserved buffers (`crate::sparse`): the memory of
         // what the lists of this submission and later ones use, on the
