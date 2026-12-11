@@ -100,6 +100,7 @@ extern "system" fn fence_wait_detour(obj: *const c_void, expected: u64, desc: *c
             return;
         }
     }
+    let _timing = larp_gpu::fence::time_title_wait();
     loop {
         // SAFETY: `addr` is an aligned live fence qword and `observed` is a local u64.
         let woken = unsafe {

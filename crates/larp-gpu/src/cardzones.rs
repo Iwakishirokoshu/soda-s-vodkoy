@@ -622,16 +622,21 @@ pub(crate) struct Sending {
     submission: u64,
     clock: u64,
     behind: u8,
+    qpc: u64,
+    title_token: u64,
 }
 
 impl Sending {
     /// A submission about to go to host queue `queue`.
     fn now(host: &crate::host::Host, queue: usize) -> Self {
         static SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+        let (clock, qpc, _) = host.queue_clock_calibration(queue).unwrap_or_default();
         Sending {
             submission: SUBMISSIONS.fetch_add(1, Ordering::Relaxed) + 1,
-            clock: host.queue_clock(queue).map_or(0, |(now, _)| now),
+            clock,
             behind: WAITS[queue].swap(0, Ordering::Relaxed),
+            qpc,
+            title_token: crate::frame::current(),
         }
     }
 }
@@ -639,7 +644,9 @@ impl Sending {
 thread_local! {
     /// How the submission this thread prepares was sent, from its first
     /// lists' send on.
-    static SENT: Cell<Sending> = const { Cell::new(Sending { submission: 0, clock: 0, behind: 0 }) };
+    static SENT: Cell<Sending> = const { Cell::new(Sending {
+        submission: 0, clock: 0, behind: 0, qpc: 0, title_token: 0,
+    }) };
 }
 
 /// Before lists of the submission this thread prepares go to host queue
@@ -1046,8 +1053,10 @@ const SENT_LATE_MS: u64 = 1;
 /// came to the queue ([`Gaps`]). The clock at a send is read on the
 /// sending thread before the call that sends, so what the host's own
 /// queueing of the call takes counts as time the queue had the list.
-/// `late`: [`SENT_LATE_MS`] in the queue's ticks.
-fn between(queue: usize, late: u64) -> Gaps {
+fn between(queue: usize, hz: u64) -> Gaps {
+    let late = hz * SENT_LATE_MS / 1000;
+    let trace_gaps = hz != 0 && crate::long_frame::enabled();
+    let mut samples = Vec::new();
     let mut spans = SPANS[queue].lock().unwrap_or_else(|e| e.into_inner());
     let mut landed = std::mem::take(&mut spans.spans);
     landed.sort_unstable_by_key(|s| s.start);
@@ -1056,12 +1065,12 @@ fn between(queue: usize, late: u64) -> Gaps {
         if spans.reach != 0 && s.start > spans.reach {
             let gap = s.start - spans.reach;
             gaps.all.add(gap);
-            let had = if s.sent.submission != 0 && s.sent.submission == spans.submission {
+            let (had, unsent, kind) = if s.sent.submission != 0 && s.sent.submission == spans.submission {
                 gaps.inside.add(gap);
-                gap
+                (gap, 0, "inside_submission")
             } else if s.sent.clock == 0 {
                 gaps.unknown.add(gap);
-                0
+                (0, 0, "unknown_send")
             } else {
                 let cut = s.sent.clock.clamp(spans.reach, s.start);
                 gaps.unsent.add(cut - spans.reach);
@@ -1073,8 +1082,11 @@ fn between(queue: usize, late: u64) -> Gaps {
                 if lead < late {
                     gaps.sent_late[behind].add(s.start - cut);
                 }
-                s.start - cut
+                (s.start - cut, cut - spans.reach, "between_submissions")
             };
+            if trace_gaps && gap >= hz * 3 / 1000 {
+                samples.push((gap, spans.reach, s.start, s.sent, kind, unsent, had));
+            }
             if had > 0 {
                 match gaps.after.get_mut(spans.last.as_ref()) {
                     Some(sum) => sum.add(had),
@@ -1084,6 +1096,27 @@ fn between(queue: usize, late: u64) -> Gaps {
         }
         if s.end >= spans.reach {
             (spans.reach, spans.last, spans.submission) = (s.end, s.last, s.sent.submission);
+        }
+    }
+    drop(spans);
+    if !samples.is_empty() {
+        const MAX_SAMPLES: usize = 160;
+        if samples.len() > MAX_SAMPLES {
+            tracing::info!(target: "larp_gpu::long_frame", queue, omitted = samples.len() - MAX_SAMPLES,
+                "GPU queue gap samples omitted");
+            samples.sort_unstable_by_key(|sample| std::cmp::Reverse(sample.0));
+            samples.truncate(MAX_SAMPLES);
+        }
+        let ms = |ticks: u64| ticks as f64 * 1e3 / hz as f64;
+        for (gap, begin, end, sent, kind, unsent, had) in samples {
+            tracing::info!(
+                target: "larp_gpu::long_frame", queue, kind,
+                gap_ms = ms(gap), unsent_ms = ms(unsent), had_work_ms = ms(had),
+                behind = behind_name(sent.behind & 7), submission = sent.submission,
+                title_token_at_send = sent.title_token, gpu_hz = hz,
+                gpu_gap_begin = begin, gpu_gap_end = end, gpu_clock_at_send = sent.clock, qpc_at_send = sent.qpc,
+                "GPU queue gap"
+            );
         }
     }
     gaps
@@ -1118,7 +1151,7 @@ pub(crate) fn report() {
             .and_then(|h| h.queue_clock(queue))
             .map(|(_, hz)| hz)
             .filter(|&hz| hz != 0);
-        let gaps = between(queue, hz.map_or(0, |hz| hz * SENT_LATE_MS / 1000));
+        let gaps = between(queue, hz.unwrap_or(0));
         let Some(QueueSums { marks: sums, phases: phase_sums }) = take_sums(queue) else {
             continue;
         };

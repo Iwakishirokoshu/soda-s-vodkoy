@@ -282,12 +282,13 @@ impl Host {
         frame: u64,
     ) -> Option<bool> {
         let _zone = larp_tracy::zone!("parallel Streamline: copy and Present");
+        let present_setup = crate::long_frame::scope(crate::long_frame::CpuSpan::PresentSetup);
         parallel::reap_inputs();
         sweep_idle();
         // Capture the already-submitted frame as one presentation attempt.
         // A later format or window failure must not leave its inputs behind.
         let (frame_inputs, captured) = {
-            let _submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            let _submitted = self.lock_submission();
             (crate::dlssfg::parallel::take(), crate::hudless::parallel::presented(&shown.texture))
         };
         let mut attempt = Attempt(false);
@@ -596,12 +597,17 @@ impl Host {
                     0
                 }
             };
+            let diagnostics = crate::long_frame::enabled();
+            let mut completion = None;
             if streamline {
                 let compute = inputs.as_ref().map_or(0, |input| input.compute_fence);
                 let hud_compute = if hudless.is_some() && over.is_empty() {
                     captured.as_ref().map_or(0, |capture| capture.compute_fence)
                 } else { 0 };
                 let (graphics, compute) = finish_copy(compute.max(hud_compute));
+                if diagnostics {
+                    completion = crate::long_frame::graphics(&self.fences[crate::queues::GRAPHICS], graphics);
+                }
                 handoff(self, graphics, compute);
             }
             #[cfg(feature = "diagnostics")]
@@ -621,9 +627,11 @@ impl Host {
                     );
                 }
                 crate::reflex::parallel_present_begin(reflex_frame);
+                drop(present_setup);
                 let called = std::time::Instant::now();
                 let result = p.swap_chain.Present(0, present_flags());
                 let elapsed = called.elapsed();
+                let qpc_end = if diagnostics { crate::queue::system_timestamp() } else { 0 };
                 crate::reflex::parallel_present_end(reflex_frame);
                 presented(result);
                 if streamline {
@@ -632,6 +640,9 @@ impl Host {
                 attempt.0 = result.is_ok() && streamline;
                 if flown != 0 {
                     present_ahead(flown, air, elapsed);
+                }
+                if diagnostics && result.is_ok() {
+                    crate::long_frame::present(reflex_frame, called + elapsed, qpc_end, elapsed, completion);
                 }
             }
             p.meter.frame(p.hwnd);

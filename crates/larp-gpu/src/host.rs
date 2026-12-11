@@ -8699,7 +8699,7 @@ pub(crate) fn settle_now(why: usize) {
         return;
     };
     let locking = crate::submitzones::within(crate::submitzones::Kind::Lock);
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = host.lock_submission();
     drop(locking);
     host.settle(&mut submitted, why);
 }
@@ -8851,10 +8851,24 @@ fn relay_wait(why: usize, done: impl Fn(&Line) -> bool) {
     drop(zone);
     stood(waiting);
     working(was_working);
-    let us = waiting.elapsed().as_micros() as u64;
+    let elapsed = waiting.elapsed();
+    let us = elapsed.as_micros() as u64;
     LATE_STATS[12].fetch_add(us, Ordering::Relaxed);
     LATE_WAITED[why.min(10)].fetch_add(us, Ordering::Relaxed);
     SUBMISSION_US[1].fetch_add(us, Ordering::Relaxed);
+    if crate::long_frame::enabled() {
+        let reason = match why {
+            WHY_SYNC => "synchronous",
+            WHY_VALUE => "memory_value",
+            WHY_STALE => "stale_title_memory",
+            WHY_READ => "title_memory_read",
+            WHY_RUN => "host_step",
+            WHY_MOST => "in_flight_limit_or_card_results",
+            WHY_FENCE => "blocking_fence",
+            _ => "other",
+        };
+        crate::long_frame::relay_wait(reason, elapsed);
+    }
 }
 
 /// What the thread that lands flights fetches card copies' pieces with
@@ -12431,11 +12445,15 @@ impl Host {
     /// What host queue `queue`'s clock reads now, the clock its lists'
     /// timestamps are taken from, and its ticks a second.
     pub(crate) fn queue_clock(&self, queue: usize) -> Option<(u64, u64)> {
+        self.queue_clock_calibration(queue).map(|(card, _, hz)| (card, hz))
+    }
+
+    pub(crate) fn queue_clock_calibration(&self, queue: usize) -> Option<(u64, u64, u64)> {
         let (mut card, mut ours) = (0, 0);
         // SAFETY: plain queries of our queue.
         unsafe {
             self.queues[queue].GetClockCalibration(&mut card, &mut ours).ok()?;
-            Some((card, self.queues[queue].GetTimestampFrequency().ok()?))
+            Some((card, ours, self.queues[queue].GetTimestampFrequency().ok()?))
         }
     }
 
@@ -12962,7 +12980,7 @@ impl Host {
             return;
         }
         self.sweep(true);
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.lock_submission();
         let n_lists = self.execute_late_locked(&mut submitted, lists, order, queue, after);
         drop(submitted);
         crate::dlssfg::graphics_submitted(self, n_lists);
@@ -13042,6 +13060,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Most);
         if most {
             // Until there are fewer, not until there are none.
+            let _queue_wait = crate::long_frame::scope(crate::long_frame::CpuSpan::QueueAfterSend);
             relay_wait(WHY_MOST, |line| line.lists < LATE_MOST);
         } else {
             LINE_MOVED.notify_one();
@@ -13095,10 +13114,11 @@ impl Host {
     /// list and does not reset it before the submission whose number comes
     /// back has finished ([`FINISHED`]).
     fn execute_own(&self, list: &HostList, textures: impl IntoIterator<Item = usize>) -> u64 {
+        let timing = crate::long_frame::start();
         late_threads();
         self.sweep(true);
         let active = enter_submit_guard();
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.lock_submission();
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -13116,10 +13136,14 @@ impl Host {
         if parallel_streamline::configured() {
             parallel_streamline::before_copy(self, list);
         }
+        let enqueue = timing.map(|_| std::time::Instant::now());
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
+        if let Some((started, enqueue)) = timing.zip(enqueue) {
+            crate::long_frame::submission(started, enqueue, 1);
+        }
         let fence = match fence {
             Ok(fence) => fence,
             Err(e) => fail(format_args!("the present's copy could not be sent and followed by a signal ({e})")),
@@ -13198,6 +13222,11 @@ impl Host {
         relay_wait(why, |line| line.line.is_empty() && !line.settling);
     }
 
+    fn lock_submission(&self) -> std::sync::MutexGuard<'_, [u64; 2]> {
+        let _locking = crate::long_frame::scope(crate::long_frame::CpuSpan::SubmitLock);
+        self.submitted.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     /// [`Host::execute`], or with `late` the first half of
     /// [`Host::execute_late`]: the lists are prepared and sent to host
     /// queue `queue` (the graphics queue without `late`), behind the flights
@@ -13212,7 +13241,7 @@ impl Host {
         after: [u64; 2],
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         self.sweep(late);
-        let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = self.lock_submission();
         let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
         Some((submitted, sent))
     }
@@ -13226,6 +13255,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> Option<Sent> {
+        let timing = crate::long_frame::start();
         let prior_readers = *submitted;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         // Diagnostics, with the fed heap's check: the lists' host queue,
@@ -13686,6 +13716,7 @@ impl Host {
         };
         if late {
             crate::submitzones::to(crate::submitzones::Place::Execute);
+            let enqueue = timing.map(|_| std::time::Instant::now());
             let signalled = crate::submitzones::host(|| {
                 // The compute queue's lists and the relay's fetch go to the
                 // queues one at a time ([`Host::behind_fetch`]).
@@ -13709,6 +13740,9 @@ impl Host {
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
+            if let Some((started, enqueue)) = timing.zip(enqueue) {
+                crate::long_frame::submission(started, enqueue, lists.len());
+            }
             crate::submitzones::to(crate::submitzones::Place::After);
             let (marks, fence) = match signalled {
                 Ok(sent) => sent,
@@ -13795,6 +13829,7 @@ impl Host {
         if parallel_streamline::configured() {
             for &list in runs { parallel_streamline::before_copy(self, list); }
         }
+        let mut next = timing;
         for (i, group) in groups.iter().enumerate() {
             let _zone = larp_tracy::zone!("synchronous submission: run and wait");
             let started = std::time::Instant::now();
@@ -13804,11 +13839,15 @@ impl Host {
                     self.card_sent(crate::queues::GRAPHICS);
                     self.fences[crate::queues::GRAPHICS].SetEventOnCompletion(value, self.event)
                 });
+                if let Some(prepare) = next {
+                    crate::long_frame::submission(prepare, started, group.len());
+                }
                 match waited {
                     Ok(()) => {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
+                        let wait_started = timing.map(|_| std::time::Instant::now());
                         // A submission the card has not finished in 5 s is
                         // named with what it holds, then waited for as
                         // before: a title that waits on it gives up
@@ -13835,6 +13874,9 @@ impl Host {
                         {
                             let _waiting = crate::submitzones::within(crate::submitzones::Kind::Landings);
                             WaitForSingleObject(self.event, INFINITE);
+                        }
+                        if let Some(started) = wait_started {
+                            crate::long_frame::sync_wait(started);
                         }
                         stood(started);
                         working(true);
@@ -13879,6 +13921,7 @@ impl Host {
                 }
             }
             let _ = (i, started);
+            next = timing.map(|_| std::time::Instant::now());
         }
         if parallel_streamline::configured() {
             for &list in runs { parallel_streamline::submitted(list, crate::queues::GRAPHICS, 0); }

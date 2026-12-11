@@ -128,6 +128,11 @@ pub unsafe fn wait_on_address(addr: *const c_void, cmp: *const c_void, size: usi
     }
 }
 
+/// Measures the blocking portion of a title fence wait for the frame trace.
+pub fn time_title_wait() -> Option<impl Drop> {
+    crate::long_frame::scope(crate::long_frame::CpuSpan::TitleFence)
+}
+
 extern "system" fn query(this: This, iid: *const Iid, out: *mut This) -> HRESULT {
     object::answer(
         FENCE,

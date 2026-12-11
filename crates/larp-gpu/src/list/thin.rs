@@ -548,6 +548,7 @@ fn promote_batch(ready: &mut VecDeque<Arc<Recording>>, pending: &[&Arc<Recording
 /// Finish the current submission while the workers can still translate its
 /// other lists. Execution order comes from the original slots in `submitted`.
 fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
+    let _batch = crate::long_frame::scope(crate::long_frame::CpuSpan::FinishBatch);
     let first = promote_batch(&mut held(&READY), pending);
     if let Some(recording) = first {
         recording.run_guarded();

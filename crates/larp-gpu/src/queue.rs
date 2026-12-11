@@ -807,6 +807,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if lists.is_null() {
         return;
     }
+    let _execute = crate::long_frame::scope(crate::long_frame::CpuSpan::Execute);
     let _timed = crate::framewaits::call(crate::framewaits::Call::Execute);
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
@@ -814,6 +815,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         // Lists whose calls are written down: the lists of ours made from them.
         let made;
         let lists = if crate::list::thin_on() {
+            let _deferred = crate::long_frame::scope(crate::long_frame::CpuSpan::DeferredLists);
             made = crate::list::thin_submitted(lists);
             &made[..]
         } else {
@@ -1168,7 +1170,7 @@ impl Written {
     }
 }
 
-fn system_timestamp() -> u64 {
+pub(crate) fn system_timestamp() -> u64 {
     let mut count = 0;
     // SAFETY: a valid out pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceCounter(&mut count) };

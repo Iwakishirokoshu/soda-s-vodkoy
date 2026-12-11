@@ -1805,6 +1805,7 @@ fn run_with_frame_budget(
     frame: u64,
     f: impl FnOnce(Duration),
 ) {
+    let _timing = crate::long_frame::scope(crate::long_frame::CpuSpan::PipelineWait);
     let left = {
         let mut spent = spent_lock.lock().unwrap_or_else(|e| e.into_inner());
         if spent.0 != frame {

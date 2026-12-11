@@ -325,7 +325,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     }
     host.sweep(true);
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
-        let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut submitted = host.lock_submission();
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
         drop(submitted);
@@ -333,7 +333,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         return;
     }
     let split = split();
-    let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+    let mut submitted = host.lock_submission();
     let hosts = lists.iter().flat_map(|&l| crate::list::host_lists_of(l));
     if !reaches_min_weight(hosts, split.min_weight) {
         let (taken, order) = crate::list::detach(lists);
