@@ -27,7 +27,7 @@ jobs:
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
           if [ -d linux ]; then
-            for f in linux/*.sh linux/*.env; do
+            for f in linux/*.sh linux/tests/*.sh linux/*.env; do
               [ -f "$f" ] || continue
               if LC_ALL=C grep -q $'\r' "$f"; then
                 echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."
