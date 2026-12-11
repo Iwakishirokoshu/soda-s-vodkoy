@@ -8548,10 +8548,10 @@ impl State {
             },
             None => None,
         };
-        if !matches!(kind, DRAW | INDEXED | DISPATCH | MESH) || !has_host_signature(kind, stride) {
+        let Some(signature_index) = host_signature_index(kind, stride) else {
             why("no host signature");
             return false;
-        }
+        };
         let offset = args.offset(arguments);
         // A dispatch by a program that takes the number of its first group,
         // which may have more groups than the host runs in one dimension:
@@ -8565,9 +8565,16 @@ impl State {
         let exempt = based
             .and(p.stages.first())
             .and_then(|stage| crate::indirect::bounded(stage.shader.hash.as_str()));
-        let parts = based
-            .filter(|_| exempt.is_none() && has_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32));
-        let counted = parts.and_then(|(param, dword)| {
+        let parts = based.filter(|_| exempt.is_none()).and_then(|(param, dword)| {
+            let part_stride = crate::indirect::PART_BYTES as u32;
+            let index = if stride == part_stride {
+                signature_index
+            } else {
+                host_signature_index(DISPATCH, part_stride)?
+            };
+            Some((param, dword, index))
+        });
+        let counted = parts.and_then(|(param, dword, _)| {
             let stage = p.stages.first()?;
             if !matches!(stage.shader.hash.as_str(), "2dc364df5d3278b8" | "940c2635dc1312f4") {
                 return None;
@@ -8670,15 +8677,15 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         let horizon = if kind != DISPATCH && crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("indirect kind={kind} max={max} stride={stride}")) } else { None };
-        if let (Some((param, _)), Some(signature)) = (parts, counted) {
+        if let (Some((param, _, _)), Some(signature)) = (parts, counted) {
             list.keep(signature);
             // The preparation shader wrote the records and their count to this same slot.
             DriverCall::ExecuteIndirect.measure(p, || unsafe {
                 list.list.ExecuteIndirect(signature, crate::indirect::SPLIT, bounded, at, bounded, at + crate::indirect::COUNT_OFFSET);
             });
             self.sent.forget(true, param);
-        } else if let Some((param, dword)) = parts {
-            with_host_signature(DISPATCH, crate::indirect::PART_BYTES as u32, |signature| unsafe {
+        } else if let Some((param, dword, index)) = parts {
+            with_host_signature(index, |signature| unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
@@ -8690,7 +8697,7 @@ impl State {
             });
             self.sent.forget(true, param);
         } else {
-            with_host_signature(kind, stride, |signature| {
+            with_host_signature(signature_index, |signature| {
                 let count_buffer = counter.as_ref().map(|(s, _)| &s.buffer);
                 let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
                 DriverCall::ExecuteIndirect.measure(p, || unsafe {
@@ -8852,26 +8859,23 @@ pub(crate) fn prepare_worker_dispatch_signature(worker: usize) {
     );
 }
 
-/// Ensures the host command signature for `(kind, stride)` exists in this
-/// thread's cache without cloning its COM interface.
-fn has_host_signature(kind: u32, stride: u32) -> bool {
-    if HOST_SIGNATURES.with_borrow(|m| m.iter().any(|(k, _)| *k == (kind, stride))) {
-        return true;
+/// Finds or installs a signature in this thread's append-only cache.
+fn host_signature_index(kind: u32, stride: u32) -> Option<usize> {
+    if let Some(index) = HOST_SIGNATURES.with_borrow(|cache| cache.iter().position(|(key, _)| *key == (kind, stride))) {
+        return Some(index);
     }
-    let Some(signature) = host_signature_made(kind, stride) else {
-        return false;
-    };
-    HOST_SIGNATURES.with_borrow_mut(|m| m.push(((kind, stride), signature)));
-    true
+    let signature = host_signature_made(kind, stride)?;
+    Some(HOST_SIGNATURES.with_borrow_mut(|cache| {
+        let index = cache.len();
+        cache.push(((kind, stride), signature));
+        index
+    }))
 }
 
-/// Runs `f` with a borrowed reference to the cached host command signature
-/// for `(kind, stride)` (zero COM `AddRef`/`Release` per indirect call).
-fn with_host_signature<R>(kind: u32, stride: u32, f: impl FnOnce(&ID3D12CommandSignature) -> R) -> Option<R> {
-    if !has_host_signature(kind, stride) {
-        return None;
-    }
-    HOST_SIGNATURES.with_borrow(|m| m.iter().find(|(k, _)| *k == (kind, stride)).map(|(_, s)| f(s)))
+/// Borrows the signature found on this thread without another lookup or
+/// a COM `AddRef`/`Release`.
+fn with_host_signature<R>(index: usize, f: impl FnOnce(&ID3D12CommandSignature) -> R) -> R {
+    HOST_SIGNATURES.with_borrow(|cache| f(&cache[index].1))
 }
 
 /// The fallback signature shared by threads without a prepared entry.
@@ -10005,8 +10009,17 @@ mod tests {
         let kind = D3D12_INDIRECT_ARGUMENT_TYPE_DRAW.0 as u32;
         let stride = std::mem::size_of::<D3D12_DRAW_ARGUMENTS>() as u32;
         let device_available = crate::host::host().is_some();
-        assert_eq!(has_host_signature(kind, stride), device_available);
-        assert_eq!(with_host_signature(kind, stride, |_| ()), device_available.then_some(()));
+        let index = host_signature_index(kind, stride);
+        assert_eq!(index.is_some(), device_available);
+        if let Some(index) = index {
+            let original = with_host_signature(index, Interface::as_raw);
+            let dispatch_kind = D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH.0 as u32;
+            let dispatch_stride = size_of::<D3D12_DISPATCH_ARGUMENTS>() as u32;
+            let dispatch = host_signature_index(dispatch_kind, dispatch_stride).unwrap();
+            assert_ne!(dispatch, index);
+            assert_eq!(host_signature_index(kind, stride), Some(index));
+            assert_eq!(with_host_signature(index, Interface::as_raw), original);
+        }
     }
 
     #[test]
