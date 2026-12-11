@@ -285,14 +285,21 @@ fn system() -> System {
     // SAFETY: fills the structure, whose size it is told.
     let windows = (unsafe { RtlGetVersion(&mut version) } >= 0).then_some((version.major, version.minor, version.build));
 
-    // SAFETY: plain lookups in ntdll, always loaded; Wine's exports take no
-    // arguments or two places for a pointer each, and return strings that
-    // live as long as the process.
+    // SAFETY: plain lookups in ntdll and kernel32, both always loaded. Wine's
+    // version exports return strings that live as long as the process; the
+    // kernel32 path-conversion exports are only used as a presence signal.
     let wine = unsafe {
         let ntdll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
         let text = |p: *const c_char| (!p.is_null()).then(|| CStr::from_ptr(p).to_string_lossy().into_owned());
         let lookup = |name: &CStr| if ntdll.is_null() { None } else { GetProcAddress(ntdll, name.as_ptr().cast()) };
-        lookup(c"wine_get_version").map(|f| {
+        let version_export = lookup(c"wine_get_version");
+        let kernel32 = GetModuleHandleA(c"kernel32.dll".as_ptr().cast());
+        let path_export = !kernel32.is_null()
+            && (GetProcAddress(kernel32, c"wine_get_unix_file_name".as_ptr().cast()).is_some()
+                || GetProcAddress(kernel32, c"wine_get_dos_file_name".as_ptr().cast()).is_some());
+        if !larp_core::wine::is_wine(version_export.is_some(), path_export) {
+            None
+        } else if let Some(f) = version_export {
             type Get = unsafe extern "C" fn() -> *const c_char;
             type GetHost = unsafe extern "C" fn(*mut *const c_char, *mut *const c_char);
             let version = text(std::mem::transmute::<_, Get>(f)()).unwrap_or_else(|| "version unknown".to_owned());
@@ -302,8 +309,16 @@ fn system() -> System {
                 std::mem::transmute::<_, GetHost>(f)(&mut system, &mut release);
                 Some((text(system)?, text(release)?))
             });
-            Wine { version, build_id, host }
-        })
+            Some(Wine {
+                version,
+                build_id,
+                host,
+            })
+        } else {
+            // The version exports were hidden, but the independent kernel32
+            // Wine marker is still present.
+            Some(Wine { version: "unknown (Wine version export hidden)".to_owned(), build_id: None, host: None })
+        }
     };
 
     // SAFETY: fills the structure, whose size it is told.
