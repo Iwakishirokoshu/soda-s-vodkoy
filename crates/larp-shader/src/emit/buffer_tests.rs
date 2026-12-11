@@ -1530,6 +1530,81 @@ mod gpu {
         (shader, handles)
     }
 
+    /// A console mesh program of `threads` lanes (waves of 64 lanes with `wave64`) that
+    /// numbers its lanes with `v_mbcnt_lo/hi_u32_b32 v0, -1, ...` and exports `v0` as its
+    /// position and as its primitive's indices, translated as `emit` does on a host whose
+    /// widest wave is 32 lanes (`host_wave32`) or 64, and validated where `dxil.dll` is.
+    /// Whether the translation folded it to one wave of 32 (`Shader::try_fold_mesh_wave32`).
+    fn mesh_export_folds(threads: u32, wave64: bool, host_wave32: bool) -> bool {
+        // v_mbcnt_lo_u32_b32 v0, -1, 0
+        let mut words = vec![0xD765_0000, 193 | 128 << 9];
+        if wave64 {
+            // v_mbcnt_hi_u32_b32 v0, -1, v0
+            words.extend([0xD766_0000, 193 | 256 << 9]);
+        }
+        // exp pos0 v0, v0, v0, v0 done; exp prim v0 done
+        let exp = |target: u32, en: u32| [0xF800_0000 | 1 << 11 | target << 4 | en, 0];
+        words.extend(exp(12, 0xF));
+        words.extend(exp(20, 0x1));
+        words.push(S_ENDPGM);
+        let native = NativeProgram {
+            stage: HwStage::Ms,
+            wave64,
+            vgprs: 8,
+            layout: Vec::new(),
+            used: Vec::new(),
+            io: StageIo::Ms(crate::native::MeshIo {
+                outputs: Vec::new(),
+                clip_cntl: 0,
+                threads,
+                max_vertices: threads,
+                max_primitives: threads,
+                topology: 2,
+                lds_bytes: 0,
+            }),
+            code: words.iter().flat_map(|w| w.to_le_bytes()).collect(),
+        };
+        struct ResetWave(Option<bool>);
+        impl Drop for ResetWave {
+            fn drop(&mut self) {
+                lower::TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _guard = ResetWave(lower::TEST_HOST_WAVE32.replace(Some(host_wave32)));
+        let folds_before = super::super::shader::MESH_FOLDS.get();
+        let p = ir::build(&native.code, native.wave64, native.vgprs).expect("ir::build");
+        let st = structure::structure(&p).expect("structure");
+        let res = resource::track(&p, &native.layout, native.stage, Some(&st))
+            .expect("resource::track");
+        let io = io::raise(&p, &native).expect("io::raise");
+        let c = crate::dxbc::Container {
+            digest: [0; 16],
+            version: (0, 0),
+            size: 0,
+            parts: Vec::new(),
+            raw: &[],
+        };
+        let shader = super::super::emit(&c, &native, &p, &st, &io, &res).expect("emit");
+        assert_eq!(shader.stage, HwStage::Ms);
+        if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
+            let mut copy = shader.dxil.clone();
+            v.validate(&mut copy).expect("DXIL validation failed");
+        }
+        super::super::shader::MESH_FOLDS.get() > folds_before
+    }
+
+    /// A 128-lane console mesh program goes through `emit` into the fold on waves of 32, for
+    /// console waves of 32 and of 64, and stays unfolded on a host with waves of 64.
+    /// A group of one host wave has nothing to fold.
+    #[test]
+    fn a_console_mesh_program_of_128_lanes_folds_through_emit_on_waves_of_32() {
+        for wave64 in [false, true] {
+            assert!(mesh_export_folds(128, wave64, true), "wave64 {wave64}, host wave32");
+            assert!(!mesh_export_folds(128, wave64, false), "wave64 {wave64}, host wave64");
+        }
+        assert!(!mesh_export_folds(32, false, true), "one host wave");
+    }
+
     /// [`per_lane_skip`] in a mesh program (the descriptor `s[12:15]`, loaded again in the
     /// region from the table at `s[8:9]`): only compute programs take a skip wave-wide, so each
     /// lane keeps its own descriptor (non-uniform) and the mesh program still translates.
