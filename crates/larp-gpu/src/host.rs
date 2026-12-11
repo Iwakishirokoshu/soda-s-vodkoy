@@ -3467,6 +3467,9 @@ fn create() -> windows::core::Result<Host> {
                 "NVIDIA float forms enabled (LARP_HOST_FLOAT: FMax/FMin, med3 clamp, legacy_mul)"
             );
         }
+        if larp_shader::emit::ieee_mul() {
+            tracing::info!("LARP_IEEE_MUL: legacy multiplies run as plain IEEE products (no zero guard)");
+        }
         let is_software = adapter.as_ref().is_some_and(|a| {
             a.GetDesc1()
                 .is_ok_and(|d| d.VendorId == 0x1414 || (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0)

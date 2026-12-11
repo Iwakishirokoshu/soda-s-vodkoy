@@ -2698,6 +2698,38 @@ pub fn host_float_bits() -> u32 {
 
 #[cfg(test)]
 thread_local! {
+    static TEST_IEEE_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn set_test_ieee_mul(on: Option<bool>) -> Option<bool> {
+    TEST_IEEE_MUL.replace(on)
+}
+
+/// Whether the console's legacy multiplies (`v_mul_legacy_f32`, `v_mac_legacy_f32`,
+/// `v_mad_legacy_f32`) are made plain IEEE products (`LARP_IEEE_MUL=1` or `on`; off by
+/// default, any host). The legacy rule, `0 × anything = +0`, costs every such product
+/// two compares, an `or` and a select (one compare when a factor is a normal constant,
+/// `LARP_HOST_FLOAT` bit 1); the plain product differs from it only where a factor is
+/// zero: a zero times infinity or NaN is NaN instead of +0, and a zero product keeps
+/// its sign (`-0` where the legacy rule gives `+0`). Read by every translation, so it
+/// is one of [`crate::SWITCHES`] (the shader cache keeps the two kinds apart).
+pub fn ieee_mul() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_IEEE_MUL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ASKED.get_or_init(|| {
+        std::env::var("LARP_IEEE_MUL").is_ok_and(|v| {
+            let s = v.trim();
+            s == "1" || s.eq_ignore_ascii_case("on")
+        })
+    })
+}
+
+#[cfg(test)]
+thread_local! {
     /// For tests on this thread: [`host_uses_wave32`] as if the host's widest wave were 32
     /// lanes (`Some(true)`) or 64 (`Some(false)`), whatever [`set_host_max_wave`] said.
     pub(super) static TEST_HOST_WAVE32: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -6054,6 +6086,10 @@ impl<'a> Lower<'a> {
             return self.s.m.bin(c, Bin::Mul, a, a);
         }
         let m = self.s.m.bin(c, Bin::Mul, a, b);
+        // Asked for plain products ([`ieee_mul`]): no zero guard.
+        if ieee_mul() {
+            return m;
+        }
         let zero = self.s.m.f32(0);
         // NVIDIA host float fast-path (ported from longroad 630bdb4 / VIctory-RTX 7ef45ba4):
         // check only the non-constant factor when one factor is a finite non-zero constant;

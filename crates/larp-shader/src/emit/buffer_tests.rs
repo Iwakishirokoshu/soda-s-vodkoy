@@ -1172,6 +1172,87 @@ mod gpu {
             }
         }
 
+        struct ResetIeeeMul(Option<bool>);
+        impl Drop for ResetIeeeMul {
+            fn drop(&mut self) {
+                crate::emit::lower::set_test_ieee_mul(self.0);
+            }
+        }
+
+        /// `LARP_IEEE_MUL`: the legacy multiply is the plain product (bit for bit,
+        /// NaN for NaN) for every pair of edge values, and it changes the lowering of
+        /// a dynamic `v_mul_legacy_f32` only when asked.
+        #[test]
+        fn ieee_mul_is_the_plain_product() {
+            let mut pair_cases = Vec::new();
+            for &a in &EDGE_F32 {
+                for &b in &EDGE_F32 {
+                    pair_cases.push([a, b, 0, 0]);
+                }
+            }
+            let legacy_body = [vop2(0x07, 0, 2, vgpr(1))];
+            let plain_body = [vop2(0x08, 0, 2, vgpr(1))]; // v_mul_f32
+            let legacy_dxil = build_valu_cs(&legacy_body).dxil;
+            let ieee = {
+                let prev = crate::emit::lower::set_test_ieee_mul(Some(true));
+                let _guard = ResetIeeeMul(prev);
+                assert_ne!(
+                    build_valu_cs(&legacy_body).dxil,
+                    legacy_dxil,
+                    "LARP_IEEE_MUL must change v_mul_legacy_f32"
+                );
+                eval_shader(0, &legacy_body, &pair_cases)
+            };
+            let plain = eval_shader(0, &plain_body, &pair_cases);
+            for ((label_i, i_res), (_, p_res)) in ieee.iter().zip(plain.iter()) {
+                for (&[a, b, ..], (&gi, &gp)) in
+                    pair_cases.iter().zip(i_res.iter().zip(p_res.iter()))
+                {
+                    assert!(
+                        bits_match_nan_aware(gi, gp),
+                        "{label_i} ieee legacy_mul ({a:#010x}, {b:#010x}): {gi:#010x}, plain {gp:#010x}"
+                    );
+                }
+            }
+        }
+
+        #[test]
+        fn ieee_mul_literal_zero_preserves_nan_for_nonfinite_inputs() {
+            let body = [vop2(0x07, 0, 1, 0xFF), 0]; // v_mul_legacy_f32 v0, literal 0, v1
+            let cases = [f32::INFINITY, f32::NEG_INFINITY, f32::NAN].map(|v| [v.to_bits(), 0, 0, 0]);
+            for enabled in [false, true] {
+                let _guard = ResetIeeeMul(crate::emit::lower::set_test_ieee_mul(Some(enabled)));
+                for (backend, results) in eval_shader(0b111, &body, &cases) {
+                    assert_eq!(results.len(), cases.len());
+                    for bits in results {
+                        if enabled {
+                            assert!(f32::from_bits(bits).is_nan(), "{backend}: {bits:#010x}");
+                        } else {
+                            assert_eq!(bits, 0, "{backend}");
+                        }
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn ieee_mul_mac_and_mad_emit_the_plain_variants() {
+            let mac = |op| [vop1(0x01, 0, vgpr(3)), vop2(op, 0, 2, vgpr(1))];
+            let mad = |op: u32| {
+                [
+                    (0x35 << 26) | (op << 16),
+                    ((vgpr(3) as u32) << 18) | ((vgpr(2) as u32) << 9) | vgpr(1) as u32,
+                ]
+            };
+            for (legacy, plain) in [(mac(0x06), mac(0x1f)), (mad(0x140), mad(0x141))] {
+                let _guard = ResetIeeeMul(crate::emit::lower::set_test_ieee_mul(Some(false)));
+                let normal = build_valu_cs(&plain).dxil;
+                assert_ne!(build_valu_cs(&legacy).dxil, normal);
+                crate::emit::lower::set_test_ieee_mul(Some(true));
+                assert_eq!(build_valu_cs(&legacy).dxil, normal);
+            }
+        }
+
         #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();
