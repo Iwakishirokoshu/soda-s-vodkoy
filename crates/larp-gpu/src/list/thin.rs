@@ -438,6 +438,7 @@ fn threads() -> usize {
 }
 
 fn start() {
+    wait_trace::start_indirect_trace();
     let n = threads();
     for i in 0..n {
         let worker = move || {

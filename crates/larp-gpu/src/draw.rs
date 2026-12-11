@@ -8677,21 +8677,25 @@ impl State {
         // SAFETY: an open list with everything set; the scratch buffer and
         // host copies are kept alive by the list, and the signature is cached.
         let horizon = if kind != DISPATCH && crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("indirect kind={kind} max={max} stride={stride}")) } else { None };
+        // Record exactly the resources, offsets and signature passed to D3D,
+        // including the list-local scratch and count for split dispatches.
+        let execute = |signature: &ID3D12CommandSignature, max, stride, offset, count: Option<&ID3D12Resource>, count_offset| {
+            let call = DriverCall::ExecuteIndirect { signature, args: bounded, offset, count, count_offset, kind, stride, max };
+            call.measure(p, || unsafe {
+                list.list.ExecuteIndirect(signature, max, bounded, offset, count, count_offset);
+            });
+        };
         if let (Some((param, _, _)), Some(signature)) = (parts, counted) {
             list.keep(signature);
             // The preparation shader wrote the records and their count to this same slot.
-            DriverCall::ExecuteIndirect.measure(p, || unsafe {
-                list.list.ExecuteIndirect(signature, crate::indirect::SPLIT, bounded, at, bounded, at + crate::indirect::COUNT_OFFSET);
-            });
+            execute(signature, crate::indirect::SPLIT, crate::indirect::BASED_STRIDE, at, Some(bounded), at + crate::indirect::COUNT_OFFSET);
             self.sent.forget(true, param);
         } else if let Some((param, dword, index)) = parts {
             with_host_signature(index, |signature| unsafe {
                 for part in 0..crate::indirect::SPLIT {
                     list.list.SetComputeRoot32BitConstant(param, part * crate::indirect::PART, dword);
                     let at = at + u64::from(part) * crate::indirect::PART_BYTES;
-                    DriverCall::ExecuteIndirect.measure(p, || {
-                        list.list.ExecuteIndirect(signature, 1, bounded, at, None, 0);
-                    });
+                    execute(signature, 1, crate::indirect::PART_BYTES as u32, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
             });
@@ -8700,9 +8704,7 @@ impl State {
             with_host_signature(signature_index, |signature| {
                 let count_buffer = counter.as_ref().map(|(s, _)| &s.buffer);
                 let count_offset = counter.as_ref().map_or(0, |(s, at)| s.offset(*at));
-                DriverCall::ExecuteIndirect.measure(p, || unsafe {
-                    list.list.ExecuteIndirect(signature, max, bounded, at, count_buffer, count_offset);
-                });
+                execute(signature, max, stride, at, count_buffer, count_offset);
             });
         }
         #[cfg(feature = "diagnostics")]
