@@ -50,6 +50,8 @@ use crate::draw::{IndexView, VertexView};
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
+mod wait_trace;
+
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
 const CHUNK: usize = 384;
@@ -250,11 +252,14 @@ fn back_pool(kind: u32) -> usize {
 /// are made on.
 pub(crate) struct Recording {
     kind: u32,
+    trace_id: u64,
     inner: Mutex<Inner>,
     /// Translated to its end.
     done: AtomicBool,
     /// Told when chunks are translated and when it is done.
     moved: Condvar,
+    /// Also used by a batch waiter that needs the sealed list to close.
+    finished: Condvar,
     abandoned: AtomicBool,
     /// Chunks handed over, and translated.
     handed: AtomicU64,
@@ -278,9 +283,11 @@ impl Recording {
     fn new(kind: u32) -> Self {
         Recording {
             kind,
+            trace_id: wait_trace::list_id(),
             inner: Mutex::default(),
             done: AtomicBool::new(false),
             moved: Condvar::new(),
+            finished: Condvar::new(),
             abandoned: AtomicBool::new(false),
             handed: AtomicU64::new(0),
             translated: AtomicU64::new(0),
@@ -335,8 +342,13 @@ impl Recording {
     }
 
     fn run_guarded(self: &Arc<Self>) {
+        let trace = (self.trace_id != 0).then(|| (self.translated.load(Relaxed), wait_trace::Run::start()));
         if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.run())).is_err() {
             crate::host::fail(format_args!("a thread that translates lists panicked"));
+        }
+        if let Some((before, trace)) = trace {
+            let chunks = self.translated.load(Relaxed).saturating_sub(before);
+            trace.report(self.trace_id, chunks, self.done(), TRANSLATOR.get());
         }
     }
 
@@ -366,6 +378,9 @@ impl Recording {
                 let kept = std::mem::take(&mut inner.kept);
                 self.done.store(true, Release);
                 drop(inner);
+                if batch_completion_wait() {
+                    self.finished.notify_all();
+                }
                 give_back(kept);
             }
             self.moved.notify_all();
@@ -444,7 +459,8 @@ fn start() {
             tracing::warn!(error = %e, "deferred lists: a thread less to translate them");
         }
     }
-    tracing::info!(threads = n, "deferred lists: list calls are written down and translated by threads of ours, with submission batch priority (LARP_DEFER_LISTS=1)");
+    tracing::info!(threads = n, batch_completion_wait = batch_completion_wait(),
+        "deferred lists: list calls are written down and translated by threads of ours, with submission batch priority (LARP_DEFER_LISTS=1)");
 }
 
 /// The front of a title list whose calls are written down.
@@ -545,9 +561,16 @@ fn promote_batch(ready: &mut VecDeque<Arc<Recording>>, pending: &[&Arc<Recording
     if promoted { ready.pop_front() } else { None }
 }
 
+/// Whether sealed batches use a completion notification.
+fn batch_completion_wait() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_DEFER_BATCH_COMPLETION_WAIT"))
+}
+
 /// Finish the current submission while the workers can still translate its
 /// other lists. Execution order comes from the original slots in `submitted`.
 fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
+    let mut waits = wait_trace::BatchWait::default();
     let mut timing = crate::long_frame::BatchTiming::new();
     let first = {
         let started = timing.start_span();
@@ -584,10 +607,21 @@ fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
         {
             let inner = held(&next.inner);
             if !next.done() {
-                drop(next.moved.wait_timeout(inner, std::time::Duration::from_millis(1)));
+                if batch_completion_wait() {
+                    // This batch's fronts are closed. No more chunks can
+                    // arrive, and READY had no pending recording to claim.
+                    drop(next.finished.wait_timeout_while(inner, std::time::Duration::from_millis(20), |_| !next.done()));
+                } else {
+                    drop(next.moved.wait_timeout(inner, std::time::Duration::from_millis(1)));
+                }
             }
         }
         timing.worker_wait_ended(started);
+        if next.trace_id != 0
+            && let Some(started) = started
+        {
+            waits.add(next.trace_id, started.elapsed());
+        }
     }
 }
 
@@ -679,7 +713,10 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
         return None;
     }
     let lane = SHARD.get().min(lanes() - 1);
-    Some(LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner()))
+    let started = wait_trace::start_span();
+    let read = LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner());
+    wait_trace::table_acquired(i, started);
+    Some(read)
 }
 
 // ---------------------------------------------------------------------------
@@ -1147,7 +1184,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> bool {
                 super::reset(list, allocator, w[0] as This);
             }
             CLOSE => {
+                let started = wait_trace::start_span();
                 super::close(list);
+                wait_trace::closed(started);
                 closed = true;
             }
             BARRIER => {
