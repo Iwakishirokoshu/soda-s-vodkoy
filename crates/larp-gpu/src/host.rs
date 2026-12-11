@@ -5274,7 +5274,7 @@ fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
 fn scatter_wait_needed(
     sent: u64,
     waited: &std::sync::atomic::AtomicU64,
-    completed: u64,
+    completed: impl FnOnce() -> u64,
 ) -> Option<u64> {
     if sent == 0 {
         return None;
@@ -5283,6 +5283,7 @@ fn scatter_wait_needed(
     if sent <= prev {
         return None;
     }
+    let completed = completed();
     waited.store(sent, Ordering::Relaxed);
     if completed >= sent {
         return None;
@@ -5334,15 +5335,17 @@ mod scatter_range_tests {
     #[test]
     fn scatter_wait_orders_outstanding_work_and_skips_completed_or_duplicate() {
         let waited = AtomicU64::new(0);
-        // Nothing sent yet -> no wait.
-        assert_eq!(scatter_wait_needed(0, &waited, 0), None);
-        // Scatter 1 in flight -> emit wait for 1, then suppress duplicate wait.
-        assert_eq!(scatter_wait_needed(1, &waited, 0), Some(1));
-        assert_eq!(scatter_wait_needed(1, &waited, 0), None);
-        // Scatter 2 already completed on GPU -> no wait emitted, cursor advances.
-        assert_eq!(scatter_wait_needed(2, &waited, 2), None);
-        // Scatter 3 in flight -> emit wait for 3.
-        assert_eq!(scatter_wait_needed(3, &waited, 2), Some(3));
+        fn unexpected_query() -> u64 {
+            panic!("a fence with no new signal was queried");
+        }
+
+        assert_eq!(scatter_wait_needed(0, &waited, unexpected_query), None);
+        assert_eq!(scatter_wait_needed(1, &waited, || 0), Some(1));
+        assert_eq!(scatter_wait_needed(1, &waited, unexpected_query), None);
+        assert_eq!(scatter_wait_needed(2, &waited, || 2), None);
+        assert_eq!(scatter_wait_needed(1, &waited, unexpected_query), None);
+        assert_eq!(scatter_wait_needed(2, &waited, unexpected_query), None);
+        assert_eq!(scatter_wait_needed(3, &waited, || 2), Some(3));
     }
 
     #[test]
@@ -5614,7 +5617,7 @@ mod scatter_range_tests {
         let scatter_val = 7u64;
         ops.borrow_mut().push(Op::Signal(scatter_val));
         let waited = AtomicU64::new(0);
-        if let Some(wait_val) = scatter_wait_needed(scatter_val, &waited, 6) {
+        if let Some(wait_val) = scatter_wait_needed(scatter_val, &waited, || 6) {
             ops.borrow_mut().push(Op::ConsumerWait(wait_val));
         }
 
@@ -12596,9 +12599,10 @@ impl Host {
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_scatter(&self) {
         let sent = self.scatter_sent.load(Ordering::Acquire);
-        // SAFETY: a plain fence completion query.
-        let completed = unsafe { self.scatter_fence.GetCompletedValue() };
-        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_copy, completed) {
+        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_copy, || {
+            // SAFETY: a plain fence completion query.
+            unsafe { self.scatter_fence.GetCompletedValue() }
+        }) {
             // SAFETY: copy_queue and scatter_fence are live; `value` was signalled on `scatter_queue`.
             if let Err(e) = unsafe { self.copy_queue.Wait(&self.scatter_fence, value) } {
                 fail(format_args!("copy queue could not wait for heap scatter ({e})"));
@@ -12608,9 +12612,10 @@ impl Host {
 
     fn queue_behind_scatter(&self, queue: usize) {
         let sent = self.scatter_sent.load(Ordering::Acquire);
-        // SAFETY: a plain fence completion query.
-        let completed = unsafe { self.scatter_fence.GetCompletedValue() };
-        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_queues[queue], completed) {
+        if let Some(value) = scatter_wait_needed(sent, &self.scatter_waited_queues[queue], || {
+            // SAFETY: a plain fence completion query.
+            unsafe { self.scatter_fence.GetCompletedValue() }
+        }) {
             // SAFETY: host queue and scatter_fence are live; `value` was signalled on `scatter_queue`.
             if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.scatter_fence, value) }) {
                 fail(format_args!("host queue {queue} could not wait for heap scatter ({e})"));
@@ -12621,9 +12626,10 @@ impl Host {
     fn scatter_behind_copies(&self) {
         self.signal_copies();
         let sent = self.copy_sent.load(Ordering::Acquire);
-        // SAFETY: a plain fence completion query.
-        let completed = unsafe { self.copy_fence.GetCompletedValue() };
-        if let Some(value) = scatter_wait_needed(sent, &self.copy_waited_scatter, completed) {
+        if let Some(value) = scatter_wait_needed(sent, &self.copy_waited_scatter, || {
+            // SAFETY: a plain fence completion query.
+            unsafe { self.copy_fence.GetCompletedValue() }
+        }) {
             // SAFETY: scatter_queue and copy_fence are live; `value` was signalled on `copy_queue`.
             if let Err(e) = unsafe { self.scatter_queue.Wait(&self.copy_fence, value) } {
                 fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
