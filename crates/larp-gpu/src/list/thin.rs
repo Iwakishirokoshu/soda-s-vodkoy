@@ -548,31 +548,46 @@ fn promote_batch(ready: &mut VecDeque<Arc<Recording>>, pending: &[&Arc<Recording
 /// Finish the current submission while the workers can still translate its
 /// other lists. Execution order comes from the original slots in `submitted`.
 fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
-    let _batch = crate::long_frame::scope(crate::long_frame::CpuSpan::FinishBatch);
-    let first = promote_batch(&mut held(&READY), pending);
+    let mut timing = crate::long_frame::BatchTiming::new();
+    let first = {
+        let started = timing.start_span();
+        let mut ready = held(&READY);
+        timing.ready_acquired(started);
+        promote_batch(&mut ready, pending)
+    };
     if let Some(recording) = first {
+        let started = timing.start_span();
         recording.run_guarded();
+        timing.local_recorded(started);
     }
 
     loop {
         pending.retain(|recording| !recording.done());
         let Some(&next) = pending.first() else { return };
         let claimed = {
+            let started = timing.start_span();
             let mut ready = held(&READY);
+            timing.ready_acquired(started);
             let index = pending.iter().find_map(|&recording| {
                 ready.iter().position(|queued| Arc::ptr_eq(queued, recording))
             });
             index.and_then(|index| ready.remove(index))
         };
         if let Some(recording) = claimed {
+            let started = timing.start_span();
             recording.run_guarded();
+            timing.local_recorded(started);
             continue;
         }
 
-        let inner = held(&next.inner);
-        if !next.done() {
-            drop(next.moved.wait_timeout(inner, std::time::Duration::from_millis(1)));
+        let started = timing.start_span();
+        {
+            let inner = held(&next.inner);
+            if !next.done() {
+                drop(next.moved.wait_timeout(inner, std::time::Duration::from_millis(1)));
+            }
         }
+        timing.worker_wait_ended(started);
     }
 }
 

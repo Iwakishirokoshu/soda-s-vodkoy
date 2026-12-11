@@ -37,6 +37,79 @@ impl Span {
         self.total += elapsed;
         self.max = self.max.max(elapsed);
     }
+
+    fn add_since(&mut self, started: Option<Instant>) {
+        if let Some(started) = started {
+            self.add(started.elapsed());
+        }
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.count += other.count;
+        self.total += other.total;
+        self.max = self.max.max(other.max);
+    }
+}
+
+#[derive(Default)]
+struct BatchSpans {
+    ready: Span,
+    local_record: Span,
+    worker_wait: Span,
+}
+
+impl BatchSpans {
+    const EMPTY: Self = Self {
+        ready: Span::EMPTY,
+        local_record: Span::EMPTY,
+        worker_wait: Span::EMPTY,
+    };
+
+    fn merge(&mut self, other: Self) {
+        self.ready.merge(other.ready);
+        self.local_record.merge(other.local_record);
+        self.worker_wait.merge(other.worker_wait);
+    }
+}
+
+/// Accumulate on the submitting thread and publish once when the batch ends.
+/// Timing the READY lock must never acquire the frame trace's lock under READY.
+pub(crate) struct BatchTiming {
+    started: Option<Instant>,
+    spans: BatchSpans,
+}
+
+impl BatchTiming {
+    pub(crate) fn new() -> Self {
+        Self { started: start(), spans: BatchSpans::EMPTY }
+    }
+
+    pub(crate) fn start_span(&self) -> Option<Instant> {
+        self.started.map(|_| Instant::now())
+    }
+
+    pub(crate) fn ready_acquired(&mut self, started: Option<Instant>) {
+        self.spans.ready.add_since(started);
+    }
+
+    pub(crate) fn local_recorded(&mut self, started: Option<Instant>) {
+        self.spans.local_record.add_since(started);
+    }
+
+    pub(crate) fn worker_wait_ended(&mut self, started: Option<Instant>) {
+        self.spans.worker_wait.add_since(started);
+    }
+}
+
+impl Drop for BatchTiming {
+    fn drop(&mut self) {
+        if let Some(started) = self.started {
+            let elapsed = started.elapsed();
+            let mut timeline = TIMELINE.lock().unwrap_or_else(|e| e.into_inner());
+            timeline.work.finish_batch.add(elapsed);
+            timeline.work.batch_spans.merge(mem::take(&mut self.spans));
+        }
+    }
 }
 
 #[derive(Default)]
@@ -53,6 +126,7 @@ struct Work {
     execute: Span,
     deferred_lists: Span,
     finish_batch: Span,
+    batch_spans: BatchSpans,
     submit_lock: Span,
     queue_after_send: Span,
     relay_wait: Span,
@@ -62,7 +136,6 @@ struct Work {
 pub(crate) enum CpuSpan {
     Execute,
     DeferredLists,
-    FinishBatch,
     SubmitLock,
     QueueAfterSend,
     ReflexSleep,
@@ -89,7 +162,6 @@ impl Drop for CpuTimer {
         match self.span {
             CpuSpan::Execute => &mut work.execute,
             CpuSpan::DeferredLists => &mut work.deferred_lists,
-            CpuSpan::FinishBatch => &mut work.finish_batch,
             CpuSpan::SubmitLock => &mut work.submit_lock,
             CpuSpan::QueueAfterSend => &mut work.queue_after_send,
             CpuSpan::ReflexSleep => &mut work.reflex_sleep,
@@ -141,6 +213,7 @@ static TIMELINE: Mutex<Timeline> = Mutex::new(Timeline {
         execute: Span::EMPTY,
         deferred_lists: Span::EMPTY,
         finish_batch: Span::EMPTY,
+        batch_spans: BatchSpans::EMPTY,
         submit_lock: Span::EMPTY,
         queue_after_send: Span::EMPTY,
         relay_wait: Span::EMPTY,
@@ -340,6 +413,14 @@ pub(crate) fn present(frame: u64, end: Instant, qpc_end: u64, call: Duration, gr
         deferred_lists_max_ms = ms(work.deferred_lists.max),
         finish_batch_count = work.finish_batch.count, finish_batch_ms = ms(work.finish_batch.total),
         finish_batch_max_ms = ms(work.finish_batch.max),
+        batch_ready_count = work.batch_spans.ready.count, batch_ready_ms = ms(work.batch_spans.ready.total),
+        batch_ready_max_ms = ms(work.batch_spans.ready.max),
+        batch_local_record_count = work.batch_spans.local_record.count,
+        batch_local_record_ms = ms(work.batch_spans.local_record.total),
+        batch_local_record_max_ms = ms(work.batch_spans.local_record.max),
+        batch_worker_wait_count = work.batch_spans.worker_wait.count,
+        batch_worker_wait_ms = ms(work.batch_spans.worker_wait.total),
+        batch_worker_wait_max_ms = ms(work.batch_spans.worker_wait.max),
         submit_lock_count = work.submit_lock.count, submit_lock_ms = ms(work.submit_lock.total),
         submit_lock_max_ms = ms(work.submit_lock.max),
         queue_after_send_count = work.queue_after_send.count, queue_after_send_ms = ms(work.queue_after_send.total),
@@ -365,6 +446,31 @@ pub(crate) fn present(frame: u64, end: Instant, qpc_end: u64, call: Duration, gr
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn batch_spans_keep_independent_totals_and_maxima_until_present() {
+        let mut timeline = Timeline::default();
+        let start = Instant::now();
+        timeline.present(start, false);
+
+        let mut first = BatchSpans::EMPTY;
+        first.ready.add(Duration::from_micros(20));
+        first.local_record.add(Duration::from_millis(6));
+        timeline.work.batch_spans.merge(first);
+
+        let mut second = BatchSpans::EMPTY;
+        second.ready.add(Duration::from_micros(30));
+        second.worker_wait.add(Duration::from_millis(8));
+        timeline.work.batch_spans.merge(second);
+
+        let (_, work) = timeline.present(start + THRESHOLD, false).unwrap();
+        assert_eq!(work.batch_spans.ready.count, 2);
+        assert_eq!(work.batch_spans.ready.total, Duration::from_micros(50));
+        assert_eq!(work.batch_spans.ready.max, Duration::from_micros(30));
+        assert_eq!(work.batch_spans.local_record.total, Duration::from_millis(6));
+        assert_eq!(work.batch_spans.worker_wait.total, Duration::from_millis(8));
+        assert_eq!(timeline.work.batch_spans.worker_wait.count, 0);
+    }
 
     #[test]
     fn presents_clear_work_even_for_short_intervals() {
