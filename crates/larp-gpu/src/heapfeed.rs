@@ -1958,8 +1958,10 @@ pub fn written(address: usize, len: usize, event: Event) {
                 for (a, b) in pieces {
                     feed.dirty.push((a, b));
                     kept += b - a;
-                    count(2 * event as usize, 1);
-                    count(2 * event as usize + 1, (b - a) as u64);
+                    if held.is_some() {
+                        count(2 * event as usize, 1);
+                        count(2 * event as usize + 1, (b - a) as u64);
+                    }
                 }
                 if kept > 0 {
                     QUEUED.store(true, Ordering::Release);
@@ -2016,8 +2018,11 @@ pub fn written(address: usize, len: usize, event: Event) {
                             before.take();
                         }
                         kept += b - a;
-                        count(2 * event as usize, 1);
-                        count(2 * event as usize + 1, (b - a) as u64);
+                        // Only the DEBUG report consumes per-event totals. Reuse its timing gate.
+                        if held.is_some() {
+                            count(2 * event as usize, 1);
+                            count(2 * event as usize + 1, (b - a) as u64);
+                        }
                         // With the check: the differing runs this covers are stated.
                         #[cfg(feature = "diagnostics")]
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {

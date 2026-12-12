@@ -163,6 +163,14 @@ static CUT: AtomicU64 = AtomicU64::new(0);
 /// Writes in place and bytes, and fallbacks with their cause and size.
 static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
+// Only the INFO report consumes these totals. Stripe tracking is always active.
+fn count(at: usize, bytes: usize) {
+    if tracing::enabled!(tracing::Level::INFO) {
+        COUNTS[at].fetch_add(1, Relaxed);
+        COUNTS[at + 1].fetch_add(bytes as u64, Relaxed);
+    }
+}
+
 /// Whether writes in place are in use (the heap is in card memory the CPU
 /// maps and was filled): one load.
 pub(super) fn in_use() -> bool {
@@ -180,17 +188,10 @@ pub(super) fn start(heap_len: usize) {
 pub(super) fn may(from: usize, to: usize) -> bool {
     let Some(m) = MARKS.get() else { return false };
     let verdict = m.check(from, to, crate::host::finished(), CUT.load(Relaxed));
-    let bytes = (to - from) as u64;
     match verdict {
         Verdict::InPlace => {}
-        Verdict::CopyPending => {
-            COUNTS[2].fetch_add(1, Relaxed);
-            COUNTS[3].fetch_add(bytes, Relaxed);
-        }
-        Verdict::InFlight => {
-            COUNTS[4].fetch_add(1, Relaxed);
-            COUNTS[5].fetch_add(bytes, Relaxed);
-        }
+        Verdict::CopyPending => count(2, to - from),
+        Verdict::InFlight => count(4, to - from),
     }
     verdict == Verdict::InPlace
 }
@@ -198,8 +199,7 @@ pub(super) fn may(from: usize, to: usize) -> bool {
 /// Heap offsets `[from, to)` are to be written in place: marked, under the
 /// feed's lock.
 pub(super) fn wrote(from: usize, to: usize) {
-    COUNTS[0].fetch_add(1, Relaxed);
-    COUNTS[1].fetch_add((to - from) as u64, Relaxed);
+    count(0, to - from);
     if let Some(m) = MARKS.get() {
         m.wrote(from, to, CUT.load(Relaxed));
     }
