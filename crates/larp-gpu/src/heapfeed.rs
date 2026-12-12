@@ -576,6 +576,8 @@ struct Feed {
     /// `LARP_HEAP_DIRECT`: where the CPU maps the card buffer, when
     /// announcements are written in place ([`direct`]); 0 otherwise.
     direct: usize,
+    /// Temporary foliage probe. Counters live under the existing FEED lock.
+    instance_probe: Option<InstanceProbe>,
     queued: Vec<Queued>,
     /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
     /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
@@ -926,11 +928,40 @@ fn gap_continues(
         && last_offset.checked_add(last_len) == Some(gap_offset)
 }
 
+// Remove this test switch after isolating the foliage regression.
+fn queue_instances() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_QUEUE_INSTANCES"))
+}
+
+/// Cumulative counts of accepted instance-list ranges, after clipping.
+/// A queued write marks its stripes pending. Later writes to those stripes
+/// are counted as ordinary fallbacks, not as additional redirects.
+#[derive(Clone, Copy, Default)]
+struct InstanceProbe {
+    ranges: u64,
+    bytes: u64,
+    redirected: u64,
+    redirected_bytes: u64,
+}
+
+impl InstanceProbe {
+    fn accepted(&mut self, eligible: bool, bytes: usize) {
+        self.ranges += 1;
+        self.bytes += bytes as u64;
+        if eligible {
+            self.redirected += 1;
+            self.redirected_bytes += bytes as u64;
+        }
+    }
+}
+
 impl Feed {
     const fn new() -> Feed {
         Feed {
             heap: None,
             direct: 0,
+            instance_probe: None,
             queued: Vec::new(),
             dirty: Vec::new(),
             pending_small: Vec::new(),
@@ -1300,17 +1331,35 @@ impl Feed {
         Some(Owed { src: from, dst: data, len })
     }
 
-    /// Writes an announced range directly while holding FEED so another
-    /// writer or a fallback copy into the same range cannot pass this write.
-    fn put_direct(&self, start: usize, from: usize, to: usize) -> bool {
-        if self.direct == 0 || !direct::may(from - start, to - start) {
-            return false;
+    /// Decide and publish under FEED. Keep the usual eligibility check even
+    /// for the probe, so only writes which could go in place count as diverted.
+    fn announce(
+        &mut self,
+        heap: std::ops::Range<usize>,
+        from: usize,
+        to: usize,
+        event: Event,
+        made: &mut Option<Made>,
+        may_write: impl FnOnce(usize, usize) -> bool,
+    ) -> Result<Option<Owed>, Want> {
+        let start = heap.start;
+        let eligible = self.direct != 0 && may_write(from - start, to - start);
+        if event == Event::InstanceLists && self.instance_probe.is_some() {
+            let owed = self.queue(start, heap.end, from, to, made)?;
+            // Count after a successful reservation only. On Want the caller retries.
+            if let Some(probe) = &mut self.instance_probe {
+                probe.accepted(eligible, to - from);
+            }
+            return Ok(owed);
+        }
+        if !eligible {
+            return self.queue(start, heap.end, from, to, made);
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         take(from, dst, to - from);
         std::sync::atomic::fence(Ordering::SeqCst);
         direct::wrote(from - start, to - start);
-        true
+        Ok(None)
     }
 }
 
@@ -1718,6 +1767,11 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                  no copy queue, once the first fill has run"
             );
         }
+        // Keep the heap mapped so the gap-filling policy stays intact.
+        if queue_instances() {
+            feed.instance_probe = Some(InstanceProbe::default());
+            tracing::info!(target: "larp_gpu::host", mapped = feed.direct != 0, "heapfeed: queue instance lists enabled");
+        }
         // (Before the range: a caller that finds the range finds the copy.)
         let _ = FED.set(shadow.clone());
         RANGE[0].store(start as u64, Ordering::Release);
@@ -2098,11 +2152,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let mut kept = 0;
             for (a, b) in outside(from, to, &feed.cards_own) {
-                let staged = if feed.put_direct(start, a, b) {
-                    Ok(None)
-                } else {
-                    feed.queue(start, heap_end, a, b, &mut made)
-                };
+                let staged = feed.announce(start..heap_end, a, b, event, &mut made, direct::may);
                 match staged {
                     Ok(bytes) => {
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {
@@ -3150,6 +3200,14 @@ pub(crate) fn line(frames: f64) {
     );
     lie_line(frames);
     direct::line(frames);
+    // Missing a sample on contention loses no counts. Log outside the lock.
+    if queue_instances() {
+        let probe = FEED.try_lock().ok().and_then(|feed| feed.instance_probe);
+        let Some(p) = probe else { return };
+        tracing::info!(target: "larp_gpu::host", ranges = p.ranges, bytes = p.bytes,
+            redirected = p.redirected, redirected_bytes = p.redirected_bytes,
+            "heapfeed: instance lists queued since start");
+    }
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -3430,6 +3488,43 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn instance_probe_redirects_only_instance_lists_and_counts_successful_ranges() {
+        let src = [1u8, 2, 3, 4];
+        let mut mapped = [0u8; 4];
+        let start = src.as_ptr() as usize;
+        let heap = start..start + src.len();
+        let mut feed = Feed::new();
+        feed.direct = mapped.as_mut_ptr() as usize;
+        let instances = Event::InstanceLists;
+        let eligible = |a, b| {
+            assert_eq!((a, b), (0, 4));
+            true
+        };
+        // No switch: even an instance list can use the original direct path.
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible), Ok(None)));
+        assert_eq!(mapped, src);
+        feed.instance_probe = Some(InstanceProbe::default());
+        mapped.fill(0);
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, Event::RecordPool, &mut None, eligible), Ok(None)));
+        assert_eq!(mapped, src);
+        mapped.fill(0);
+        // No staging space on the first attempt. Only the retry should count.
+        assert!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible).is_err());
+        assert_eq!(feed.instance_probe.unwrap().ranges, 0);
+        for allowed in [true, false] {
+            let (made, upload) = crate::staging::fake::own(4);
+            let Ok(Some(owed)) = feed.announce(heap.clone(), start, start + 4, instances, &mut Some(made), |_, _| allowed) else {
+                panic!("expected a staged copy");
+            };
+            owed.take();
+            assert_eq!(mapped, [0; 4]);
+            assert!(upload.bytes.iter().zip(src).all(|(byte, expected)| byte.load(Ordering::Relaxed) == expected));
+        }
+        let p = feed.instance_probe.unwrap();
+        assert_eq!((p.ranges, p.bytes, p.redirected, p.redirected_bytes), (2, 8, 1, 4));
+    }
 
     #[test]
     fn coalesces_overlapping_touching_and_nearby_outside_cards_own() {
