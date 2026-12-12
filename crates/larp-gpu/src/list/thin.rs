@@ -550,6 +550,11 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
         _ => None,
     }).collect();
 
+    // The fronts are closed and recorders can still be busy. Request only
+    // immutable copy metadata, never advance submission or wait for the plan.
+    if lists.len() >= 16 && !pending.is_empty() {
+        crate::heapfeed::planning::request();
+    }
     crate::submit_trace::finish_start(pending.len(), pending.len() == 1 && (16..=64).contains(&lists.len()) && early::enabled());
     let mut early = None;
     match pending.as_slice() {

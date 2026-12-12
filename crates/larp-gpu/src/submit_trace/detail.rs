@@ -205,7 +205,28 @@ pub(crate) fn clock(queue: usize, seq: u64, sent: u64, idle: Option<(u64, [u64; 
     }
 }
 
+pub(crate) fn heap_plan(id: u64, writes: usize, code: u64, times: [u64; 4]) {
+    if let Some(out) = OUT.get() {
+        let [request, copied, worker, ready] = times;
+        publish(
+            out,
+            Event::Detail(Row::HeapPlan([
+                current(),
+                id,
+                writes as u64,
+                code,
+                request,
+                copied,
+                worker,
+                ready,
+                now(),
+            ])),
+        );
+    }
+}
+
 pub(super) enum Row {
+    HeapPlan([u64; 9]),
     Outside([u64; 5]),
     Released([u64; 9]),
     Group(Group, u64),
@@ -215,6 +236,10 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(
+        w,
+        "#H\tgroup\tplan\twrites\tcode\trequest\tcopied\tworker\tready\tconsume"
+    )?;
     writeln!(w, "#B\tstart\tend\ttid\tblocks\tcuts")?;
     writeln!(
         w,
@@ -240,6 +265,7 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::HeapPlan(v) => line(w, 'H', &v),
             Self::Outside(v) => line(w, 'B', &v),
             Self::Released(v) => line(w, 'R', &v),
             Self::Execute(v) => line(w, 'X', &v),
@@ -287,6 +313,7 @@ mod tests {
         let mut bytes = Vec::new();
         header(&mut bytes, 10_000_000).unwrap();
         for row in [
+            Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),
             Row::Outside([1, 2, 9, 8, 1]),
             Row::Released([7, 3, 1, 1, 3, 1, 1, 0, 0]),
             Row::Released([7, 4, 0, 2, 4, 2, 0, 1, 0]),

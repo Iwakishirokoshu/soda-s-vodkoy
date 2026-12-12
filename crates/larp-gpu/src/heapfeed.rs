@@ -62,6 +62,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+pub(crate) mod planning;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
 /// CPU maps ([`direct`]).
@@ -581,6 +582,8 @@ struct Feed {
     /// gaps), and copied into contiguous staging pieces at submission time.
     dirty: Vec<(usize, usize)>,
     pending_small: Vec<SmallWrite>,
+    /// Nonzero while a background plan may describe this append-only batch.
+    plan_id: u64,
     pending_min_at: u64,
     pending_max_end: u64,
     coalesced_blocks: Vec<CoalescedBlock>,
@@ -931,6 +934,7 @@ impl Feed {
             queued: Vec::new(),
             dirty: Vec::new(),
             pending_small: Vec::new(),
+            plan_id: 0,
             pending_min_at: u64::MAX,
             pending_max_end: 0,
             coalesced_blocks: Vec::new(),
@@ -999,6 +1003,7 @@ impl Feed {
             return Ok(());
         }
         let Some(heap) = &self.heap else {
+            self.plan_id = 0;
             self.pending_small.clear();
             self.reset_pending_bounds();
             self.scratch.clear();
@@ -1011,17 +1016,20 @@ impl Feed {
 
     fn flush_snapshots(&mut self, made: &mut Option<Made>, heap_start: usize, max_gap: u64, batch: bool) -> Result<(), Want> {
         let flush_start = crate::submit_trace::stamp();
+        let planned = planning::take(self, heap_start, max_gap);
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
-        coalesce_spans_into(
-            &mut writes,
-            heap_start,
-            &self.cards_own,
-            max_gap,
-            MAX_SPAN_BYTES,
-            MAX_BRIDGED_GAP_BYTES,
-            &mut blocks,
-        );
+        if !planned {
+            coalesce_spans_into(
+                &mut writes,
+                heap_start,
+                &self.cards_own,
+                max_gap,
+                MAX_SPAN_BYTES,
+                MAX_BRIDGED_GAP_BYTES,
+                &mut blocks,
+            );
+        }
         let mut index = 0;
         let mut cuts = 0;
         while index < blocks.len() {
@@ -3258,6 +3266,8 @@ fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>) {
         }
         no_upload_memory();
         let mut guard = feed();
+        // Writers could have queued a new plan while allocation was attempted.
+        guard.plan_id = 0;
         let Feed { pending_small, scratch, .. } = &mut *guard;
         compact_pending_writes(pending_small, scratch);
         return (guard, None);
