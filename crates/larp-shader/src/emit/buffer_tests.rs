@@ -3012,6 +3012,33 @@ mod gpu {
         (op as u32) << 25 | (vdst as u32) << 17 | (vsrc1 as u32) << 9 | (src0 as u32 & 0x1FF)
     }
 
+    #[test]
+    fn u24_mul_and_mad_narrow_both_inputs_and_keep_the_full_addend() {
+        let cases = [
+            [0xff00_0000, 0x1234_5678, 0x8000_0000, 0],
+            [0xff80_1234, 0xaa00_0003, 0xff00_0001, 0],
+            [u32::MAX, u32::MAX, u32::MAX, 0],
+            [0x0080_0000, 0x0100_0001, 42, 0],
+        ];
+        let mul = |a: u32, b: u32| (a & 0x00ff_ffff).wrapping_mul(b & 0x00ff_ffff);
+        let dynamic = build_valu_cs(&[vop2(0x0b, 0, vgpr(1), 2)]);
+        run_cases(&dynamic, &cases, |backend, [a, b, ..], got| {
+            assert_eq!(got, mul(a, b), "{backend} mul {a:#x} {b:#x}");
+        });
+        let literal = build_valu_cs(&[vop2(0x0b, 0, 0xff, 1), 0xff80_1234]);
+        run_cases(&literal, &cases, |backend, [a, ..], got| {
+            assert_eq!(got, mul(a, 0xff80_1234), "{backend} literal {a:#x}");
+        });
+        // VOP3 v_mad_u32_u24 v0, v1, v2, v3.
+        let mad = build_valu_cs(&[
+            (0x35 << 26) | (0x143 << 16),
+            ((vgpr(3) as u32) << 18) | ((vgpr(2) as u32) << 9) | vgpr(1) as u32,
+        ]);
+        run_cases(&mad, &cases, |backend, [a, b, d, _], got| {
+            assert_eq!(got, mul(a, b).wrapping_add(d), "{backend} mad {a:#x} {b:#x} {d:#x}");
+        });
+    }
+
     /// `v_cvt_f16_f32 v0, v1`, rounding to nearest even.
     const CVT_F16: u32 = vop1(0x00a, 0, vgpr(1));
 
