@@ -4,6 +4,7 @@
 //! suffix or a held submission can be released under a different title call.
 
 use crate::queue::system_timestamp as now;
+use crate::host::sendprep::retro;
 use std::cell::RefCell;
 use std::io::{self, BufWriter, Write};
 use std::sync::OnceLock;
@@ -92,6 +93,14 @@ struct Batch {
     early_code: u64,
     early_end: u64,
     early_calls: u32,
+    probe_at: u64,
+    probe_ready: usize,
+    open_ops: u32,
+    block_slot: usize,
+    block_first: u8,
+    block_ops: u32,
+    snapshot_ticks: u64,
+    snapshot: Option<Box<retro::Snapshot>>,
 }
 
 enum Event {
@@ -134,12 +143,24 @@ impl State {
         Self { depth: 0, batch: Batch::default(), prefix: [0; LIMIT] }
     }
 
+    #[cfg(test)]
     fn push(&mut self, ready: Option<Ready>) {
+        self.push_ops(ready, 0)
+    }
+
+    fn push_ops(&mut self, ready: Option<Ready>, ops: u32) {
         let b = &mut self.batch;
         // A direct list can be used at entry. Earlier closes cannot buy time
         // before the title actually asks us to submit.
         let Ready { at, tid } = ready.unwrap_or_default();
         let at = at.max(b.start);
+        if b.probe_at != 0 {
+            if at > b.probe_at {
+                b.open_ops |= ops;
+            } else if b.probe_ready == b.slots {
+                b.probe_ready += 1;
+            }
+        }
         if b.at_entry == b.slots && at == b.start {
             b.at_entry += 1;
         }
@@ -216,10 +237,13 @@ fn update(f: impl FnOnce(&mut Batch)) {
     }
 }
 
-pub(crate) fn finish_start(n: usize) {
+pub(crate) fn finish_start(n: usize, single: bool) {
     update(|b| {
         b.pending = n;
         b.finish_start = now();
+        // A hypothetical boundary for a single pending list. No probe
+        // and no scheduling change. early_start remains zero in this case.
+        if single { b.probe_at = b.finish_start; }
     });
 }
 
@@ -233,18 +257,60 @@ pub(crate) fn worker_wait(start: u64) {
     }
 }
 
-pub(crate) fn slot(ready: Option<Ready>) {
+pub(crate) fn slot(ready: Option<Ready>, ops: u32) {
     if OUT.get().is_some() {
         STATE.with_borrow_mut(|s| {
             if s.depth == 1 {
-                s.push(ready);
+                s.push_ops(ready, ops);
             }
         });
     }
 }
 
 pub(crate) fn early_start() {
-    update(|b| b.early_start = now());
+    update(|b| {
+        b.early_start = now();
+        b.probe_at = b.early_start;
+    });
+}
+
+pub(crate) fn opaque(index: usize, first: u8, mask: u32) {
+    update(|b| {
+        b.block_slot = index;
+        b.block_first = first;
+        b.block_ops = mask;
+    });
+}
+
+impl Batch {
+    fn candidate(&self, minimum: u64) -> bool {
+        self.probe_at != 0 && self.early_code != 1 && self.queue == crate::queues::GRAPHICS
+            && (16..=64).contains(&self.slots) && self.slots == self.immediate && self.slots == self.count as usize
+            && self.probe_ready > 0 && self.probe_ready < self.slots
+            && self.all.saturating_sub(self.probe_at) >= minimum
+    }
+}
+
+// Only the first ordinary, uncut, immediate submit may transfer metadata
+// for this event. Do not retain a TLS borrow while inspecting the lists.
+pub(crate) fn review(snapshot: impl FnOnce() -> retro::Snapshot) {
+    if OUT.get().is_none() { return; }
+    static ONE_MS: OnceLock<u64> = OnceLock::new();
+    let minimum = *ONE_MS.get_or_init(|| {
+        let mut frequency = 0;
+        // SAFETY: valid output pointer as in write_trace.
+        unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
+        (frequency as u64).div_ceil(1000).max(1)
+    });
+    if !STATE.with_borrow(|s| s.depth == 1 && s.batch.snapshot.is_none() && s.batch.candidate(minimum)) {
+        return;
+    }
+    let start = now();
+    let data = Box::new(snapshot());
+    update(|b| {
+        b.snapshot = Some(data);
+        b.snapshot_ticks = now() - start;
+    });
 }
 
 pub(crate) fn early_result(code: u64) {
@@ -366,7 +432,7 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
     writeln!(w, "#P\tframe\tpresents\tat\tinterval_us\tdropped")?;
     writeln!(
         w,
-        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend\tearly_start\tearly_code\tearly_end\tearly_calls"
+        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend\tearly_start\tearly_code\tearly_end\tearly_calls\tprobe_at\tprobe_ready\topen_ops\tblock_slot\tblock_first\tblock_ops\tsnapshot_ticks\treview_ticks\tretro_plan\tweight\ttarget\ttarget_slot\ttried_bits\twork_bits\tsafe_bits\tstrict_bits\tconflicts\tsetup_slots\teffect_slots\tkeep_slots\twrite_slots\tshared_slots\tcopy_slots\trun_slots"
     )?;
     w.flush()?;
     // Drain in bursts instead of waking a sleeping consumer for every submit.
@@ -376,6 +442,13 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
                 writeln!(w, "P\t{frame}\t{presents}\t{at}\t{interval_us}\t{dropped}")?;
             }
             Ok(Event::Submit(b)) => {
+                let (r, ticks) = if let Some(snapshot) = b.snapshot.as_ref() {
+                    let start = now();
+                    let result = snapshot.report(b.probe_ready, b.prefix);
+                    (result, now() - start)
+                } else {
+                    (retro::Report::default(), 0)
+                };
                 write!(w, "S")?;
                 for v in [
                     b.id,
@@ -417,6 +490,30 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
                     b.early_code,
                     b.early_end,
                     b.early_calls.into(),
+                    b.probe_at,
+                    b.probe_ready as u64,
+                    b.open_ops.into(),
+                    b.block_slot as u64,
+                    b.block_first.into(),
+                    b.block_ops.into(),
+                    b.snapshot_ticks,
+                    ticks,
+                    r.plan,
+                    r.total,
+                    r.target,
+                    r.reached,
+                    r.tried,
+                    r.useful,
+                    r.safe,
+                    r.strict,
+                    r.conflicts,
+                    r.setup,
+                    r.effect,
+                    r.keep,
+                    r.writes,
+                    r.shared,
+                    r.copies,
+                    r.run,
                 ] {
                     write!(w, "\t{v}")?;
                 }
@@ -448,8 +545,27 @@ mod tests {
         for (header, row) in [(2, 3), (1, 4)] {
             assert_eq!(lines[header].split('\t').count(), lines[row].split('\t').count());
         }
-        assert!(lines[3].starts_with("S\t8\t") && lines[3].ends_with("\t100\t0\t0\t0\t0"));
+        let fields: std::collections::HashMap<_, _> = lines[2].split('\t').zip(lines[3].split('\t')).collect();
+        assert_eq!((fields["id"], fields["end"], fields["retro_plan"]), ("8", "100", "0"));
         assert_eq!(lines[4], "P\t2\t3\t101\t33333\t0");
+    }
+
+    #[test]
+    fn probe_time_gates_include_open_slots_past_the_first_hole() {
+        let mut s = State::new();
+        s.batch = Batch { count: 16, start: 5, probe_at: 20, immediate: 16, queue: crate::queues::GRAPHICS, ..Batch::default() };
+        for i in 0..16 {
+            let at = match i { 1 => 20, 3 => 30, 7 => 25, _ => 10 };
+            s.push_ops(Some(Ready { at, tid: 2 }), 1 << i);
+        }
+        assert_eq!((s.batch.probe_ready, s.batch.open_ops), (3, 0x88));
+        assert!(s.batch.candidate(10));
+        assert!(!s.batch.candidate(11));
+        s.batch.immediate = 15;
+        assert!(!s.batch.candidate(10));
+        s.batch.immediate = 16;
+        s.batch.early_code = 1;
+        assert!(!s.batch.candidate(10));
     }
 
     #[test]

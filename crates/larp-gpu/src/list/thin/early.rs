@@ -8,7 +8,8 @@ use std::sync::OnceLock;
 #[derive(Clone, Copy, Default)]
 pub(super) struct Stream {
     indirect: u16,
-    opaque: bool,
+    pub(super) mask: u32,
+    first: u8,
     repeat: bool,
 }
 
@@ -16,19 +17,53 @@ impl Stream {
     // Operations are constants at the call sites. In particular no per-draw
     // environment lookup or scan of a worker's mutable stream.
     #[inline(always)]
-    pub(super) fn note(&mut self, op: u64) {
+    pub(super) fn note(&mut self, op: u64, args: &[u64]) {
         if op == Plain::EXECUTE_INDIRECT as u64 {
             self.indirect = self.indirect.saturating_add(1);
         } else if !known(op) {
-            self.opaque = true;
+            self.block(class(op, args));
         }
     }
 
+    fn block(&mut self, code: u8) {
+        if self.mask == 0 {
+            self.first = code;
+        }
+        self.mask |= 1 << (code - 1);
+    }
+
     pub(super) fn external(&mut self) {
-        self.opaque = true;
+        self.block(16);
     }
     pub(super) fn repeated(&mut self) {
         self.repeat = true;
+    }
+}
+
+// Stable, one-based class IDs for the trace. Every class still refuses
+// early submission, including unknown opcodes and out-of-stream work.
+fn class(op: u64, args: &[u64]) -> u8 {
+    use Plain::*;
+    match op {
+        v if v == WRITE32 as u64 => 1,
+        v if v == WRITE64 as u64 => match args.get(3) {
+            Some(1) => 3, // GPU timestamp
+            Some(2) => 4, // system timestamp
+            _ => 2,
+        },
+        v if v == WAIT_VALUE as u64 => 5,
+        v if v == WAIT_VALUE64 as u64 => 6,
+        v if v == SYNC_WAIT as u64 => 7,
+        v if v == BEGIN_QUERY as u64 => 8,
+        v if v == END_QUERY as u64 => 9,
+        v if v == RESOLVE_QUERIES as u64 => 10,
+        v if v == RESOLVE as u64 => 11,
+        v if v == COPY_BUFFER as u64 => 12,
+        v if v == COPY_MEMORY as u64 => 13,
+        v if v == COPY_RESOURCE as u64 => 14,
+        super::COPY_TEXTURE => 15,
+        v if v == COPY_RESOURCE_X as u64 => 17,
+        _ => 18,
     }
 }
 
@@ -134,7 +169,8 @@ fn check(queue: This, slots: &[SubmittedList], count: usize) -> Result<Sent, Ref
             if i == 0 {
                 return Err(Refusal::HeadBusy);
             }
-            if info.opaque {
+            if info.mask != 0 {
+                crate::submit_trace::opaque(i + 1, info.first, info.mask);
                 return Err(Refusal::Opaque);
             }
             continue;
@@ -159,9 +195,23 @@ mod tests {
         front.put(Plain::EXECUTE_INDIRECT as u64, &[]);
         front.put(Plain::SYNC_WAIT as u64, &[]);
         front.early.repeated();
-        assert!(front.early.opaque && front.early.repeat && front.early.indirect == 1);
+        assert!(front.early.mask != 0 && front.early.repeat && front.early.indirect == 1);
         front.begin(0, std::ptr::null());
-        assert!(!front.early.opaque && !front.early.repeat && front.early.indirect == 0);
+        assert!(front.early.mask == 0 && front.early.first == 0 && !front.early.repeat && front.early.indirect == 0);
+    }
+
+    #[test]
+    fn opaque_causes_accumulate_without_changing_the_first() {
+        let mut info = Stream::default();
+        for flag in [1, 0, 2] {
+            info.note(Plain::WRITE64 as u64, &[42, 0, 0, flag]);
+        }
+        info.note(Plain::WRITE32 as u64, &[]);
+        info.note(super::super::COPY_TEXTURE, &[]);
+        info.external();
+        info.note(u64::MAX, &[]);
+        assert_eq!(info.first, 3);
+        assert_eq!(info.mask, 15 | 1 << 14 | 1 << 15 | 1 << 17);
     }
 
     #[test]
@@ -174,9 +224,9 @@ mod tests {
             Plain::EXECUTE_INDIRECT as u64,
             super::super::CLOSE,
         ] {
-            info.note(op);
+            info.note(op, &[]);
         }
-        assert!(!info.opaque);
+        assert_eq!(info.mask, 0);
         assert_eq!(info.indirect, 1);
         for op in [
             Plain::COPY_BUFFER,
@@ -190,13 +240,13 @@ mod tests {
             Plain::WRITE64,
         ] {
             let mut denied = info;
-            denied.note(op as u64);
-            denied.note(super::super::CLOSE);
-            assert!(denied.opaque);
+            denied.note(op as u64, &[]);
+            denied.note(super::super::CLOSE, &[]);
+            assert_ne!(denied.mask, 0);
         }
         assert!(!known(u64::MAX));
         info.external();
-        assert!(info.opaque);
+        assert_ne!(info.mask, 0);
         info.repeated();
         assert!(info.repeat);
     }

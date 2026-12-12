@@ -166,7 +166,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.early.note(op);
+        self.early.note(op, args);
         self.record_phase();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -180,7 +180,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
-        self.early.note(op);
+        self.early.note(op, args);
         self.record_phase();
         let at = self.words.len();
         self.words.push(0);
@@ -546,7 +546,7 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
         _ => None,
     }).collect();
 
-    crate::submit_trace::finish_start(pending.len());
+    crate::submit_trace::finish_start(pending.len(), pending.len() == 1 && (16..=64).contains(&lists.len()) && early::enabled());
     let mut early = None;
     match pending.as_slice() {
         [] => (),
@@ -559,10 +559,10 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
 
     let made: Vec<_> = slots.into_iter().filter_map(|slot| match slot {
         SubmittedList::Direct(list) => {
-            crate::submit_trace::slot(None);
+            crate::submit_trace::slot(None, 0);
             Some(list)
         }
-        SubmittedList::Deferred(recording, _) => {
+        SubmittedList::Deferred(recording, info) => {
             let (back, ready) = {
                 let inner = held(&recording.inner);
                 (inner.back as This, inner.ready)
@@ -570,7 +570,7 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
             if back.is_null() {
                 return None;
             }
-            crate::submit_trace::slot(Some(ready));
+            crate::submit_trace::slot(Some(ready), info.mask);
             Some(back)
         }
     }).collect();

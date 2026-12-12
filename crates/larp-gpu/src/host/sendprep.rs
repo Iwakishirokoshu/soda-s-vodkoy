@@ -23,6 +23,7 @@ use crate::object::This;
 use std::sync::OnceLock;
 
 pub(crate) mod early;
+pub(crate) mod retro;
 
 #[derive(Clone, Copy)]
 struct Split {
@@ -191,8 +192,24 @@ fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to:
 
 /// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
 fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+    cut_issue(p, rest).is_none()
+}
+
+// The planner and the postmortem must apply the very same dependency rules.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum CutIssue {
+    ArbitraryWrite,
+    SharedUpload,
+    TitleOverwrite,
+    CrossRefresh,
+    WidenedRefresh,
+    LaterRead,
+}
+
+fn cut_issue(p: &Prefix, rest: &[Summary]) -> Option<CutIssue> {
     if rest.iter().any(|s| s.run) {
-        return false;
+        return Some(CutIssue::ArbitraryWrite);
     }
     if !p.non_carded_refreshes.is_empty()
         && rest
@@ -200,13 +217,13 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
             .flat_map(|s| s.non_carded_refreshes.iter())
             .any(|copy| p.non_carded_refreshes.contains(copy))
     {
-        return false;
+        return Some(CutIssue::SharedUpload);
     }
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
-        return false;
+        return Some(CutIssue::TitleOverwrite);
     }
     if p.written.is_empty() {
-        return true;
+        return None;
     }
     // Page-aligned per-shadow refresh envelopes across the suffix (`(copy, min, max, count)`),
     // matching `Batch::add`'s `[min(from), max(to)]` widening.
@@ -232,20 +249,20 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     }
     for &(copy, ea, eb, count) in &envelopes {
         if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
-            return false;
+            return Some(CutIssue::CrossRefresh);
         }
         if count > 1 && touches_same(&p.by_copy, copy, ea, eb) {
-            return false;
+            return Some(CutIssue::WidenedRefresh);
         }
     }
     for s in rest {
         for &(_, a, b, kind) in &s.reads {
             if kind != K_REFRESH && super::touches(&p.written, a, b) {
-                return false;
+                return Some(CutIssue::LaterRead);
             }
         }
     }
-    true
+    None
 }
 
 /// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
@@ -345,6 +362,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     let hosts = lists.iter().flat_map(|&l| crate::list::host_lists_of(l));
     if !reaches_min_weight(hosts, split.min_weight) {
         crate::submit_trace::planned(n, 1);
+        crate::submit_trace::review(|| retro::snapshot(lists, split, None));
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
         drop(submitted);
@@ -355,12 +373,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         let line = super::line();
         (line.written.clone(), line.by_copy.clone())
     };
-    let sums: Vec<Summary> = lists
+    let mut sums: Vec<Summary> = lists
         .iter()
         .map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy))))
         .collect();
     let bounds = plan_bounds(&sums, split);
     crate::submit_trace::planned(bounds[1], bounds.len() - 1);
+    crate::submit_trace::review(|| retro::snapshot(lists, split, Some(std::mem::take(&mut sums))));
     if bounds.len() > 2 {
         static FIRST_SPLIT: std::sync::Once = std::sync::Once::new();
         FIRST_SPLIT.call_once(|| tracing::info!(groups = bounds.len() - 1, title_lists = n, "adaptive sendprep selected split groups"));
