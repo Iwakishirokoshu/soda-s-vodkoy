@@ -9,7 +9,7 @@
 pub(crate) mod parallel_streamline;
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Devices::Display::{
     DISPLAYCONFIG_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_GET_ADAPTER_NAME, DISPLAYCONFIG_DEVICE_INFO_HEADER,
@@ -3976,7 +3976,7 @@ pub(crate) struct HostList {
     /// list's is `None` once given back: it holds nothing to run then.
     leases: Mutex<[Option<crate::allocators::Lease>; 3]>,
     /// The pipelines the list binds, for reports of slow submissions.
-    pipelines: Mutex<std::collections::BTreeSet<String>>,
+    pipelines: Mutex<Vec<Arc<str>>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -8277,7 +8277,7 @@ fn say_blocked_copy(list: &HostList, dst: usize, src: usize, len: usize, by_copy
         .filter(|&&(_, a, b)| a < src + len && src < b || a < dst + len && dst < b)
         .map(|&(o, a, b)| format!("{a:#x}..{b:#x} by {o:#x}"))
         .collect();
-    let pipelines: Vec<String> = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).iter().take(4).cloned().collect();
+    let pipelines: Vec<_> = list.pipeline_names().into_iter().take(4).collect();
     tracing::debug!(
         dst = format_args!("{dst:#x}"),
         src = format_args!("{src:#x}"),
@@ -13861,7 +13861,7 @@ impl Host {
                             let held = if timing_on() { &runs[i..=i] } else { &runs[..] };
                             tracing::warn!(lists = held.len(), submission = this_submission, "host submission: not finished after 5 s; its lists follow");
                             for (n, run) in held.iter().enumerate() {
-                                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                                let pipelines = run.pipeline_names();
                                 let notes = run.notes.lock().unwrap_or_else(|e| e.into_inner());
                                 tracing::warn!("  unfinished list {n}: {} commands, pipelines {pipelines:?}", notes.len());
                                 // (all of them: the one the card stopped in may be the
@@ -13937,7 +13937,7 @@ impl Host {
         SUBMISSION_US[1].fetch_add(gpu.as_micros() as u64, Ordering::Relaxed);
         #[cfg(feature = "diagnostics")]
         crate::copystat::card_waited(gpu.as_micros() as u64, || {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<_> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -13946,7 +13946,7 @@ impl Host {
         });
         // The host resets a device whose submission runs for about 2 s.
         if gpu > std::time::Duration::from_millis(250) {
-            let pipelines: std::collections::BTreeSet<String> = runs
+            let pipelines: std::collections::BTreeSet<_> = runs
                 .iter()
                 .flat_map(|l| l.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone())
                 .collect();
@@ -13957,7 +13957,7 @@ impl Host {
             // Flights sent ahead were settled before this submission was
             // sent: the card stood in one of these lists.
             for (n, run) in runs.iter().enumerate() {
-                let pipelines = run.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                let pipelines = run.pipeline_names();
                 tracing::error!("the submission at the removal, list {n} of {}: pipelines {pipelines:?}", runs.len());
             }
             fail(format_args!(
@@ -14144,7 +14144,7 @@ impl Host {
                     if done > 0 {
                         text.push_str(&in_flight(history, &markers, done as usize));
                     } else if let Some(r) = run {
-                        let pipelines = r.pipelines.lock().unwrap_or_else(|e| e.into_inner());
+                        let pipelines = r.pipeline_names();
                         text.push_str(&format!(", its pipelines {pipelines:?}"));
                     }
                 }
@@ -15180,12 +15180,16 @@ impl HostList {
             && self.named.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
-    /// Notes a pipeline the list binds.
-    pub(crate) fn used_pipeline(&self, name: &str) {
-        let mut pipelines = self.pipelines.lock().unwrap_or_else(|e| e.into_inner());
-        if !pipelines.contains(name) {
-            pipelines.insert(name.to_owned());
-        }
+    /// State::bind already filters repeated PSOs. Keep just a shared name
+    /// here, even when two distinct PSOs have the same diagnostic name.
+    pub(crate) fn used_pipeline(&self, name: &Arc<str>) {
+        self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).push(Arc::clone(name));
+    }
+
+    /// Keep diagnostic ordering and uniqueness off the recording path.
+    fn pipeline_names(&self) -> std::collections::BTreeSet<Arc<str>> {
+        let names = self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        names.into_iter().collect()
     }
 
     fn deferred(&self) -> std::sync::MutexGuard<'_, Deferred> {
@@ -16715,7 +16719,7 @@ fn say_flights(flights: &[&Flight], what: &str, noted: usize, error: bool) {
         let _ = (i, noted);
         for (k, &n) in f.order.iter().enumerate() {
             let Some(list) = f.lists.get(n).map(crate::list::Detached::host) else { continue };
-            let pipelines = list.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clone();
+            let pipelines = list.pipeline_names();
             #[cfg(feature = "diagnostics")]
             let notes = list.notes.lock().unwrap_or_else(|e| e.into_inner());
             #[cfg(feature = "diagnostics")]
@@ -22502,6 +22506,28 @@ pub(crate) mod pix_test_support {
             barrier_marks: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    #[test]
+    fn pipeline_names_share_storage_and_only_sort_for_reporting() {
+        let (list, log) = mock_host_list();
+        let name: Arc<str> = Arc::from("z");
+        list.used_pipeline(&name);
+        list.used_pipeline(&Arc::from("a"));
+        list.used_pipeline(&Arc::from("z"));
+        let capacity = {
+            let names = list.pipelines.lock().unwrap();
+            assert!(Arc::ptr_eq(&name, &names[0]));
+            names.capacity()
+        };
+        let report = list.pipeline_names();
+        list.clear();
+        assert_eq!(list.pipelines.lock().unwrap().capacity(), capacity);
+        assert!(list.pipeline_names().is_empty());
+        list.used_pipeline(&Arc::from("next"));
+        assert_eq!(format!("{report:?}"), r#"{"a", "z"}"#);
+        assert_eq!(format!("{:?}", list.pipeline_names()), r#"{"next"}"#);
+        log.assert_no_failures();
     }
 
     #[test]
