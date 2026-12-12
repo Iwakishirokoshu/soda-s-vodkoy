@@ -16893,6 +16893,22 @@ pub(crate) fn read_title(src: *const u8, dst: &mut [u8]) -> bool {
     read(src, dst.as_mut_ptr(), dst.len())
 }
 
+/// Like `read_title`, but initialize a new mirror directly. A failed
+/// in-place copy may have written a prefix. Only expose a complete snapshot.
+pub(crate) fn read_title_snapshot(src: *const u8, len: usize) -> Option<Vec<u8>> {
+    #[cfg(feature = "diagnostics")]
+    crate::regions::read_any(src as usize, len);
+    let mut bytes = Vec::<u8>::with_capacity(len);
+    let dst = bytes.as_mut_ptr();
+    if !crate::safecopy::read(src, dst, len) && read_kernel_count(src, dst, len) != Some(len) {
+        return None;
+    }
+    // SAFETY: capacity is at least len. Either the entire in-place copy
+    // completed or the kernel confirmed that it wrote exactly len bytes.
+    unsafe { bytes.set_len(len) };
+    Some(bytes)
+}
+
 /// Copies `len` bytes from `src` to `dst` unless a source page is not
 /// readable.
 fn read(src: *const u8, dst: *mut u8, len: usize) -> bool {
@@ -16915,16 +16931,21 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
 }
 
 fn read_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    read_kernel_count(src, dst, len).is_some()
+}
+
+fn read_kernel_count(src: *const u8, dst: *mut u8, len: usize) -> Option<usize> {
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;
     // SAFETY: the destination is mapped writable memory of `len` bytes; the
     // kernel checks the source.
     // (timed with `crate::vmcalls` in diagnostics builds)
-    crate::vmcalls::timed(
+    let ok = crate::vmcalls::timed(
         || unsafe { ReadProcessMemory(GetCurrentProcess(), src.cast(), dst.cast(), len, &mut done) },
         |_| crate::vmcalls::Vm::Read,
-    ) != 0
+    );
+    (ok != 0).then_some(done)
 }
 
 #[link(name = "ntdll", kind = "raw-dylib")]

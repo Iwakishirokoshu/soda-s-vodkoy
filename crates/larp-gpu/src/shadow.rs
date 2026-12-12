@@ -4283,10 +4283,6 @@ fn try_reserve_mirror_in(counter: &AtomicU64, budget: u64, bytes: u64) -> bool {
         .is_ok()
 }
 
-fn try_reserve_bufobj_mirror_bytes(bytes: u64) -> bool {
-    try_reserve_mirror_in(&BUFOBJ_MIRROR_BYTES, BUFOBJ_MIRROR_BUDGET, bytes)
-}
-
 fn release_bufobj_mirror_bytes(bytes: u64) {
     BUFOBJ_MIRROR_BYTES.fetch_sub(bytes, Ordering::Relaxed);
 }
@@ -4473,6 +4469,33 @@ fn bufobj_scratch_bytes(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
     &mut scratch[..len]
 }
 
+/// Staging is already available for the full upload. On a budget miss,
+/// keep using scratch without retaining a mirror. A failed snapshot must
+/// neither become the next diff base nor trigger a second title read.
+fn seed_bufobj_mirror<'a>(
+    mirror: &'a mut Option<Vec<u8>>,
+    scratch: &'a mut Vec<u8>,
+    src: *const u8,
+    len: usize,
+    used: &AtomicU64,
+) -> &'a [u8] {
+    debug_assert!(mirror.is_none());
+    if try_reserve_mirror_in(used, BUFOBJ_MIRROR_BUDGET, len as u64) {
+        if let Some(bytes) = crate::host::read_title_snapshot(src, len) {
+            return mirror.insert(bytes);
+        }
+        used.fetch_sub(len as u64, Ordering::Relaxed);
+        let cur = bufobj_scratch_bytes(scratch, len);
+        cur.fill(0);
+        return cur;
+    }
+    let cur = bufobj_scratch_bytes(scratch, len);
+    if !crate::host::read_title(src, cur) {
+        cur.fill(0);
+    }
+    cur
+}
+
 /// Incremental upload for a GPU-read-only `bufobj` shadow on `Upload::Written`.
 ///
 /// The first `Upload::Written` after `Upload::First` uploads the full buffer
@@ -4492,45 +4515,35 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome = DIFF_SCRATCH.with(|cell| {
+        let outcome: Result<bool, crate::staging::Want> = DIFF_SCRATCH.with(|cell| {
             let (scratch, spans) = &mut *cell.borrow_mut();
-            let cur = bufobj_scratch_bytes(scratch, len);
-            let readable = crate::host::read_title(shadow.start as *const u8, cur);
+            let src = shadow.start as *const u8;
             let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
-            if !readable {
-                if let Some(old) = mirror.take() {
-                    release_bufobj_mirror_bytes(old.len() as u64);
-                }
-                cur.fill(0);
-                spans.clear();
-                spans.push((0, len));
-            } else if let Some(prev) = mirror.as_deref()
-                && prev.len() == len
-            {
-                bufobj_dirty_spans(prev, cur, spans);
-                if spans.is_empty() {
-                    crate::bufobj::sent_partial(object, cur, 0);
-                    if scratch.capacity() > (1 << 20) && len.saturating_mul(4) < scratch.capacity() {
-                        scratch.clear();
-                        scratch.shrink_to_fit();
+            let (piece, cur, dirty_len) = if let Some(prev) = mirror.as_deref().filter(|p| p.len() == len) {
+                let cur = bufobj_scratch_bytes(scratch, len);
+                if crate::host::read_title(src, cur) {
+                    bufobj_dirty_spans(prev, cur, spans);
+                    if spans.is_empty() {
+                        crate::bufobj::sent_partial(object, cur, 0);
+                        if scratch.capacity() > (1 << 20) && len.saturating_mul(4) < scratch.capacity() {
+                            scratch.clear();
+                            scratch.shrink_to_fit();
+                        }
+                        return Ok(false);
                     }
-                    return Ok(false);
+                } else {
+                    *mirror = None;
+                    release_bufobj_mirror_bytes(len as u64);
+                    cur.fill(0);
+                    spans.clear();
+                    spans.push((0, len));
                 }
-            } else {
-                spans.clear();
-                spans.push((0, len));
-            }
-            let dirty_len: usize = spans.iter().map(|&(a, b)| b - a).sum();
-            let piece = match sends.staging.cut_from(dirty_len as u64, &mut made) {
-                Ok(piece) => piece,
-                Err(want) => return Err(want),
-            };
-            let crate::staging::Piece { buffer: upload, offset, data, arena } = piece;
-            // SAFETY: `data` points to mapped upload memory of at least `dirty_len` bytes.
-            let into = unsafe { std::slice::from_raw_parts_mut(data, dirty_len) };
-            let mut cursor = 0usize;
-            if readable {
-                if let Some(prev) = mirror.as_deref_mut().filter(|p| p.len() == len) {
+                let dirty_len: usize = spans.iter().map(|&(a, b)| b - a).sum();
+                let piece = sends.staging.cut_from(dirty_len as u64, &mut made)?;
+                // SAFETY: the mapped piece holds at least dirty_len bytes.
+                let into = unsafe { std::slice::from_raw_parts_mut(piece.data, dirty_len) };
+                if let Some(prev) = mirror.as_deref_mut() {
+                    let mut cursor = 0usize;
                     for &(a, b) in spans.iter() {
                         let n = b - a;
                         prev[a..b].copy_from_slice(&cur[a..b]);
@@ -4538,17 +4551,24 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                         cursor += n;
                     }
                 } else {
-                    into.copy_from_slice(cur);
-                    if let Some(old) = mirror.take() {
-                        release_bufobj_mirror_bytes(old.len() as u64);
-                    }
-                    if try_reserve_bufobj_mirror_bytes(len as u64) {
-                        *mirror = Some(cur.to_vec());
-                    }
+                    into.fill(0);
                 }
+                (piece, &*cur, dirty_len)
             } else {
-                into.fill(0);
-            }
+                // A retry drops both locks. Recheck the mirror on re-entry
+                // and never carry a reservation or a snapshot across it.
+                let piece = sends.staging.cut_from(shadow.len, &mut made)?;
+                if let Some(old) = mirror.take() {
+                    release_bufobj_mirror_bytes(old.len() as u64);
+                }
+                let cur = seed_bufobj_mirror(&mut mirror, scratch, src, len, &BUFOBJ_MIRROR_BYTES);
+                // SAFETY: the mapped piece holds len bytes, separate from CPU memory.
+                unsafe { std::ptr::copy_nonoverlapping(cur.as_ptr(), piece.data, len) };
+                spans.clear();
+                spans.push((0, len));
+                (piece, cur, len)
+            };
+            let crate::staging::Piece { buffer: upload, offset, arena, .. } = piece;
             let owned_spans = if spans.len() == 1 {
                 OwnedSpans::Single { at: spans[0].0 as u64, offset, len: dirty_len as u64 }
             } else {
@@ -6095,6 +6115,65 @@ mod grid_start_tests {
 mod bufobj_diff_tests {
     use super::{BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, bufobj_dirty_spans, try_reserve_mirror_in};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn new_mirror_is_the_upload_snapshot_and_diff_base() {
+        let mut src = vec![0x31u8; 1027];
+        let len = src.len();
+        let used = AtomicU64::new(super::BUFOBJ_MIRROR_BUDGET - len as u64);
+        let mut mirror = None;
+        let mut scratch = vec![0x55; 32];
+        let cur = super::seed_bufobj_mirror(&mut mirror, &mut scratch, src.as_ptr(), len, &used);
+        assert_eq!(cur, src);
+        let ptr = cur.as_ptr();
+        let prev = mirror.as_deref().unwrap();
+        assert_eq!(ptr, prev.as_ptr());
+        assert_eq!(scratch, [0x55; 32]);
+        assert_eq!(used.load(Ordering::Relaxed), super::BUFOBJ_MIRROR_BUDGET);
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(prev, &src, &mut spans);
+        assert!(spans.is_empty());
+        src[1026] ^= 1;
+        bufobj_dirty_spans(prev, &src, &mut spans);
+        assert_eq!(spans, [(1024, 1027)]);
+    }
+
+    #[test]
+    fn mirror_budget_miss_uses_scratch_without_retaining_a_copy() {
+        let used = AtomicU64::new(super::BUFOBJ_MIRROR_BUDGET);
+        let mut mirror = None;
+        let mut scratch = vec![0x55; 1024];
+        let src = [0x32u8; 513];
+        let cur = super::seed_bufobj_mirror(&mut mirror, &mut scratch, src.as_ptr(), src.len(), &used);
+        assert_eq!(cur, src);
+        assert_eq!(&scratch[src.len()..], &[0x55; 511]);
+        let cur = super::seed_bufobj_mirror(&mut mirror, &mut scratch, std::ptr::null(), 513, &used);
+        assert_eq!(cur, [0; 513]);
+        assert!(mirror.is_none());
+        assert_eq!(used.load(Ordering::Relaxed), super::BUFOBJ_MIRROR_BUDGET);
+    }
+
+    #[test]
+    fn unreadable_mirror_tail_releases_reservation_and_zeroes_whole_upload() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        // SAFETY: reserve two pages, commit only the first and pass the
+        // crossing range exclusively to the fault-tolerant title reader.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE, PAGE_READWRITE) };
+        assert!(!base.is_null());
+        assert_eq!(unsafe { VirtualAlloc(base, 4096, MEM_COMMIT, PAGE_READWRITE) }, base);
+        let src = unsafe { base.cast::<u8>().add(3840) };
+        unsafe { src.write_bytes(0x44, 256) };
+        let used = AtomicU64::new(73);
+        let mut mirror = None;
+        let mut scratch = vec![0x55; 512];
+        let cur = super::seed_bufobj_mirror(&mut mirror, &mut scratch, src, 512, &used);
+        assert_ne!(unsafe { VirtualFree(base, 0, MEM_RELEASE) }, 0);
+        assert_eq!(cur, [0; 512]);
+        assert!(mirror.is_none());
+        assert_eq!(used.load(Ordering::Relaxed), 73);
+    }
 
     #[test]
     fn shorter_upload_exposes_only_its_prefix_and_preserves_initialized_tail() {
