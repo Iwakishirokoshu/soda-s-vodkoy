@@ -27,6 +27,8 @@ use crate::list::DriverCall;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod watch;
+
 /// A root argument as the title set it.
 #[derive(Debug, Clone, Default)]
 enum Root {
@@ -5262,36 +5264,8 @@ impl State {
         trace.watches = picks.by_watch.len();
         trace.before = picks.spans.spans.len();
         let mut slots = host.buffer_changes();
-        let mut why = [0u64; 5];
-        let all = match (picks.passes, changes, entries) {
-            (1.., Some(changes), Some(entries)) => {
-                let written = slots.len();
-                for entry in entries {
-                    slots.extend(picks.by_entry.range((entry, 0)..=(entry, u32::MAX)).map(|&(_, slot)| slot));
-                }
-                let released = slots.len();
-                if !changes.is_empty() {
-                    let changes = joined(changes);
-                    trace.joined = changes.len();
-                    trace.scan = stamp();
-                    for (watch, at) in &picks.by_watch {
-                        if meets(&changes, *watch) {
-                            slots.extend(at.iter().copied());
-                        }
-                    }
-                    trace.scanned = stamp();
-                }
-                why[0] = written as u64;
-                why[1] = (released - written) as u64;
-                why[2] = (slots.len() - released) as u64;
-                false
-            }
-            _ => {
-                slots.extend(host.buffer_slots());
-                slots.extend(picks.slots.keys().copied());
-                true
-            }
-        };
+        let (all, mut why) =
+            picks.select_slots(&mut slots, changes, entries, || host.buffer_slots(), &mut trace);
         slots.sort_unstable();
         slots.dedup();
         if all {
