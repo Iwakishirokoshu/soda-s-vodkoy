@@ -1133,6 +1133,18 @@ impl<T: Send, S: Send + Sync, F: Fn(&S, T) + Send + Sync> BatchRunner for TypedB
 struct Workers {
     jobs: Mutex<Vec<WideBatch>>,
     more: std::sync::Condvar,
+    helpers: usize,
+    wake_all: bool,
+}
+
+// The submitting thread also drains work. Limit notifications only, never
+// the number of items an already awake worker can claim from the shared batch.
+fn wide_wakes(items: usize, helpers: usize, wake_all: bool) -> usize {
+    if wake_all {
+        helpers
+    } else {
+        items.saturating_sub(1).min(helpers)
+    }
 }
 
 /// The jobs of one call of [`wide`] not yet taken: the call's number and
@@ -1172,10 +1184,13 @@ fn workers() -> &'static Workers {
     let workers = WORKERS.get_or_init(|| Workers {
         jobs: Mutex::new(Vec::new()),
         more: std::sync::Condvar::new(),
+        helpers: std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6),
+        // #1821 trial: retain the old wake policy for comparison on the same EXE.
+        wake_all: larp_core::switch::on("LARP_WIDE_WAKE_ALL"),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        tracing::info!(target: "larp_gpu::host", helpers = workers.helpers, wake_all = workers.wake_all, "shadow: wide batch wake policy");
+        for i in 0..workers.helpers {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::set_thread_priority(1);
                 crate::host::frame_thread();
@@ -1222,6 +1237,7 @@ where
     let behind = WIDE_BEHIND.with(|b| b.get());
     let started = std::time::Instant::now();
     let workers = workers();
+    let wake = wide_wakes(items.len(), workers.helpers, workers.wake_all);
     let batch = Arc::new(TypedBatch::new(items, state, f));
     {
         let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1231,7 +1247,13 @@ where
             work: Arc::clone(&batch) as Arc<dyn BatchRunner>,
         });
     }
-    workers.more.notify_all();
+    if wake == workers.helpers {
+        workers.more.notify_all();
+    } else {
+        for _ in 0..wake {
+            workers.more.notify_one();
+        }
+    }
     loop {
         let pick = {
             let mut queue = workers.jobs.lock().unwrap_or_else(|e| e.into_inner());
@@ -6705,6 +6727,18 @@ mod retire_tests {
     }
 
     #[test]
+    fn wide_wakes_discount_the_caller_and_keep_the_full_pool_for_large_batches() {
+        for helpers in 2..=6 {
+            for items in 2..=helpers {
+                assert_eq!(super::wide_wakes(items, helpers, false), items - 1);
+                assert_eq!(super::wide_wakes(items, helpers, true), helpers);
+            }
+            assert_eq!(super::wide_wakes(helpers + 1, helpers, false), helpers);
+            assert_eq!(super::wide_wakes(128, helpers, false), helpers);
+        }
+    }
+
+    #[test]
     fn wide_for_each_with_runs_every_item_once_across_concurrent_batches() {
         use std::sync::atomic::AtomicU64;
         use super::wide_for_each_with;
@@ -6722,11 +6756,12 @@ mod retire_tests {
             assert_eq!(total, expected);
         }
 
-        // Concurrent multi-item batches from 4 caller threads simultaneously.
-        let handles: Vec<_> = (0..4)
-            .map(|round| {
+        // Mix short batches with the four large batches on the same pool.
+        let handles: Vec<_> = [2usize, 128, 3, 128, 6, 128, 7, 128]
+            .into_iter()
+            .enumerate()
+            .map(|(round, count)| {
                 std::thread::spawn(move || {
-                    let count = 128usize;
                     let items: Vec<usize> = (0..count).collect();
                     let seen: Vec<AtomicU64> = (0..count).map(|_| AtomicU64::new(0)).collect();
                     let total = wide_for_each_with(
