@@ -271,7 +271,7 @@ pub(crate) struct Host {
     tiles_fence: ID3D12Fence,
     tiles_sent: std::sync::atomic::AtomicU64,
     tiles_waited: std::sync::atomic::AtomicU64,
-    /// Dedicated `COMPUTE` queue and fence for `heap_scatter_send` dispatches.
+    /// Dedicated `COMPUTE` queue and fence for disjoint heap scatter dispatches.
     /// Running scatter off `queues[GRAPHICS]` lets `copy_queue` and `scatter_queue`
     /// overlap 15РІР‚вЂњ25 ms ahead of 3D rendering instead of ping-ponging `GRAPHICS`
     /// and `copy_queue` across every submission.
@@ -796,6 +796,7 @@ impl Spans {
 }
 
 mod copy_stream;
+mod scatter_pack;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -5115,7 +5116,7 @@ void main(uint3 gid : SV_GroupID, uint gtid : SV_GroupIndex) {
 "#;
 
 #[repr(C)]
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ScatterEntry {
     src_off: u32,
     dst_off: u32,
@@ -5214,21 +5215,46 @@ const SCATTER_MAX_BYTES: u64 = 4096;
 const MIN_SCATTER_COPIES: usize = 64;
 
 /// Moves independent small heap copies out of the DMA batch, preserving the
-/// order on each queue. The size filter is an upper bound: overlap checks
-/// can only remove candidates.
+/// order on each queue. Every nonempty selected range must be disjoint from
+/// ALL other heap destinations. The scatter packer relies on this invariant.
 fn split_heap_scatter<T>(
     copies: &mut Vec<T>,
     heap_start: usize,
     range: impl Fn(&T) -> (u64, u64),
 ) -> Vec<T> {
     let heap = &copies[heap_start..];
-    if heap.len() < MIN_SCATTER_COPIES
-        || heap.iter().filter(|copy| range(copy).1 <= SCATTER_MAX_BYTES).take(MIN_SCATTER_COPIES).count()
-            < MIN_SCATTER_COPIES
-    {
+    if heap.len() < MIN_SCATTER_COPIES {
         return Vec::new();
     }
 
+    // Test the final queue after trimming. Earlier cuts and other writers
+    // can break the order of the coalesced snapshot blocks.
+    let mut end = 0;
+    let mut small = 0;
+    let mut ordered = true;
+    for copy in heap {
+        let (at, len) = range(copy);
+        small += usize::from(len <= SCATTER_MAX_BYTES);
+        if ordered {
+            let (next, overflow) = at.overflowing_add(len);
+            ordered = at >= end && len != 0 && !overflow;
+            end = next;
+        }
+        if !ordered && small >= MIN_SCATTER_COPIES {
+            break;
+        }
+    }
+    if small < MIN_SCATTER_COPIES {
+        return Vec::new();
+    }
+    if ordered {
+        if small == heap.len() {
+            return if heap_start == 0 { std::mem::take(copies) } else { copies.split_off(heap_start) };
+        }
+        let mut scatter = Vec::with_capacity(small);
+        scatter.extend(copies.extract_if(heap_start.., |c| range(c).1 <= SCATTER_MAX_BYTES));
+        return scatter;
+    }
     let ranges: Vec<_> = heap.iter().map(range).collect();
     let mask = partition_scatter_copies(&ranges);
     let scatter_count = mask.iter().filter(|&&scatter| scatter).count();
@@ -5243,7 +5269,7 @@ fn split_heap_scatter<T>(
 
 /// Splits fed-heap `(dst_at, len)` ranges into a scatter mask: `true` only for
 /// copies with `len <= SCATTER_MAX_BYTES` whose destination range does not
-/// overlap any large (`> SCATTER_MAX_BYTES`) copy in the same submission.
+/// overlap any other heap copy in the same submission, including small ones.
 fn partition_scatter_copies(ranges: &[(u64, u64)]) -> Vec<bool> {
     // Route every copy larger than `SCATTER_MAX_BYTES` and every copy that
     // overlaps *any* other copy in the batch to `copy_queue` in O(N log N):
@@ -9970,7 +9996,7 @@ impl Host {
                 scatter_refs,
                 |batch| self.copy_send_refs(number, batch),
                 || self.signal_copies(),
-                |batch| self.heap_scatter_send(number, batch),
+                |batch| self.send_disjoint_heap_scatter(batch),
             );
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
@@ -10265,86 +10291,42 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
-    /// Dispatches a GPU scatter shader on the dedicated compute queue for
-    /// 4-byte-aligned `CopyClass::Heap` copies into the single fed-heap card
-    /// buffer, replacing thousands of D3D12 `CopyBufferRegion` CPU calls with
-    /// a handful of `Dispatch` calls. Returns `false` to fall back to
-    /// [`Host::copy_send_refs`] on the copy queue.
-    fn heap_scatter_send(&self, _number: u64, copies: &[CopyRef<'_>]) -> bool {
+    /// Only called with the independent heap subset from `split_heap_scatter`.
+    /// The destinations are disjoint, so copy_runs would retain exactly one
+    /// run in input order. The DMA fallback still uses the general planner.
+    fn send_disjoint_heap_scatter(&self, copies: &[CopyRef<'_>]) -> bool {
         use windows::core::Interface;
-        if copies.len() < MIN_SCATTER_COPIES {
+        if copies.len() < MIN_SCATTER_COPIES || checked_scatter_range(0, copies.len()).is_none() {
             return false;
         }
         let dst = copies[0].to;
-        let dst_raw = dst.as_raw() as usize;
+        let dst_raw = dst.as_raw();
+        let first_source = copies[0].from.as_raw();
+        let mut single_source = true;
+        let mut total_bytes = 0u64;
         for c in copies {
-            if !is_scatter_copy_eligible(
-                matches!(c.class, CopyClass::Heap),
-                c.to.as_raw() as usize == dst_raw,
-                c.at,
-                c.offset,
-                c.len,
-            ) {
+            if c.len > SCATTER_MAX_BYTES
+                || !is_scatter_copy_eligible(
+                    matches!(c.class, CopyClass::Heap),
+                    c.to.as_raw() == dst_raw,
+                    c.at,
+                    c.offset,
+                    c.len,
+                )
+            {
                 return false;
             }
+            single_source &= c.from.as_raw() == first_source;
+            total_bytes += c.len;
         }
         let Some(scatter) = HEAP_SCATTER.get_or_init(|| HeapScatter::init(self)).as_ref() else {
             return false;
         };
         let _zone = larp_tracy::zone!("heap_scatter_send");
         let t0 = std::time::Instant::now();
-        let runs = copy_runs(copies);
-        let t1 = std::time::Instant::now();
-
-        const MAX_CHUNK_BYTES: u64 = 16 * 1024;
-        let mut all_entries: Vec<ScatterEntry> = Vec::with_capacity(copies.len());
-        let mut batches: Vec<(bool, u64, u32, u32)> = Vec::new();
-        let mut total_bytes: u64 = 0;
-        let mut sent_copies: usize = 0;
-
-        for (run_idx, run) in runs.iter().enumerate() {
-            let mut groups: Vec<(usize, u64, Vec<usize>)> = Vec::new();
-            for &i in run {
-                let c = &copies[i];
-                let raw = c.from.as_raw() as usize;
-                if let Some(g) = groups.iter_mut().find(|g| g.0 == raw) {
-                    g.2.push(i);
-                } else {
-                    // SAFETY: live upload buffer kept until submission `number` finishes.
-                    let gpu_va = unsafe { c.from.GetGPUVirtualAddress() };
-                    groups.push((raw, gpu_va, vec![i]));
-                }
-                sent_copies += 1;
-                total_bytes += c.len;
-            }
-            for (g_idx, (_, src_gpu_va, idxs)) in groups.into_iter().enumerate() {
-                let start_idx = all_entries.len();
-                for i in idxs {
-                    let c = &copies[i];
-                    let mut off = 0u64;
-                    while off < c.len {
-                        let chunk = (c.len - off).min(MAX_CHUNK_BYTES);
-                        all_entries.push(ScatterEntry {
-                            src_off: (c.offset + off) as u32,
-                            dst_off: (c.at + off) as u32,
-                            len_dw: (chunk >> 2) as u32,
-                            _pad: 0,
-                        });
-                        off += chunk;
-                    }
-                }
-                let Some((start, count)) = checked_scatter_range(start_idx, all_entries.len()) else {
-                    return false;
-                };
-                if count > 0 {
-                    batches.push((run_idx > 0 && g_idx == 0, src_gpu_va, start, count));
-                }
-            }
-        }
-        if all_entries.is_empty() {
-            return true;
-        }
-        let need_bytes = (all_entries.len() * std::mem::size_of::<ScatterEntry>()) as u64;
+        // Each copy fits in a single entry. The range check above bounds
+        // the shader's byte offsets for the entire table.
+        let need_bytes = (copies.len() * std::mem::size_of::<ScatterEntry>()) as u64;
         // Acquire both the upload buffer and compute command list before
         // committing any fence lease. If `acquire_cmd` fails, `buf` is rolled
         // back with `until = 0` so it is never stranded behind an unsignaled
@@ -10357,15 +10339,22 @@ impl Host {
             return false;
         };
         let entries_gpu_va = buf.gpu_va;
-        let entries_ptr = buf.data as *mut u8;
-        // SAFETY: `entries_ptr` is mapped upload memory of at least `need_bytes` bytes.
-        unsafe {
-            std::ptr::copy_nonoverlapping(
-                all_entries.as_ptr().cast::<u8>(),
-                entries_ptr,
-                need_bytes as usize,
-            );
-        }
+        // SAFETY: the pool leases this mapped, aligned upload buffer exclusively
+        // until scatter_val completes. The shader cannot see it before Execute.
+        // Write each slot in order without ever reading write-combined memory.
+        let entries = unsafe {
+            std::slice::from_raw_parts_mut(buf.data as *mut std::mem::MaybeUninit<ScatterEntry>, copies.len())
+        };
+        let packed = scatter_pack::pack(
+            copies,
+            single_source,
+            entries,
+            |c| c.from.as_raw() as usize,
+            // SAFETY: each upload source stays live through the submission.
+            |c| unsafe { c.from.GetGPUVirtualAddress() },
+            |c| scatter_pack::entry(c.offset, c.at, c.len),
+        );
+        let batches = packed.as_slice();
         let t2 = std::time::Instant::now();
         let list = &cmd.list;
         // SAFETY: live fed-heap card buffer.
@@ -10381,7 +10370,7 @@ impl Host {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
                 let tr0 = std::time::Instant::now();
                 dispatches = emit_scatter_sequence(
-                    &batches,
+                    batches,
                     || {
                         list.ResourceBarrier(&[transition(
                             dst,
@@ -10431,23 +10420,21 @@ impl Host {
         };
         scatter.release_buf(self, buf, scatter_val);
         scatter.release_cmd(self, cmd, scatter_val);
-        COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(sent_copies as u64, Ordering::Relaxed);
+        COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(copies.len() as u64, Ordering::Relaxed);
         COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
         let total_ms = t0.elapsed().as_secs_f64() * 1000.0;
         if total_ms >= 5.0 {
-            let runs_ms = t1.duration_since(t0).as_secs_f64() * 1000.0;
-            let pack_ms = t2.duration_since(t1).as_secs_f64() * 1000.0;
+            let pack_ms = t2.duration_since(t0).as_secs_f64() * 1000.0;
             tracing::info!(
                 total_ms = format_args!("{total_ms:.1}"),
-                runs_ms = format_args!("{runs_ms:.1}"),
                 pack_ms = format_args!("{pack_ms:.1}"),
                 record_ms = format_args!("{:.1}", record_us as f64 / 1000.0),
                 exec_ms = format_args!("{:.1}", exec_us as f64 / 1000.0),
                 in_copies = copies.len(),
-                sent_copies,
-                entries = all_entries.len(),
+                sent_copies = copies.len(),
+                entries = copies.len(),
                 dispatches,
-                runs = runs.len(),
+                sources = batches.len(),
                 "heap_scatter breakdown (>=5ms)"
             );
         }
