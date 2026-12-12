@@ -2166,8 +2166,8 @@ struct Picks {
     /// The slots of each watched range.
     by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
     /// Per host copy that slots' views read (by the copy's address): what
-    /// they read of it ([`Span`]), with a cached flattened slice rebuilt only
-    /// when `take`/`put` mutates `spans`.
+    /// they read of it ([`Span`]). The flattened slice depends only on the
+    /// live copies and each copy's outer bounds, not on the number of views.
     spans: SpanSet<crate::shadow::Shadow>,
     /// The slots whose view reads a copy.
     views: u32,
@@ -2180,6 +2180,10 @@ struct Span<T> {
     shadow: std::sync::Arc<T>,
     from: std::collections::BTreeMap<u64, u32>,
     to: std::collections::BTreeMap<u64, u32>,
+    // Keep the extrema current even between snapshots. A rebuild then
+    // reads only the map entries, without walking two trees per copy.
+    min_from: u64,
+    max_to: u64,
 }
 
 type SpanSnapshot<T> = std::sync::Arc<[(std::sync::Arc<T>, u64, u64)]>;
@@ -2197,41 +2201,68 @@ impl<T> Default for SpanSet<T> {
 
 impl<T> SpanSet<T> {
     fn add(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) {
-        let span = self.spans.entry(std::sync::Arc::as_ptr(shadow) as usize).or_insert_with(|| Span {
-            shadow: shadow.clone(),
-            from: Default::default(),
-            to: Default::default(),
+        let key = std::sync::Arc::as_ptr(shadow) as usize;
+        let span = self.spans.entry(key).or_insert_with(|| {
+            self.flat = None;
+            Span {
+                shadow: shadow.clone(),
+                from: Default::default(),
+                to: Default::default(),
+                min_from: from,
+                max_to: to,
+            }
         });
         *span.from.entry(from).or_default() += 1;
         *span.to.entry(to).or_default() += 1;
-        self.flat = None;
+        if from < span.min_from || to > span.max_to {
+            span.min_from = span.min_from.min(from);
+            span.max_to = span.max_to.max(to);
+            self.flat = None;
+        }
     }
 
     fn remove(&mut self, shadow: &std::sync::Arc<T>, from: u64, to: u64) -> bool {
+        // Picks::take removes the same pair that Picks::put added. Only
+        // the last view at an endpoint can move an outer bound.
+        fn remove_endpoint(ends: &mut std::collections::BTreeMap<u64, u32>, at: u64) -> bool {
+            let std::collections::btree_map::Entry::Occupied(mut entry) = ends.entry(at) else {
+                return false;
+            };
+            if *entry.get() == 1 {
+                entry.remove();
+                true
+            } else {
+                *entry.get_mut() -= 1;
+                false
+            }
+        }
+
         let key = std::sync::Arc::as_ptr(shadow) as usize;
         let Some(span) = self.spans.get_mut(&key) else {
             return false;
         };
-        for (ends, at) in [(&mut span.from, from), (&mut span.to, to)] {
-            if let Some(n) = ends.get_mut(&at) {
-                *n -= 1;
-                if *n == 0 {
-                    ends.remove(&at);
-                }
+        let lost_min = remove_endpoint(&mut span.from, from) && from == span.min_from;
+        let lost_max = remove_endpoint(&mut span.to, to) && to == span.max_to;
+        if span.from.is_empty() {
+            // Release our snapshot now, even if a subsequent put restores
+            // the same range. Active recorders own their own Arc.
+            self.flat = None;
+            self.spans.remove(&key);
+        } else if lost_min || lost_max {
+            self.flat = None;
+            if lost_min {
+                span.min_from = *span.from.first_key_value().unwrap().0;
+            }
+            if lost_max {
+                span.max_to = *span.to.last_key_value().unwrap().0;
             }
         }
-        if span.from.is_empty() {
-            self.spans.remove(&key);
-        }
-        self.flat = None;
         true
     }
 
     fn snapshot(&mut self) -> &SpanSnapshot<T> {
         self.flat.get_or_insert_with(|| {
-            self.spans.values().filter_map(|s| {
-                Some((s.shadow.clone(), *s.from.keys().next()?, *s.to.keys().next_back()?))
-            }).collect()
+            self.spans.values().map(|s| (s.shadow.clone(), s.min_from, s.max_to)).collect()
         })
     }
 
@@ -10949,6 +10980,101 @@ mod span_set_tests {
     use std::sync::Arc;
 
     #[test]
+    fn duplicate_extrema_and_interior_changes_share_the_snapshot() {
+        let a = Arc::new(1u64);
+        let mut set = SpanSet::default();
+        set.add(&a, 0, 100);
+        let original = set.snapshot().clone();
+        set.add(&a, 0, 60);
+        set.add(&a, 40, 100);
+        set.add(&a, 20, 80);
+        assert!(set.remove(&a, 0, 100));
+        assert!(Arc::ptr_eq(&original, set.snapshot()));
+        assert!(set.remove(&a, 20, 80));
+        assert!(Arc::ptr_eq(&original, set.snapshot()));
+
+        assert!(set.remove(&a, 0, 60));
+        assert!(set.is_dirty());
+        assert_eq!(set.snapshot().as_ref(), &[(a.clone(), 40, 100)]);
+        set.add(&a, 40, 90);
+        assert!(!set.is_dirty());
+        assert!(set.remove(&a, 40, 100));
+        assert!(set.is_dirty());
+        assert_eq!(set.snapshot().as_ref(), &[(a.clone(), 40, 90)]);
+        assert_eq!(original.as_ref(), &[(a, 0, 100)]);
+    }
+
+    #[test]
+    fn identical_ranges_keep_distinct_copies_and_release_the_last_view_on_take() {
+        let a = Arc::new(1u64);
+        let b = Arc::new(1u64);
+        let mut set = SpanSet::default();
+        set.add(&a, 8, 24);
+        let old = Arc::downgrade(set.snapshot());
+        set.add(&b, 8, 24);
+        assert!(old.upgrade().is_none());
+        let flat = set.snapshot();
+        assert_eq!(flat.len(), 2);
+        assert!(flat.iter().any(|(s, ..)| Arc::ptr_eq(s, &a)));
+        assert!(flat.iter().any(|(s, ..)| Arc::ptr_eq(s, &b)));
+        let both = Arc::downgrade(flat);
+        assert!(set.remove(&a, 8, 24));
+        assert!(both.upgrade().is_none());
+        assert_eq!(Arc::strong_count(&a), 1);
+        set.add(&a, 8, 24);
+        assert!(set.is_dirty());
+        assert_eq!(set.snapshot().len(), 2);
+    }
+
+    #[test]
+    fn mixed_view_updates_match_a_full_rescan() {
+        let copies: Vec<_> = (0..8).map(Arc::new).collect();
+        let mut set = SpanSet::default();
+        let mut views = Vec::new();
+        let mut seed = 0x5ca1_ab1eu32;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as usize
+        };
+        let rescan = |views: &[(usize, u64, u64)]| {
+            let mut bounds = [None::<(u64, u64)>; 8];
+            for &(id, from, to) in views {
+                let pair = bounds[id].get_or_insert((from, to));
+                pair.0 = pair.0.min(from);
+                pair.1 = pair.1.max(to);
+            }
+            bounds
+        };
+        let mut expected = rescan(&views);
+        for _ in 0..4096 {
+            let prev = set.snapshot().clone();
+            if views.is_empty() || (views.len() < 64 && next() % 2 == 0) {
+                let id = next() % copies.len();
+                let from = (next() % 8) as u64;
+                let to = from + 1 + (next() % 8) as u64;
+                views.push((id, from, to));
+                set.add(&copies[id], from, to);
+            } else {
+                let (id, from, to) = views.swap_remove(next() % views.len());
+                assert!(set.remove(&copies[id], from, to));
+            }
+            let fresh = rescan(&views);
+            assert_eq!(set.is_dirty(), fresh != expected);
+            let flat = set.snapshot();
+            assert_eq!(Arc::ptr_eq(&prev, flat), fresh == expected);
+            let mut actual = [None; 8];
+            for (s, from, to) in flat.iter() {
+                assert!(Arc::ptr_eq(s, &copies[**s]));
+                assert!(actual[**s].replace((*from, *to)).is_none());
+            }
+            assert_eq!(actual, fresh);
+            expected = fresh;
+        }
+    }
+
+    #[test]
     fn heap_recordings_share_snapshots_until_the_ranges_change() {
         let shadow = Arc::new(1u64);
         let mut spans = SpanSet::default();
@@ -11015,8 +11141,8 @@ mod span_set_tests {
         use std::time::Instant;
 
         // Heap-pass SpanSet flatten: 6,400 distinct copies over 200 passes,
-        // comparing baseline per-pass Vec rebuild against both steady-state cache hit
-        // and dirty-rebuild after a single add+remove mutation per pass.
+        // comparing a per-pass Vec rebuild, a cache hit, and an add+remove
+        // per pass either inside the bounds or extending them.
         const COPIES: u64 = 6_400;
         const PASSES: u64 = 200;
         struct RawSpan {
@@ -11065,6 +11191,14 @@ mod span_set_tests {
         let spans_steady_ns = ts_steady.elapsed().as_nanos() as f64;
         black_box(sum_steady);
 
+        let ts_inner = Instant::now();
+        for _ in 0..PASSES {
+            span_set.add(&shadows[0], 32, 192);
+            span_set.remove(&shadows[0], 32, 192);
+            black_box(span_set.snapshot());
+        }
+        let spans_inner_ns = ts_inner.elapsed().as_nanos() as f64;
+
         let ts_dirty = Instant::now();
         let mut sum_dirty = 0u64;
         for _ in 0..PASSES {
@@ -11078,12 +11212,13 @@ mod span_set_tests {
         black_box(sum_dirty);
 
         println!(
-            "heap_pass_span_flatten ({PASSES} passes x {COPIES} copies): before={:.2} ms ({:.2} us/pass), after_steady={:.4} ms ({:.2} ns/pass, {:.0}x), after_dirty_rebuild={:.2} ms ({:.2} us/pass, {:.2}x)",
+            "heap_pass_span_flatten ({PASSES} passes x {COPIES} copies): before={:.2} ms ({:.2} us/pass), after_steady={:.4} ms ({:.2} ns/pass, {:.0}x), interior={:.2} ns/pass, after_dirty_rebuild={:.2} ms ({:.2} us/pass, {:.2}x)",
             spans_before_ns / 1e6,
             (spans_before_ns / 1e3) / PASSES as f64,
             spans_steady_ns / 1e6,
             spans_steady_ns / PASSES as f64,
             spans_before_ns / spans_steady_ns.max(1.0),
+            spans_inner_ns / PASSES as f64,
             spans_dirty_ns / 1e6,
             (spans_dirty_ns / 1e3) / PASSES as f64,
             spans_before_ns / spans_dirty_ns.max(1.0),
