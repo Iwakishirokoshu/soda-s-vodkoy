@@ -22,7 +22,7 @@ pub(crate) fn init() {
     let Some(path) = std::env::var_os("LARP_SUBMIT_TRACE").filter(|p| !p.is_empty()) else { return };
     let start = || -> io::Result<()> {
         let file = std::fs::File::create_new(&path)?;
-        let mut companion = path;
+        let mut companion = path.clone();
         companion.push(".groups.tsv");
         let groups: Box<dyn Write + Send> = match std::fs::File::create_new(companion) {
             Ok(f) => Box::new(BufWriter::with_capacity(65536, f)),
@@ -38,6 +38,7 @@ pub(crate) fn init() {
             }
         })?;
         let _ = OUT.set(tx);
+        crate::cardzones::road::init(path);
         Ok(())
     };
     if let Err(error) = start() {

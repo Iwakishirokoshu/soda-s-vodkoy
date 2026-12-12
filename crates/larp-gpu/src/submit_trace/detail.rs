@@ -245,7 +245,7 @@ pub(crate) fn staging(start: u64, blocks: usize, cuts: usize) {
     });
 }
 
-fn current() -> u64 {
+pub(crate) fn current() -> u64 {
     CURRENT.with_borrow(|g| g.as_ref().map_or(0, |g| g.id))
 }
 pub(super) fn executed(queue: usize, helper: bool, lists: usize, start: u64, end: u64) {

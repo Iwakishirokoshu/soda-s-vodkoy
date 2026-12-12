@@ -2004,11 +2004,17 @@ thread_local! {
     static COMMAND_COUNTS: &'static CommandCounts = RECORDED.claim();
 }
 
-fn note_draw() {
+fn note_draw(list: &HostList, indirect: bool) {
+    if crate::cardzones::road::enabled() {
+        crate::cardzones::road::command(list, false, indirect);
+    }
     COMMAND_COUNTS.with(|counts| counts.draws.fetch_add(1, Ordering::Relaxed));
 }
 
-fn note_dispatch() {
+fn note_dispatch(list: &HostList, indirect: bool) {
+    if crate::cardzones::road::enabled() {
+        crate::cardzones::road::command(list, true, indirect);
+    }
     COMMAND_COUNTS.with(|counts| counts.dispatches.fetch_add(1, Ordering::Relaxed));
 }
 
@@ -4580,7 +4586,9 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if compute || crate::cardzones::draws_by_pipeline() {
+        if crate::cardzones::road::enabled() {
+            crate::cardzones::road::bind(list, p, compute);
+        } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));
         } else {
             crate::cardzones::mark(list, self.targets_key | 2, || self.targets_name());
@@ -5742,7 +5750,7 @@ impl State {
         crate::passrec::after(list, recorded);
         #[cfg(feature = "diagnostics")]
         self.note_views(list, true, None);
-        note_dispatch();
+        note_dispatch(list, false);
     }
 
     /// With the pass recorder on (`crate::passrec`), before an execution of
@@ -6561,7 +6569,7 @@ impl State {
                     self.cells_after(list, cells);
                     #[cfg(feature = "diagnostics")]
                     self.note_views(list, false, None);
-                    note_draw();
+                    note_draw(list, false);
                     true
                 }
                 Err(_) => false,
@@ -8206,7 +8214,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            note_draw();
+            note_draw(list, false);
         }
         self.queried(list, ran);
         if !ran {
@@ -8508,7 +8516,7 @@ impl State {
             self.cells_after(list, cells);
             #[cfg(feature = "diagnostics")]
             self.note_views(list, false, None);
-            note_draw();
+            note_draw(list, false);
         }
         self.queried(list, ran);
         if !ran {
@@ -8771,9 +8779,9 @@ impl State {
         self.note_views(list, kind == DISPATCH, Some(if parts.is_some() { None } else { Some((arguments, len)) }));
         if let Some(h) = horizon { h.after(list); }
         if kind == DISPATCH {
-            note_dispatch();
+            note_dispatch(list, true);
         } else {
-            note_draw();
+            note_draw(list, true);
         }
         true
     }

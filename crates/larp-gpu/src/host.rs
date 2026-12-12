@@ -12274,7 +12274,7 @@ impl Host {
                     for (run, &i) in flight.order.iter().enumerate() {
                         crate::cardzones::layers_landed(&mut flight.layers, run, flight.sent_at);
                         read_backs(flight.lists[i].host());
-                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at);
+                        crate::cardzones::landed(flight.queue, flight.lists[i].host(), flight.sent_at, run);
                     }
                     crate::cardzones::layers_landed(&mut flight.layers, usize::MAX, flight.sent_at);
                     if let Some(card) = flight.card {
@@ -12682,6 +12682,7 @@ impl Host {
                     let start = crate::submit_trace::stamp();
                     q.ExecuteCommandLists(lists);
                     crate::submit_trace::executed(queue, start, lists.len(), false);
+                    crate::cardzones::road::packet(queue, start, lists, false);
                 });
                 return Ok(());
             };
@@ -12695,6 +12696,7 @@ impl Host {
                     let start = crate::submit_trace::stamp();
                     native.ExecuteCommandLists(run);
                     crate::submit_trace::executed(queue, start, run.len(), false);
+                    crate::cardzones::road::packet(queue, start, run, false);
                     helpers.said.call_once(|| tracing::info!(lists = run.len(), "native COMPUTE lists submitted"));
                     continue;
                 }
@@ -12706,6 +12708,7 @@ impl Host {
                 let start = crate::submit_trace::stamp();
                 helpers.direct.ExecuteCommandLists(run);
                 crate::submit_trace::executed(queue, start, run.len(), true);
+                crate::cardzones::road::packet(queue, start, run, true);
                 helpers.direct.Signal(&helpers.fence, ready + 1)?;
                 native.Wait(&helpers.fence, ready + 1)?;
             }
