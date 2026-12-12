@@ -258,8 +258,8 @@ pub(crate) struct Host {
     /// The last value signalled on `copy_fence` (sent under the submission
     /// lock).
     copy_sent: std::sync::atomic::AtomicU64,
-    /// Per host queue, the value of `copy_fence` it was told to wait for
-    /// last, or found reached ([`Host::behind_copies`]).
+    /// Per host queue, the last copy value ordered directly, through a
+    /// scatter signal, or by completion ([`Host::behind_copies`]).
     copy_waited: Mutex<[u64; 2]>,
     /// The host fences COPY has waited for or found reached before updating
     /// mapped buffer objects. Only accessed under the submission lock.
@@ -280,7 +280,9 @@ pub(crate) struct Host {
     scatter_sent: std::sync::atomic::AtomicU64,
     scatter_waited_copy: std::sync::atomic::AtomicU64,
     scatter_waited_queues: [std::sync::atomic::AtomicU64; 2],
-    copy_waited_scatter: std::sync::atomic::AtomicU64,
+    /// Copy fence covered by the last successfully signalled scatter.
+    /// Both values are published under the submission lock, signal first.
+    scatter_covers_copy: std::sync::atomic::AtomicU64,
     /// Waited on under the submission lock, for `fences[GRAPHICS]`.
     event: HANDLE,
     /// The sizes of render target and depth-stencil descriptors, for the slots
@@ -708,8 +710,7 @@ static COPIES_UNSIGNALLED: std::sync::atomic::AtomicBool = std::sync::atomic::At
 
 /// Since the last frame line: host submissions whose queue was to go behind
 /// copies of the copy queue it was not behind yet ([`Host::behind_copies`]),
-/// and of them those for which the copy queue had not reached them (a wait
-/// was put on the queue).
+/// and of them those that needed an explicit copy wait after scatter.
 static COPY_WAITS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// Since the last frame line: per [`CopyClass`], the copies the copy queue
@@ -1216,8 +1217,8 @@ mod copy_runs_tests {
 
 /// The report's line of the copy queue, per frame: copies and
 /// megabytes by [`CopyClass`], lists and fence signals, and the host
-/// submissions put behind it ([`Host::behind_copies`]) with those it had
-/// not reached. Said only when there is something to say.
+/// submissions put behind it ([`Host::behind_copies`]) with those that
+/// needed an explicit wait. Said only when there is something to say.
 pub(crate) fn copy_line(frames: f64) {
     let c: [u64; 2 * COPY_CLASSES + 2] = std::array::from_fn(|i| COPY_COUNTS[i].swap(0, Ordering::Relaxed));
     let waits = COPY_WAITS.each_ref().map(|c| c.swap(0, Ordering::Relaxed));
@@ -3531,7 +3532,7 @@ fn create() -> windows::core::Result<Host> {
                 std::sync::atomic::AtomicU64::new(0),
                 std::sync::atomic::AtomicU64::new(0),
             ],
-            copy_waited_scatter: std::sync::atomic::AtomicU64::new(0),
+            scatter_covers_copy: std::sync::atomic::AtomicU64::new(0),
             event,
             rtv_size,
             dsv_size,
@@ -5298,6 +5299,12 @@ fn fence_wait_needed(
     Some(sent)
 }
 
+/// Under the submission lock. An earlier scatter can cover only copies
+/// signalled before it, never a later upload (including a mapped object).
+fn copy_wait_needed(sent: u64, covered: u64, completed: impl FnOnce() -> u64) -> bool {
+    sent > covered && completed() < sent
+}
+
 /// Resolve each recorded reader to an already signalled host fence. A flight
 /// can leave the line before FINISHED advances, so an unmatched live reader
 /// keeps the conservative earlier fence of that queue.
@@ -5347,7 +5354,7 @@ fn order_mapped_uploads(
 #[cfg(test)]
 mod scatter_range_tests {
     use super::{
-        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, fence_wait_needed, mapped_reader_fences,
+        MAX_SCATTER_ENTRIES, SCATTER_MAX_BYTES, checked_scatter_range, copy_wait_needed, fence_wait_needed, mapped_reader_fences,
         order_mapped_uploads, partition_scatter_copies,
     };
     use std::sync::atomic::AtomicU64;
@@ -5402,6 +5409,27 @@ mod scatter_range_tests {
         assert_eq!(fence_wait_needed(1, &waited, unexpected_query), None);
         assert_eq!(fence_wait_needed(2, &waited, unexpected_query), None);
         assert_eq!(fence_wait_needed(3, &waited, || 2), Some(3));
+    }
+
+    #[test]
+    fn scatter_covers_only_the_ordered_copy_prefix_on_each_consumer() {
+        let waited = [const { AtomicU64::new(0) }; 2];
+        let no_query = || panic!("a covered copy was queried");
+        assert!(!copy_wait_needed(0, 0, no_query));
+        assert!(copy_wait_needed(4601, 0, || 4600));
+        // Scatter 1118 follows copy 4601. Each consumer first orders
+        // itself behind scatter, either by a wait or by completion.
+        for (queue, completed) in [(0, 1117), (1, 1118)] {
+            let wait = fence_wait_needed(1118, &waited[queue], || completed);
+            assert_eq!(wait, (queue == 0).then_some(1118));
+            assert!(!copy_wait_needed(4601, 4601, no_query));
+            assert!(!copy_wait_needed(4600, 4601, no_query));
+            assert_eq!(fence_wait_needed(1118, &waited[queue], no_query), None);
+            // A mapped upload or DMA fallback after scatter still needs
+            // its own wait unless the new signal has already completed.
+            assert!(copy_wait_needed(4602, 4601, || 4601));
+            assert!(!copy_wait_needed(4602, 4601, || 4602));
+        }
     }
 
     #[test]
@@ -10236,7 +10264,7 @@ impl Host {
         self.copy_send_refs(number, &refs);
     }
 
-    /// Dispatches a GPU scatter compute shader on the graphics queue for
+    /// Dispatches a GPU scatter shader on the dedicated compute queue for
     /// 4-byte-aligned `CopyClass::Heap` copies into the single fed-heap card
     /// buffer, replacing thousands of D3D12 `CopyBufferRegion` CPU calls with
     /// a handful of `Dispatch` calls. Returns `false` to fall back to
@@ -10346,7 +10374,7 @@ impl Host {
         let mut exec_us = 0u64;
         // Order `scatter_queue` behind any earlier `copy_queue` work (reverse WAW)
         // without touching `queues[GRAPHICS]`.
-        self.scatter_behind_copies();
+        let covered_copy = self.scatter_behind_copies();
         // SAFETY: `list` is open on a fresh COMPUTE allocator; all buffers live until submission `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
@@ -10388,8 +10416,10 @@ impl Host {
                 let te0 = std::time::Instant::now();
                 list.Close()?;
                 self.scatter_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
-                let scatter_val = self.scatter_sent.fetch_add(1, Ordering::AcqRel) + 1;
+                let scatter_val = self.scatter_sent.load(Ordering::Acquire) + 1;
                 self.scatter_queue.Signal(&self.scatter_fence, scatter_val)?;
+                self.scatter_sent.store(scatter_val, Ordering::Release);
+                self.scatter_covers_copy.store(covered_copy, Ordering::Release);
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(scatter_val)
             })
@@ -10559,7 +10589,8 @@ impl Host {
     /// under the lock of [`Host::copy_waited`], so that whatever any thread
     /// sends to the queue after it returns is behind the copies.
     fn behind_copies(&self, queue: usize) {
-        self.queue_behind_scatter(queue);
+        let covered_copy = self.queue_behind_scatter(queue);
+        // Include any newer DMA work before deciding whether scatter suffices.
         self.signal_copies();
         let value = self.copy_sent.load(Ordering::Acquire);
         let mut waited = self.copy_waited.lock().unwrap_or_else(|e| e.into_inner());
@@ -10568,8 +10599,8 @@ impl Host {
         }
         waited[queue] = value;
         COPY_WAITS[0].fetch_add(1, Ordering::Relaxed);
-        // SAFETY: a plain query.
-        if unsafe { self.copy_fence.GetCompletedValue() } >= value {
+        // SAFETY: a plain query of our live fence.
+        if !copy_wait_needed(value, covered_copy, || unsafe { self.copy_fence.GetCompletedValue() }) {
             return;
         }
         // SAFETY: our queue and the copy queue's fence, at a value whose
@@ -12795,7 +12826,10 @@ impl Host {
         }
     }
 
-    fn queue_behind_scatter(&self, queue: usize) {
+    /// Returns the copy prefix guaranteed on this queue after the wait.
+    /// Read coverage first so the signal we observe is at least that new.
+    fn queue_behind_scatter(&self, queue: usize) -> u64 {
+        let covered = self.scatter_covers_copy.load(Ordering::Acquire);
         let sent = self.scatter_sent.load(Ordering::Acquire);
         if let Some(value) = fence_wait_needed(sent, &self.scatter_waited_queues[queue], || {
             // SAFETY: a plain fence completion query.
@@ -12806,20 +12840,22 @@ impl Host {
                 fail(format_args!("host queue {queue} could not wait for heap scatter ({e})"));
             }
         }
+        covered
     }
 
-    fn scatter_behind_copies(&self) {
+    /// The caller publishes this prefix only after scatter's own Signal.
+    fn scatter_behind_copies(&self) -> u64 {
         self.signal_copies();
         let sent = self.copy_sent.load(Ordering::Acquire);
-        if let Some(value) = fence_wait_needed(sent, &self.copy_waited_scatter, || {
-            // SAFETY: a plain fence completion query.
-            unsafe { self.copy_fence.GetCompletedValue() }
-        }) {
-            // SAFETY: scatter_queue and copy_fence are live; `value` was signalled on `copy_queue`.
-            if let Err(e) = unsafe { self.scatter_queue.Wait(&self.copy_fence, value) } {
+        let covered = self.scatter_covers_copy.load(Ordering::Relaxed);
+        // SAFETY: a plain query of our live fence.
+        if copy_wait_needed(sent, covered, || unsafe { self.copy_fence.GetCompletedValue() }) {
+            // SAFETY: scatter_queue and copy_fence are live; `sent` was signalled on `copy_queue`.
+            if let Err(e) = unsafe { self.scatter_queue.Wait(&self.copy_fence, sent) } {
                 fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
             }
         }
+        sent
     }
 
     fn copies_behind_tiles(&self) {
