@@ -703,6 +703,15 @@ pub(crate) fn cut_list(this: This) -> bool {
     waits_in(unsafe { &*this.cast::<List>() })
 }
 
+/// A setup wait anywhere in a submission can put the *entire* submission
+/// behind the compute queue. Check this even on the already finished tail.
+pub(crate) fn early_candidate(this: This) -> bool {
+    use std::sync::atomic::Ordering::Relaxed;
+    // SAFETY: null or a completed back list, before either group is detached.
+    let Some(list) = (unsafe { this.cast::<List>().as_ref() }) else { return false };
+    list.host.is_some() && !list.taken.load(Relaxed) && list.syncs.load(Relaxed) == 0 && !waits_in(list)
+}
+
 /// What a queue is given for submitted lists that were cut at their waits:
 /// the waits it stands at, the host lists it runs once they are met, and
 /// the order those run in.
@@ -3225,8 +3234,8 @@ pub(crate) fn thin_on() -> bool {
 
 /// The lists to run for a submission of the title's `lists`: with calls
 /// written down, the lists of ours they were translated into (waited for).
-pub(crate) fn thin_submitted(lists: &[This]) -> Vec<This> {
-    thin::submitted(lists)
+pub(crate) fn thin_submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
+    thin::submitted(queue, lists)
 }
 
 /// Before the title rewrites a global block's table (the caller lets one
@@ -3299,6 +3308,28 @@ mod pix_table_tests {
             color: MarkerColor::None,
             timestamp: 0,
         }
+    }
+
+    #[test]
+    fn early_groups_respect_setup_and_do_not_reuse_detached_backs() {
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::core::Interface;
+
+        let mut lists = (0..3).map(|_| test_list(mock_host_list().0)).collect::<Vec<_>>();
+        let expected = lists.iter().map(|l| l.host.as_ref().unwrap().list.as_raw()).collect::<Vec<_>>();
+        let backs: Vec<This> = lists.iter_mut().map(|l| std::ptr::from_mut(&mut **l).cast_const().cast()).collect();
+        assert!(backs.iter().all(|&b| early_candidate(b)));
+        lists[2].syncs.store(1, Relaxed);
+        assert!(!early_candidate(backs[2]));
+        lists[2].syncs.store(0, Relaxed);
+        let (first, a) = detach_with(&backs[..1], |_| Some(mock_host_list().0));
+        assert!(!early_candidate(backs[0]));
+        assert!(backs[1..].iter().all(|&b| early_candidate(b)));
+        let (last, b) = detach_with(&backs[1..], |_| Some(mock_host_list().0));
+        let sent: Vec<_> = a.iter().map(|&i| first[i].host.list.as_raw())
+            .chain(b.iter().map(|&i| last[i].host.list.as_raw())).collect();
+        assert_eq!(sent, expected);
+        assert!(backs.iter().all(|&b| !early_candidate(b)));
     }
 
     #[test]

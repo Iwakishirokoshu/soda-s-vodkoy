@@ -801,6 +801,12 @@ extern "system" fn release(this: This) -> u32 {
     count
 }
 
+/// As for submit_cut, never bypass a wait. Do not block on a queue lock
+/// when checking the experimental path under the host submission lock.
+pub(crate) fn early_graphics(this: This) -> bool {
+    !this.is_null() && queue(this).kind == 0 && queue(this).held.try_lock().is_ok_and(|held| held.is_empty())
+}
+
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
@@ -817,7 +823,15 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         let made;
         let lists = if crate::list::thin_on() {
             let _deferred = crate::long_frame::scope(crate::long_frame::CpuSpan::DeferredLists);
-            made = crate::list::thin_submitted(lists);
+            let sent;
+            (made, sent) = crate::list::thin_submitted(this, lists);
+            if sent {
+                // Both groups went through execute_late_locked, in order.
+                // Publish inputs and release held work once for the whole call.
+                crate::dlssfg::submitted(&made);
+                release_held(false, Releaser::Queue);
+                return;
+            }
             &made[..]
         } else {
             lists

@@ -88,6 +88,10 @@ struct Batch {
     fence: u64,
     prep_end: u64,
     end: u64,
+    early_start: u64,
+    early_code: u64,
+    early_end: u64,
+    early_calls: u32,
 }
 
 enum Event {
@@ -239,6 +243,45 @@ pub(crate) fn slot(ready: Option<Ready>) {
     }
 }
 
+pub(crate) fn early_start() {
+    update(|b| b.early_start = now());
+}
+
+pub(crate) fn early_result(code: u64) {
+    update(|b| {
+        b.early_code = code;
+        b.early_end = now();
+        b.early_calls = b.calls;
+    });
+}
+
+// For early sends the final ordered readiness array is populated after
+// the first ExecuteCommandLists. Preserve the actual time of the decision.
+pub(crate) fn early_prep(n: usize, lock: u64, acquired: u64, prefix: usize) -> Option<Prep> {
+    OUT.get()?;
+    update(|b| {
+        b.prep = b.early_start;
+        b.queue = crate::queues::GRAPHICS;
+        b.immediate = n;
+        b.lock = lock;
+        b.acquired = acquired;
+        b.plan = now();
+        b.groups = 2;
+        b.prefix = prefix;
+    });
+    Some(Prep)
+}
+
+pub(crate) fn early_tail() {
+    if OUT.get().is_none() { return; }
+    STATE.with_borrow_mut(|s| {
+        if s.depth == 1 {
+            s.batch.prefix_ready = s.ready(s.batch.prefix);
+            s.batch.half = s.ready(s.batch.slots.div_ceil(2));
+        }
+    });
+}
+
 pub(crate) struct Prep;
 pub(crate) fn prep(queue: usize, n: usize) -> Option<Prep> {
     OUT.get()?;
@@ -323,7 +366,7 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
     writeln!(w, "#P\tframe\tpresents\tat\tinterval_us\tdropped")?;
     writeln!(
         w,
-        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend"
+        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend\tearly_start\tearly_code\tearly_end\tearly_calls"
     )?;
     w.flush()?;
     // Drain in bursts instead of waking a sleeping consumer for every submit.
@@ -370,6 +413,10 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
                     b.fence,
                     b.prep_end,
                     b.end,
+                    b.early_start,
+                    b.early_code,
+                    b.early_end,
+                    b.early_calls.into(),
                 ] {
                     write!(w, "\t{v}")?;
                 }
@@ -401,7 +448,7 @@ mod tests {
         for (header, row) in [(2, 3), (1, 4)] {
             assert_eq!(lines[header].split('\t').count(), lines[row].split('\t').count());
         }
-        assert!(lines[3].starts_with("S\t8\t") && lines[3].ends_with("\t100"));
+        assert!(lines[3].starts_with("S\t8\t") && lines[3].ends_with("\t100\t0\t0\t0\t0"));
         assert_eq!(lines[4], "P\t2\t3\t101\t33333\t0");
     }
 

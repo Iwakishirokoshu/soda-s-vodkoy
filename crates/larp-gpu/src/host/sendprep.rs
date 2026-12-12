@@ -22,6 +22,8 @@
 use crate::object::This;
 use std::sync::OnceLock;
 
+pub(crate) mod early;
+
 #[derive(Clone, Copy)]
 struct Split {
     parts: usize,

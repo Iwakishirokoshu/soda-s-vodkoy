@@ -52,6 +52,7 @@ use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 mod wait_trace;
 pub(crate) use wait_trace::DriverCall;
+mod early;
 
 /// Words after which a stream is handed to the translating threads (384:
 /// the best of 128, 384, 1024 and 4096 at a heavy spot).
@@ -117,6 +118,7 @@ pub(super) struct Front {
     words: Vec<u64>,
     phases: ChunkPhases,
     track_phases: bool,
+    early: early::Stream,
     closed: bool,
     submitted: bool,
 }
@@ -145,6 +147,7 @@ impl Front {
         self.leave();
         let recording = Arc::new(Recording::new(kind));
         self.recording = Some(recording);
+        self.early = early::Stream::default();
         self.closed = false;
         self.submitted = false;
         self.track_phases = crate::cardzones::on() || crate::rr::horizon::active();
@@ -163,6 +166,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.early.note(op);
         self.record_phase();
         self.words.push(op | (args.len() as u64) << 16);
         self.words.extend_from_slice(args);
@@ -176,6 +180,7 @@ impl Front {
         if self.closed || self.recording.is_none() {
             return;
         }
+        self.early.note(op);
         self.record_phase();
         let at = self.words.len();
         self.words.push(0);
@@ -441,6 +446,7 @@ fn threads() -> usize {
 
 fn start() {
     wait_trace::start_indirect_trace();
+    early::enabled();
     let n = threads();
     for i in 0..n {
         let worker = move || {
@@ -495,6 +501,7 @@ pub(crate) fn for_external(this: This) -> This {
         return this;
     }
     let front = front(this);
+    front.early.external();
     front.hand_over();
     let Some(recording) = front.recording.clone() else {
         return std::ptr::null();
@@ -515,42 +522,47 @@ pub(crate) fn submitted_as(this: This) -> This {
     }
 }
 
-/// The lists of ours for the title lists of a submission, in order, each
-/// translated to its end (lists not written down as they are).
-pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
-    enum SubmittedList {
-        Direct(This),
-        Deferred(Arc<Recording>),
-    }
+enum SubmittedList {
+    Direct(This),
+    Deferred(Arc<Recording>, early::Stream),
+}
 
+/// Translated lists in title order and whether this call already sent them all.
+pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
     let slots: Vec<_> = lists.iter().filter_map(|&list| {
         if !is_front(list) {
             return Some(SubmittedList::Direct(list));
         }
         let front = front(list);
         front.close();
+        if front.submitted {
+            front.early.repeated();
+        }
         front.submitted = true;
-        front.recording.clone().map(SubmittedList::Deferred)
+        front.recording.clone().map(|r| SubmittedList::Deferred(r, front.early))
     }).collect();
     let mut pending: Vec<_> = slots.iter().filter_map(|slot| match slot {
-        SubmittedList::Deferred(recording) if !recording.done() => Some(recording),
+        SubmittedList::Deferred(recording, _) if !recording.done() => Some(recording),
         _ => None,
     }).collect();
 
     crate::submit_trace::finish_start(pending.len());
+    let mut early = None;
     match pending.as_slice() {
         [] => (),
         [recording] => recording.wait(true),
-        _ => finish_batch(&mut pending),
+        _ => finish_batch(&mut pending, || {
+            early = early::attempt(queue, &slots, lists.len());
+        }),
     }
     crate::submit_trace::finish_end();
 
-    slots.into_iter().filter_map(|slot| match slot {
+    let made: Vec<_> = slots.into_iter().filter_map(|slot| match slot {
         SubmittedList::Direct(list) => {
             crate::submit_trace::slot(None);
             Some(list)
         }
-        SubmittedList::Deferred(recording) => {
+        SubmittedList::Deferred(recording, _) => {
             let (back, ready) = {
                 let inner = held(&recording.inner);
                 (inner.back as This, inner.ready)
@@ -561,7 +573,13 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
             crate::submit_trace::slot(Some(ready));
             Some(back)
         }
-    }).collect()
+    }).collect();
+    if let Some(sent) = early {
+        sent.finish(&made);
+        (made, true)
+    } else {
+        (made, false)
+    }
 }
 
 /// Move the submission's queued recordings to the front in submission
@@ -586,7 +604,8 @@ fn batch_completion_wait() -> bool {
 
 /// Finish the current submission while the workers can still translate its
 /// other lists. Execution order comes from the original slots in `submitted`.
-fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
+fn finish_batch(pending: &mut Vec<&Arc<Recording>>, before_wait: impl FnOnce()) {
+    let mut before_wait = Some(before_wait);
     let mut waits = wait_trace::BatchWait::default();
     let mut timing = crate::long_frame::BatchTiming::new();
     let first = {
@@ -620,6 +639,11 @@ fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
             continue;
         }
 
+        // All remaining recordings have workers. No READY or Inner lock
+        // may be held while the submitting thread works on an early group.
+        if let Some(probe) = before_wait.take() {
+            probe();
+        }
         let started = timing.start_span();
         let wait_start = crate::submit_trace::stamp();
         {
