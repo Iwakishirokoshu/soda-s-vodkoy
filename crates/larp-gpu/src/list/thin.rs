@@ -281,6 +281,9 @@ struct Inner {
     scheduled: bool,
     /// The list of ours (0: none yet).
     back: usize,
+    /// Published once, before the first translation. Without a host list
+    /// a WRITE32 could fall through to an immediate CPU store.
+    hosted: bool,
     /// That list was closed by the stream.
     closed: bool,
     ready: crate::submit_trace::Ready,
@@ -371,6 +374,7 @@ impl Recording {
                 };
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
+                    inner.hosted = super::host_list(inner.back as This).is_some();
                 }
                 (chunk, inner.back as This)
             };

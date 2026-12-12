@@ -1,6 +1,7 @@
 //! Experimental 6b. Only try to overlap real, already running translations.
 //! An unfinished back list must never be dereferenced. Instead use the sealed
 //! front stream to exclude waits, CPU copies and outside recording on it.
+//! A deferred WRITE32 is the only conditional exception.
 use super::{Plain, SubmittedList, This};
 use crate::host::sendprep::early::{self, Refusal, Sent};
 use std::sync::OnceLock;
@@ -11,6 +12,9 @@ pub(super) struct Stream {
     pub(super) mask: u32,
     first: u8,
     repeat: bool,
+    // Two distinct destinations per list. Zero means unused. Never accept
+    // a truncated set, a malformed command or an unaligned destination.
+    write32: [u64; 2],
 }
 
 impl Stream {
@@ -21,8 +25,42 @@ impl Stream {
         if op == Plain::EXECUTE_INDIRECT as u64 {
             self.indirect = self.indirect.saturating_add(1);
         } else if !known(op) {
+            if op == Plain::WRITE32 as u64 {
+                self.note_write32(args);
+            }
             self.block(class(op, args));
         }
+    }
+
+    fn note_write32(&mut self, args: &[u64]) {
+        if let &[at, _, _, _] = args
+            && at != 0
+            && at & 3 == 0
+            && at.checked_add(4).is_some()
+        {
+            if self.write32.contains(&at) {
+                return;
+            }
+            if let Some(slot) = self.write32.iter_mut().find(|x| **x == 0) {
+                *slot = at;
+                return;
+            }
+        }
+        self.write32[0] = u64::MAX;
+    }
+
+    fn append_write32(&self, pending: &mut early::PendingWrites) -> Result<(), Refusal> {
+        // Bit zero alone, never WRITE64/timestamps, waits, copies or unknown ops.
+        if self.mask != 1 {
+            return Err(Refusal::Opaque);
+        }
+        if matches!(self.write32[0], 0 | u64::MAX) {
+            return Err(Refusal::WriteAddress);
+        }
+        for at in self.write32.into_iter().filter(|&at| at != 0) {
+            pending.add(usize::try_from(at).map_err(|_| Refusal::WriteAddress)?)?;
+        }
+        Ok(())
     }
 
     fn block(&mut self, code: u8) {
@@ -40,8 +78,8 @@ impl Stream {
     }
 }
 
-// Stable, one-based class IDs for the trace. Every class still refuses
-// early submission, including unknown opcodes and out-of-stream work.
+// Stable, one-based class IDs for the trace. Keep the bit even on a
+// conditional WRITE32 so old and new open-stream masks remain comparable.
 fn class(op: u64, args: &[u64]) -> u8 {
     use Plain::*;
     match op {
@@ -160,8 +198,11 @@ fn check(queue: This, slots: &[SubmittedList], count: usize) -> Result<Sent, Ref
         return Err(Refusal::Capture);
     }
     let mut ready = [std::ptr::null(); 64];
+    let mut pending = early::PendingWrites::default();
     for (i, slot) in slots.iter().enumerate() {
-        let SubmittedList::Deferred(r, info) = slot else { return Err(Refusal::Mixed) };
+        let SubmittedList::Deferred(r, info) = slot else {
+            return Err(Refusal::Mixed);
+        };
         if info.repeat || r.kind != 0 {
             return Err(Refusal::Mixed);
         }
@@ -170,8 +211,16 @@ fn check(queue: This, slots: &[SubmittedList], count: usize) -> Result<Sent, Ref
                 return Err(Refusal::HeadBusy);
             }
             if info.mask != 0 {
-                crate::submit_trace::opaque(i + 1, info.first, info.mask);
-                return Err(Refusal::Opaque);
+                if info.mask == 1 {
+                    crate::submit_trace::write32_slot(i);
+                } else {
+                    crate::submit_trace::opaque(i + 1, info.first, info.mask);
+                }
+                info.append_write32(&mut pending)?;
+                // Only immutable bookkeeping, never the active back list.
+                if !r.inner.try_lock().map_err(|_| Refusal::Busy)?.hosted {
+                    return Err(Refusal::WriteUnhosted);
+                }
             }
             continue;
         }
@@ -181,7 +230,7 @@ fn check(queue: This, slots: &[SubmittedList], count: usize) -> Result<Sent, Ref
         }
         ready[i] = back;
     }
-    early::send(queue, &ready[..count], || slow.done())
+    early::send(queue, &ready[..count], &pending, || slow.done())
 }
 
 #[cfg(test)]
@@ -194,10 +243,47 @@ mod tests {
         front.begin(0, std::ptr::null());
         front.put(Plain::EXECUTE_INDIRECT as u64, &[]);
         front.put(Plain::SYNC_WAIT as u64, &[]);
+        front.put(Plain::WRITE32 as u64, &[0x1000, 0, 0, 0]);
         front.early.repeated();
         assert!(front.early.mask != 0 && front.early.repeat && front.early.indirect == 1);
         front.begin(0, std::ptr::null());
         assert!(front.early.mask == 0 && front.early.first == 0 && !front.early.repeat && front.early.indirect == 0);
+        assert_eq!(front.early.write32, [0; 2]);
+    }
+
+    #[test]
+    fn pending_write32_requires_a_complete_set_of_plain_writes() {
+        let mut info = Stream::default();
+        let validate = |s: Stream| s.append_write32(&mut early::PendingWrites::default());
+        for at in [0x1000, 0x1000, 0x1004] {
+            info.note(Plain::WRITE32 as u64, &[at, 0, 0, 0]);
+        }
+        assert_eq!(info.write32, [0x1000, 0x1004]);
+        assert_eq!(validate(info), Ok(()));
+        for op in [Plain::WRITE64, Plain::WAIT_VALUE, Plain::COPY_BUFFER, Plain::SYNC_WAIT] {
+            let mut mixed = info;
+            mixed.note(op as u64, &[0x1000, 0, 0, 0]);
+            assert_eq!(validate(mixed), Err(Refusal::Opaque));
+        }
+        let mut outside = info;
+        outside.external();
+        assert_eq!(validate(outside), Err(Refusal::Opaque));
+        info.note(Plain::WRITE32 as u64, &[0x1008, 0, 0, 0]);
+        info.note(Plain::WRITE32 as u64, &[0x1000, 0, 0, 0]);
+        assert_eq!(validate(info), Err(Refusal::WriteAddress));
+    }
+
+    #[test]
+    fn malformed_write_invalidates_the_entire_recording() {
+        for args in [&[][..], &[0, 0, 0, 0], &[3, 0, 0, 0], &[u64::MAX - 3, 0, 0, 0]] {
+            let mut info = Stream::default();
+            info.note(Plain::WRITE32 as u64, args);
+            info.note(Plain::WRITE32 as u64, &[0x2000, 0, 0, 0]);
+            assert_eq!(
+                info.append_write32(&mut early::PendingWrites::default()),
+                Err(Refusal::WriteAddress)
+            );
+        }
     }
 
     #[test]

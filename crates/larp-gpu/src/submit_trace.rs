@@ -99,6 +99,7 @@ struct Batch {
     block_slot: usize,
     block_first: u8,
     block_ops: u32,
+    write32_slots: u64,
     snapshot_ticks: u64,
     snapshot: Option<Box<retro::Snapshot>>,
 }
@@ -282,6 +283,10 @@ pub(crate) fn opaque(index: usize, first: u8, mask: u32) {
     });
 }
 
+pub(crate) fn write32_slot(index: usize) {
+    update(|b| b.write32_slots |= 1u64 << index);
+}
+
 impl Batch {
     fn candidate(&self, minimum: u64) -> bool {
         self.probe_at != 0 && self.early_code != 1 && self.queue == crate::queues::GRAPHICS
@@ -432,7 +437,7 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
     writeln!(w, "#P\tframe\tpresents\tat\tinterval_us\tdropped")?;
     writeln!(
         w,
-        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend\tearly_start\tearly_code\tearly_end\tearly_calls\tprobe_at\tprobe_ready\topen_ops\tblock_slot\tblock_first\tblock_ops\tsnapshot_ticks\treview_ticks\tretro_plan\tweight\ttarget\ttarget_slot\ttried_bits\twork_bits\tsafe_bits\tstrict_bits\tconflicts\tsetup_slots\teffect_slots\tkeep_slots\twrite_slots\tshared_slots\tcopy_slots\trun_slots"
+        "#S\tid\tframe\tpresents\ttid\tcount\tstart\tpending\tfinish_start\tfinish_end\tworker_wait\tslots\tat_entry\tfirst\thalf\tall\tlast_index\tlast_tid\tprep\tqueue\timmediate\tlock\tacquired\tplan\tgroups\tprefix\tprefix_ready\tcopy_ticks\tcalls\tfirst_exec\tsecond_exec\tlast_return\texec_ticks\tfence\tprep_end\tend\tearly_start\tearly_code\tearly_end\tearly_calls\tprobe_at\tprobe_ready\topen_ops\tblock_slot\tblock_first\tblock_ops\tsnapshot_ticks\treview_ticks\tretro_plan\tweight\ttarget\ttarget_slot\ttried_bits\twork_bits\tsafe_bits\tstrict_bits\tconflicts\tsetup_slots\teffect_slots\tkeep_slots\twrite_slots\tshared_slots\tcopy_slots\trun_slots\twrite32_slots"
     )?;
     w.flush()?;
     // Drain in bursts instead of waking a sleeping consumer for every submit.
@@ -514,6 +519,7 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
                     r.shared,
                     r.copies,
                     r.run,
+                    b.write32_slots,
                 ] {
                     write!(w, "\t{v}")?;
                 }

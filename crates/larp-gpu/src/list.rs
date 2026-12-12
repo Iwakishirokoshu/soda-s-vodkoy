@@ -572,6 +572,25 @@ fn cut_with(
 /// never earlier.
 static WAITED: std::sync::Mutex<Option<std::collections::HashSet<u64>>> = std::sync::Mutex::new(None);
 
+/// Aligned 32-bit writes each occupy one of WAITED's 8-byte words. Never
+/// stall a recorder for a speculative submit. None means no proof.
+pub(crate) fn early_waited32(destinations: &[usize]) -> Option<bool> {
+    let waited = WAITED.try_lock().ok()?;
+    Some(waited.as_ref().is_some_and(|words| waited32_in(words, destinations)))
+}
+
+fn waited32_in(words: &std::collections::HashSet<u64>, destinations: &[usize]) -> bool {
+    destinations.iter().any(|&a| words.contains(&(a as u64 & !7)))
+}
+
+#[test]
+fn early_write32_rejects_both_halves_of_a_waited_word() {
+    let words = std::collections::HashSet::from([0x2008]);
+    assert!(!waited32_in(&words, &[0x2004, 0x2010]));
+    assert!(waited32_in(&words, &[0x2008]));
+    assert!(waited32_in(&words, &[0x2004, 0x200c]));
+}
+
 /// Notes the memory `wait` reads ([`WAITED`]).
 fn waited_at(wait: &ValueWait) {
     let (address, bytes) = wait.place();

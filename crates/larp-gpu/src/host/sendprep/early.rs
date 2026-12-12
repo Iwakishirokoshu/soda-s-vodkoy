@@ -25,6 +25,70 @@ pub(crate) enum Refusal {
     SideEffect,
     Empty,
     AlreadyReady,
+    WriteAddress,
+    WriteUnhosted,
+    WriteWaited,
+    WriteResource,
+    WriteInFlight,
+    WriteOverlap,
+}
+
+/// WRITE32 is deferred on a hosted list. It stays in the suffix, including
+/// its normal waited()/end_at_write decision and any fence signal. A newly
+/// registered wait can only split that suffix, never publish before the
+/// prefix. The guest must keep the destination live through completion.
+/// We additionally decline known waits, special mappings and aliases.
+#[derive(Default)]
+pub(crate) struct PendingWrites {
+    addresses: [usize; 8],
+    len: usize,
+}
+
+impl PendingWrites {
+    pub(crate) fn add(&mut self, at: usize) -> Result<(), Refusal> {
+        if at == 0 || at & 3 != 0 || at.checked_add(4).is_none() {
+            return Err(Refusal::WriteAddress);
+        }
+        if !self.destinations().contains(&at) {
+            *self.addresses.get_mut(self.len).ok_or(Refusal::WriteAddress)? = at;
+            self.len += 1;
+        }
+        Ok(())
+    }
+
+    fn destinations(&self) -> &[usize] {
+        &self.addresses[..self.len]
+    }
+
+    fn check(&self, written: &[(usize, usize)]) -> Result<(), Refusal> {
+        if self.len == 0 {
+            return Ok(());
+        }
+        if crate::list::early_waited32(self.destinations()).ok_or(Refusal::Busy)? {
+            return Err(Refusal::WriteWaited);
+        }
+        for &at in self.destinations() {
+            if host::touches(written, at, at + 4) {
+                return Err(Refusal::WriteInFlight);
+            }
+            if crate::pieces::holds(at as u64, 4)
+                || crate::regions::touches_owned(at, 4)
+                || crate::regions::touches_taken(at, 4)
+                || crate::bufobj::meets(at, 4)
+            {
+                return Err(Refusal::WriteResource);
+            }
+        }
+        Ok(())
+    }
+
+    // Summary reads are already widened to watch pages. A prefix with any
+    // writes, held buffers or shared refreshes is independently disallowed.
+    fn overlaps(&self, summary: &Summary) -> bool {
+        self.destinations()
+            .iter()
+            .any(|&at| summary.reads.iter().any(|&(_, lo, hi, _)| at < hi && lo < at + 4))
+    }
 }
 
 // A sufficient (stricter) form of is_cut_safe for an unknown suffix:
@@ -41,7 +105,7 @@ fn independent(s: &Summary) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn eligible(ready: &[This]) -> Result<usize, Refusal> {
+fn eligible(ready: &[This], pending: &PendingWrites) -> Result<usize, Refusal> {
     let head = ready.iter().position(|l| l.is_null()).ok_or(Refusal::AlreadyReady)?;
     if head == 0 {
         return Err(Refusal::HeadBusy);
@@ -50,7 +114,11 @@ fn eligible(ready: &[This]) -> Result<usize, Refusal> {
     // Unknown members have the independent sealed-stream proof.
     for &list in ready.iter().filter(|l| !l.is_null()) {
         for h in crate::list::host_lists_of(list) {
-            if h.deferred().copies.iter().any(|step| matches!(step, Step::Run(_) | Step::Copy(..))) {
+            if h.deferred()
+                .copies
+                .iter()
+                .any(|step| matches!(step, Step::Run(_) | Step::Copy(..)))
+            {
                 return Err(Refusal::CpuCopy);
             }
         }
@@ -59,6 +127,7 @@ fn eligible(ready: &[This]) -> Result<usize, Refusal> {
         let line = host::line();
         (line.written.clone(), line.by_copy.clone())
     };
+    pending.check(&written)?;
     let mut length = 0;
     let mut reason = Refusal::Empty;
     let mut work = false;
@@ -83,6 +152,11 @@ fn eligible(ready: &[This]) -> Result<usize, Refusal> {
             reason = why;
             break;
         }
+        if pending.overlaps(&info) {
+            // Lists before the first alias are still independent.
+            reason = Refusal::WriteOverlap;
+            break;
+        }
         work |= hosts().any(|h| !h.untouched());
         if work {
             length = index + 1;
@@ -102,7 +176,12 @@ pub(crate) struct Sent {
     trace: Option<submit_trace::Prep>,
 }
 
-pub(crate) fn send(queue: This, ready: &[This], done: impl Fn() -> bool) -> Result<Sent, Refusal> {
+pub(crate) fn send(
+    queue: This,
+    ready: &[This],
+    pending: &PendingWrites,
+    done: impl Fn() -> bool,
+) -> Result<Sent, Refusal> {
     let host = host::host().ok_or(Refusal::Queue)?;
     let start = submit_trace::stamp();
     let mut submitted = host.submitted.try_lock().map_err(|_| Refusal::Busy)?;
@@ -110,7 +189,7 @@ pub(crate) fn send(queue: This, ready: &[This], done: impl Fn() -> bool) -> Resu
     if !crate::queue::early_graphics(queue) {
         return Err(Refusal::Queue);
     }
-    let prefix = eligible(ready)?;
+    let prefix = eligible(ready, pending)?;
     if done() {
         return Err(Refusal::AlreadyReady);
     }
@@ -122,7 +201,14 @@ pub(crate) fn send(queue: This, ready: &[This], done: impl Fn() -> bool) -> Resu
     let trace = submit_trace::early_prep(ready.len(), start, acquired, prefix);
     let (taken, order) = crate::list::detach(&ready[..prefix]);
     let graphics = host.execute_late_locked(&mut submitted, taken, order, GRAPHICS, [0; 2]);
-    Ok(Sent { submitted, host, prefix, total: ready.len(), graphics, trace })
+    Ok(Sent {
+        submitted,
+        host,
+        prefix,
+        total: ready.len(),
+        graphics,
+        trace,
+    })
 }
 
 impl Sent {
@@ -134,7 +220,9 @@ impl Sent {
         assert!(!tail.iter().any(|&l| crate::list::cut_list(l)));
         submit_trace::early_tail();
         let (taken, order) = crate::list::detach(tail);
-        self.graphics += self.host.execute_late_locked(&mut self.submitted, taken, order, GRAPHICS, [0; 2]);
+        self.graphics += self
+            .host
+            .execute_late_locked(&mut self.submitted, taken, order, GRAPHICS, [0; 2]);
         drop(self.submitted);
         drop(self.trace);
         crate::dlssfg::graphics_submitted(self.host, self.graphics);
@@ -144,6 +232,38 @@ impl Sent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn write_set_is_bounded_and_never_uses_a_truncated_address() {
+        let mut pending = PendingWrites::default();
+        for at in [0, 1, usize::MAX - 3] {
+            assert_eq!(pending.add(at), Err(Refusal::WriteAddress));
+        }
+        for i in 1..=8 {
+            pending.add(4 * i).unwrap();
+        }
+        assert_eq!(pending.add(4), Ok(()));
+        assert_eq!(pending.add(36), Err(Refusal::WriteAddress));
+    }
+
+    #[test]
+    fn only_a_prefix_before_the_first_aliased_page_is_eligible() {
+        let mut pending = PendingWrites::default();
+        pending.add(0x10000).unwrap();
+        pending.add(0x3fffc).unwrap();
+        let mut s = Summary::default();
+        for (lo, hi, overlaps) in [
+            (0, 0x10000, false),
+            (0x10000, 0x20000, true),
+            (0x20000, 0x30000, false),
+            (0x30000, 0x40000, true),
+            (0x40000, 0x50000, false),
+        ] {
+            s.reads.clear();
+            s.reads.push((0, lo, hi, super::super::K_HOST));
+            assert_eq!(pending.overlaps(&s), overlaps);
+        }
+    }
 
     #[test]
     fn early_proof_is_stricter_than_the_normal_cut() {
@@ -165,7 +285,8 @@ mod tests {
 
     #[test]
     fn never_send_past_a_hole_or_without_work() {
-        assert_eq!(eligible(&[std::ptr::null()]), Err(Refusal::HeadBusy));
-        assert_eq!(eligible(&[]), Err(Refusal::AlreadyReady));
+        let empty = PendingWrites::default();
+        assert_eq!(eligible(&[std::ptr::null()], &empty), Err(Refusal::HeadBusy));
+        assert_eq!(eligible(&[], &empty), Err(Refusal::AlreadyReady));
     }
 }
