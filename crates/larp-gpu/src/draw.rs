@@ -1249,6 +1249,7 @@ struct Reads<'a> {
     named: &'a [Option<ResourceType>],
     bits: &'a [u64],
     picks: &'a [u32],
+    table_locked: bool,
 }
 
 impl Reads<'_> {
@@ -6872,7 +6873,7 @@ impl State {
                 .filter(|s| s.table == table)
                 .map_or(Described::None, |s| s.described);
             // (Not while the title rewrites that table: `crate::list::thin`.)
-            let _table = match described {
+            let table_guard = match described {
                 Described::Persistent(i) => crate::list::table_reading(i),
                 _ => None,
             };
@@ -6911,7 +6912,12 @@ impl State {
                 }
                 &selected[..]
             };
-            let reads = Reads { named: &table_plan.named, bits: &table_plan.named_bits, picks };
+            let reads = Reads {
+                named: &table_plan.named,
+                bits: &table_plan.named_bits,
+                picks,
+                table_locked: table_guard.is_some(),
+            };
             let lent = self.lent.take().unwrap_or_default();
             let mut built = std::mem::replace(self.built_mut(compute, at), lent);
             let stood = self.stand(list, host, heap, heap_key, staged_here, (table, first, described), now, reads, &mut built);
@@ -7395,7 +7401,14 @@ impl State {
             let i = usize::from(built.at[k as usize]) - 1;
             let e = built.entries[i];
             worked += 1;
-            if let Some(lasts) = state.read_entry(list, title(k), built.words[k as usize], handle(k), entry_kind(e)) {
+            if let Some(lasts) = state.read_entry(
+                list,
+                title(k),
+                built.words[k as usize],
+                handle(k),
+                entry_kind(e),
+                reads.table_locked,
+            ) {
                 built.entries[i] = e & !(OWED | 3 << LASTS_SHIFT) | (lasts as u32) << LASTS_SHIFT;
                 built.lasts_mask |= 1u8 << (lasts as u8);
                 built.owed -= 1;
@@ -7498,13 +7511,15 @@ impl State {
         word: u32,
         handle: u64,
         kind: ResourceType,
+        table_locked: bool,
     ) -> Option<Lasts> {
         use crate::descriptor::stage;
         if title.is_none() {
             return Some(Lasts::List);
         }
-        if let Some(r) = crate::descriptor::staged_record(handle)
-            && let Some(q) = stage::quick(&r)
+        let slot = crate::descriptor::staged_slot(handle);
+        if let Some(r) = &slot.record
+            && let Some(q) = stage::quick(r)
             && q.index == word
             && let Some(n) = stage::numbered(word)
         {
@@ -7512,11 +7527,11 @@ impl State {
                 && let Some(lasts) = self.seen.ready(list, n, kind, q.texture)
             {
                 #[cfg(feature = "diagnostics")]
-                self.repeat_checked(list, &r, !q.texture);
+                self.repeat_checked(list, r, !q.texture);
                 count_view(Sight::Repeat);
                 return Some(lasts);
             }
-            if let Some(taken) = stage::find(&r, &self.live)
+            if let Some(taken) = stage::find(r, &self.live)
                 && taken.index() == word
             {
                 return match readable(list, kind, taken.view(), Some(&taken), Some(&mut self.tex_reads), true) {
@@ -7528,7 +7543,7 @@ impl State {
                 };
             }
         }
-        match crate::descriptor::view(handle) {
+        match slot.fallback_view(table_locked) {
             Some(View::Constant(..)) | None => Some(Lasts::List),
             Some(view) => readable(list, kind, &view, None, Some(&mut self.tex_reads), true).map(Steady::lasts),
         }

@@ -10,6 +10,7 @@ enum Step {
 
 thread_local! {
     static SPINS: Cell<u32> = const { Cell::new(0) };
+    static COPIES: Cell<usize> = const { Cell::new(0) };
     static STEPS: RefCell<Option<Sender<(Step, Sender<()>)>>> = const { RefCell::new(None) };
 }
 
@@ -40,8 +41,53 @@ pub(super) fn sleep(duration: Duration) {
 
 pub(super) fn read_words<const N: usize>(handle: u64) -> [u32; N] {
     let words = super::read_words(handle);
+    COPIES.set(COPIES.get() + 1);
     pause_at(Step::Copied);
     words
+}
+
+#[test]
+fn fallback_reuses_only_an_unchanged_locked_table_slot() {
+    use super::{View, staged_slot, write_record};
+    let mut slot = [0u64; 4];
+    let handle = slot.as_mut_ptr() as u64;
+    let mut desc = [0; 16];
+    desc[10] = 0x2000;
+    assert!(write_record(handle, View::Placed(false, [0; 14], desc)));
+
+    // Other parallel tests can write unrelated slots in the same stripe.
+    let probe = (0..64)
+        .find_map(|_| {
+            let probe = staged_slot(handle);
+            COPIES.set(0);
+            let view = probe.fallback_view(true);
+            if super::stripe(handle).load(std::sync::atomic::Ordering::Acquire) != probe.version {
+                return None;
+            }
+            assert!(matches!(view, Some(View::Placed(_, _, d)) if d[10] == 0x2000));
+            assert_eq!(COPIES.get(), 0);
+            Some(probe)
+        })
+        .expect("no stable read of the test slot");
+    assert!(matches!(probe.fallback_view(false), Some(View::Placed(_, _, d)) if d[10] == 0x2000));
+    assert!(COPIES.get() >= 1);
+
+    // A later device write must win even when the table guard is still held.
+    assert!(write_record(handle, View::Constant(0x4000, 256)));
+    assert!(matches!(probe.fallback_view(true), Some(View::Constant(0x4000, 256))));
+    assert!(staged_slot(handle).record.is_none());
+}
+
+#[test]
+fn fallback_treats_empty_and_expired_views_as_absent() {
+    let mut slot = [0u64; 4];
+    let handle = slot.as_mut_ptr() as u64;
+    assert!(super::staged_slot(handle).fallback_view(true).is_none());
+    super::write_words(handle, u32::MAX, 1, Some([0; 5]));
+    let expired = super::staged_slot(handle);
+    assert!(expired.record.is_some());
+    assert!(expired.fallback_view(true).is_none());
+    assert!(expired.fallback_view(false).is_none());
 }
 
 #[test]

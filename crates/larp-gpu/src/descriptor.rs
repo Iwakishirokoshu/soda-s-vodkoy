@@ -1333,6 +1333,12 @@ const READ_SPINS: u32 = 2048;
 /// generation; 8: a view's whole record), never parts of two writes
 /// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
+    read_versioned::<N>(handle).0
+}
+
+/// Return the stripe value that validated these words, without a separate probe.
+#[inline]
+fn read_versioned<const N: usize>(handle: u64) -> ([u32; N], u64) {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
     #[cfg(not(test))]
@@ -1353,7 +1359,7 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
                 if again {
                     RECORDS[READS_RETRIED].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
-                return words;
+                return (words, before);
             }
         }
         #[cfg(feature = "diagnostics")]
@@ -1586,10 +1592,40 @@ pub(crate) struct Record {
 /// is no constant buffer view (those name host memory of the draw's own):
 /// what a staged view is found by (`stage`).
 pub(crate) fn staged_record(handle: u64) -> Option<Record> {
-    // (The handle is a view's descriptor slot the title passes back, 32
-    // bytes.)
-    let [tag, i, generation, a, b, c, d, e] = read_record::<8>(handle);
-    (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record { i, generation, carried: [a, b, c, d, e] })
+    staged_slot(handle).record
+}
+
+/// One staging probe, local to the current bind. Never retain a resolved view.
+pub(crate) struct StagedSlot {
+    pub(crate) record: Option<Record>,
+    handle: u64,
+    version: u64,
+}
+
+#[inline]
+pub(crate) fn staged_slot(handle: u64) -> StagedSlot {
+    let ([tag, i, generation, a, b, c, d, e], version) = read_versioned::<8>(handle);
+    let record = (tag == VIEW_TAG && generation >> KIND_SHIFT != CONSTANT).then_some(Record {
+        i,
+        generation,
+        carried: [a, b, c, d, e],
+    });
+    StagedSlot { record, handle, version }
+}
+
+impl StagedSlot {
+    /// Only a locked persistent table excludes title rewrites. Check the stripe
+    /// for individual writes too, and still resolve the resource generation.
+    /// An inline constant owes no read, just like an empty slot.
+    #[inline]
+    pub(crate) fn fallback_view(&self, table_locked: bool) -> Option<View> {
+        use std::sync::atomic::Ordering::Acquire;
+        if table_locked && stripe(self.handle).load(Acquire) == self.version {
+            self.record.as_ref().and_then(view_of_record)
+        } else {
+            view(self.handle)
+        }
+    }
 }
 
 /// Decoded 32-byte slot record from pre-read `[u64; 4]` words, covering both
