@@ -2533,11 +2533,23 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
-    /// Diagnostics (the bind path's repeat check, `crate::draw`): the buffer
-    /// object this is the copy of.
-    #[cfg(feature = "diagnostics")]
+    /// The buffer object whose open writes must be noted when holding this copy.
     pub(crate) fn object(&self) -> Option<&Arc<crate::bufobj::Object>> {
         self.uploaded.as_ref()
+    }
+
+    #[cfg(all(test, not(feature = "diagnostics")))]
+    pub(crate) fn heap_copy_for_test(start: usize, fed: bool) -> Arc<Self> {
+        let len = 1 << 16;
+        if fed {
+            return Arc::new(Self::fed_copy(start as u64, len).expect("fed heap"));
+        }
+        let object = crate::bufobj::Object::new(
+            start, len as usize, 0, 0, crate::bufobj::Heap::WcHeap, false, false,
+        );
+        let copy = Self::uploaded_copy(object).expect("uploaded copy");
+        assert!(copy.object_direct.is_some(), "test requires an actual GPU_UPLOAD mapping");
+        Arc::new(copy)
     }
 
     /// The copy of the buffer object `object` (`crate::bufobj`): as

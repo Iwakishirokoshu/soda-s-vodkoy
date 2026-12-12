@@ -6546,14 +6546,7 @@ impl DeferredRefreshBatch<'_> {
             crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
             return;
         }
-        let first = match self.deferred.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
-            }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
-        lately.store(copy, Ordering::Relaxed);
+        let first = self.deferred.hold_uncached(copy, shadow, lately);
         #[cfg(feature = "diagnostics")]
         {
             use crate::descriptor::host::drawstat;
@@ -6564,6 +6557,34 @@ impl DeferredRefreshBatch<'_> {
 }
 
 impl Deferred {
+    /// A miss in the list's small direct-mapped cache can still hit the
+    /// owning map. Publish the cache entry only after the list holds the Arc.
+    #[inline]
+    fn hold_uncached(
+        &mut self,
+        copy: usize,
+        shadow: &Arc<crate::shadow::Shadow>,
+        lately: &std::sync::atomic::AtomicUsize,
+    ) -> bool {
+        let first = match self.copies_held.entry(copy) {
+            std::collections::hash_map::Entry::Vacant(v) => {
+                v.insert(shadow.clone());
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        };
+        lately.store(copy, Ordering::Relaxed);
+        first
+    }
+
+    fn note_open_use(&mut self, object: &Arc<crate::bufobj::Object>) -> bool {
+        if self.open_uses.iter().any(|o| Arc::ptr_eq(o, object)) {
+            return false;
+        }
+        self.open_uses.push(object.clone());
+        true
+    }
+
     /// Holds `buffer` (`size` bytes of upload memory) until the list is
     /// reset.
     fn hold_upload(&mut self, buffer: ID3D12Resource, size: u64) {
@@ -15562,6 +15583,27 @@ impl HostList {
         f(&mut batch);
     }
 
+    /// Second pass over the heap's fed and uploaded copies in their original
+    /// order. Diagnostics keep Shadow::owned_use for per-range reads and rings.
+    #[cfg(not(feature = "diagnostics"))]
+    pub(crate) fn hold_heap_copies(&self, copies: &[&Arc<crate::shadow::Shadow>]) {
+        if copies.is_empty() {
+            return;
+        }
+        self.defer_refresh_batch(|batch| {
+            for &shadow in copies {
+                batch.hold_plain(shadow);
+                // A write can open after an earlier bind, even on a cache hit.
+                // lock_open only reads an atomic. Do not re-lock the list here.
+                if let Some(object) = shadow.object()
+                    && object.lock_open()
+                {
+                    batch.deferred.note_open_use(object);
+                }
+            }
+        });
+    }
+
     /// Brings exactly `[address, address + len)` of a buffer's host copy up
     /// to date when the list is submitted, copied whole (`Step::Exact`),
     /// once per range until a title copy intervenes; keeps the copy alive
@@ -15990,15 +16032,12 @@ impl HostList {
     /// write lock on it is open: noted once per object, and counted.
     /// Whether this was the list's first such use of it.
     pub(crate) fn note_open_use(&self, object: &std::sync::Arc<crate::bufobj::Object>) -> bool {
-        let mut d = self.deferred();
-        if d.open_uses.iter().any(|o| std::sync::Arc::ptr_eq(o, object)) {
-            return false;
-        }
-        d.open_uses.push(object.clone());
-        drop(d);
+        let first = self.deferred().note_open_use(object);
         #[cfg(feature = "diagnostics")]
-        crate::bufobj::used_open(object);
-        true
+        if first {
+            crate::bufobj::used_open(object);
+        }
+        first
     }
 
     /// Diagnostics (the repeat check): whether the list noted a use of
@@ -16045,16 +16084,7 @@ impl HostList {
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
-            let mut deferred = self.deferred();
-            let first = match deferred.copies_held.entry(copy) {
-                std::collections::hash_map::Entry::Vacant(v) => {
-                    v.insert(shadow.clone());
-                    true
-                }
-                std::collections::hash_map::Entry::Occupied(_) => false,
-            };
-            lately.store(copy, Ordering::Relaxed);
-            first
+            self.deferred().hold_uncached(copy, shadow, lately)
         };
         #[cfg(feature = "diagnostics")]
         {
@@ -22094,6 +22124,9 @@ mod borderless_tests {
         assert!(!short(true, true, true));
     }
 }
+
+#[cfg(test)]
+mod heap_hold_tests;
 
 #[cfg(test)]
 mod lazy_touch_and_submit_tests {

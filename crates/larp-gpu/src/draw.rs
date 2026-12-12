@@ -5427,8 +5427,16 @@ impl State {
         list.defer_refresh_batch(|batch| {
             for (shadow, from, to) in flat.iter() {
                 if shadow.only_held() {
-                    if cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded() {
+                    let fed = shadow.fed();
+                    if cfg!(feature = "diagnostics") || fed || shadow.has_uploaded() {
+                        #[cfg(feature = "diagnostics")]
                         deferred_holds.push((shadow, *from, to - from));
+                        #[cfg(not(feature = "diagnostics"))]
+                        deferred_holds.push(shadow);
+                        if trace.start != 0 {
+                            trace.fed += usize::from(fed);
+                            trace.uploaded += usize::from(!fed && shadow.has_uploaded());
+                        }
                     } else {
                         batch.hold_plain(shadow);
                     }
@@ -5440,15 +5448,14 @@ impl State {
             }
         });
         trace.batched = stamp();
+        #[cfg(not(feature = "diagnostics"))]
+        {
+            list.hold_heap_copies(&deferred_holds);
+            drop(deferred_holds);
+        }
+        #[cfg(feature = "diagnostics")]
         for (shadow, from, len) in deferred_holds {
             shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
-            if trace.start != 0 {
-                if shadow.fed() {
-                    trace.fed += 1;
-                } else if shadow.has_uploaded() {
-                    trace.uploaded += 1;
-                }
-            }
         }
         pass.finish();
         trace.record(frame, id);

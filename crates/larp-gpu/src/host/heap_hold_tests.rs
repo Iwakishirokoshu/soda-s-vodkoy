@@ -1,0 +1,94 @@
+use super::{Arc, pix_test_support::mock_host_list};
+use crate::bufobj::{Heap, Object};
+
+#[test]
+fn open_uses_are_unique_by_identity_in_first_use_order() {
+    let (list, log) = mock_host_list();
+    let object = || Object::new(0x10000, 256, 0, 0, Heap::WcHeap, false, false);
+    let (a, b) = (object(), object());
+    assert!(list.note_open_use(&a));
+    assert!(!list.deferred().note_open_use(&a));
+    assert!(list.deferred().note_open_use(&b));
+    assert!(!list.note_open_use(&b));
+    let used = list.take_open_uses();
+    assert_eq!(used.len(), 2);
+    assert!(Arc::ptr_eq(&used[0], &a) && Arc::ptr_eq(&used[1], &b));
+    assert!(list.deferred().note_open_use(&a));
+    list.clear();
+    assert!(list.take_open_uses().is_empty());
+    log.assert_no_failures();
+}
+
+#[cfg(not(feature = "diagnostics"))]
+#[test]
+#[ignore = "requires a D3D12 GPU with GPU_UPLOAD support and LARP_OBJECT_DIRECT=1"]
+fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
+    use super::{HELD_LATELY, HostList, PreludeNotes, Touch};
+    use crate::askwhy::{Ask, Who};
+    use crate::bufobj::{lock_closing, lock_opened};
+    use crate::shadow::{Shadow, objdirect};
+    use std::sync::atomic::Ordering::Relaxed;
+
+    // More copies than cache entries guarantees collisions. No title bytes
+    // are read: the lists only retain the resources and track dependencies.
+    let copies: Vec<_> = (0..HELD_LATELY + 4)
+        .map(|i| Shadow::heap_copy_for_test((i + 1) << 16, i == 1))
+        .collect();
+    let (single, _) = mock_host_list();
+    let (batch, _) = mock_host_list();
+    let compare = |items: &[&Arc<Shadow>]| {
+        for &shadow in items {
+            let (start, len) = shadow.span();
+            shadow.owned_use(&single, start, len, Ask::sized(Who::HeapViews, len));
+        }
+        batch.hold_heap_copies(items);
+        let cache = |list: &HostList| list.held_lately.each_ref().map(|v| v.load(Relaxed));
+        assert_eq!(cache(&single), cache(&batch));
+        let a = single.deferred();
+        let b = batch.deferred();
+        assert_eq!(a.copies_held.len(), b.copies_held.len());
+        for (key, value) in &a.copies_held {
+            assert!(Arc::ptr_eq(value, &b.copies_held[key]));
+        }
+        assert_eq!(a.open_uses.len(), b.open_uses.len());
+        for (x, y) in a.open_uses.iter().zip(&b.open_uses) {
+            assert!(Arc::ptr_eq(x, y));
+        }
+    };
+    let first = &copies[0];
+    let object = first.object().unwrap();
+    compare(&[]);
+    compare(&[first]);
+    assert!(batch.deferred().open_uses.is_empty());
+    lock_opened(object);
+    compare(&[first, first]); // A held_lately hit must still see the open write.
+    assert_eq!(batch.deferred().open_uses.len(), 1);
+    let other = copies[2].object().unwrap();
+    lock_opened(other);
+    let all: Vec<_> = copies.iter().collect();
+    compare(&all);
+    compare(&all);
+    assert_eq!(batch.deferred().open_uses.len(), 2);
+    assert!(lock_closing(object) && lock_closing(other));
+    let touch = |list| Touch::of(&[list], None, &PreludeNotes::default(), 0).held;
+    assert_eq!(touch(&single), touch(&batch));
+    assert_eq!(touch(&batch).len(), copies.len());
+    for held in batch.deferred().copies_held.values() {
+        objdirect::note_reader(held, 0, 7);
+        objdirect::note_reader(held, 1, 9);
+    }
+    for copy in &copies {
+        assert_eq!(Arc::strong_count(copy), 3);
+        if !copy.fed() {
+            assert_eq!(objdirect::prior_readers(copy, 10), [7, 9]);
+        }
+    }
+    single.clear();
+    batch.clear();
+    assert!(touch(&batch).is_empty());
+    assert!(batch.take_open_uses().is_empty());
+    assert!(copies.iter().all(|c| Arc::strong_count(c) == 1));
+    compare(&all);
+    assert_eq!(touch(&batch).len(), copies.len());
+    assert!(batch.take_open_uses().is_empty());
+}
