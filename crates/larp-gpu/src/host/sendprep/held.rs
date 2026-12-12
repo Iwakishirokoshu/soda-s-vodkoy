@@ -5,6 +5,7 @@ use crate::host::{self, Step};
 use crate::list::Detached;
 use crate::submit_trace::{detail, stamp};
 use std::sync::OnceLock;
+pub(crate) mod review;
 
 // Trial only. Promote or remove after comparing first physical send,
 // total idle time and long frames against the unsplit release.
@@ -39,7 +40,7 @@ struct Part {
     end: bool,
     gpu: bool,
     setup: bool,
-    effect: bool,
+    effects: u16,
 }
 
 // The first group should contain real work and leave substantial preparation
@@ -55,7 +56,7 @@ fn boundary(parts: &[Part], minimum: usize) -> Result<usize, Skip> {
     let mut prefix = 0;
     for (i, p) in parts.iter().enumerate() {
         prefix += p.weight;
-        if p.effect || total - prefix < total.div_ceil(3) {
+        if p.effects != 0 || total - prefix < total.div_ceil(3) {
             break;
         }
         setup |= p.setup;
@@ -76,13 +77,18 @@ fn canonical(n: usize, order: &[usize]) -> bool {
     n <= LIMIT && order.iter().copied().eq(0..n)
 }
 
-fn candidate(lists: &[Detached], order: &[usize], minimum: usize) -> Result<usize, Skip> {
+fn candidate(
+    lists: &[Detached],
+    order: &[usize],
+    minimum: usize,
+    parts: &mut [Part; LIMIT],
+    traced: bool,
+) -> Result<usize, Skip> {
     // detach_parts appends in physical order except when a list is named
     // twice. Never duplicate, drop or reorder a non-canonical submission.
     if !canonical(lists.len(), order) {
         return Err(Skip::Order);
     }
-    let mut parts = [Part::default(); LIMIT];
     for (slot, list) in parts.iter_mut().zip(lists) {
         let h = list.host();
         let repeat = h.repeat();
@@ -103,23 +109,19 @@ fn candidate(lists: &[Detached], order: &[usize], minimum: usize) -> Result<usiz
             end: list.ends_title_list(),
             gpu: !d.kept.is_empty() || !d.textures.is_empty(),
             setup: repeat.syncs,
-            effect: d.ends_at_write
-                || !d.writes.is_empty()
-                || !d.backs.is_empty()
-                || !d.readbacks.is_empty()
-                || !d.held.is_empty()
-                || !d.horizon.is_empty()
-                || d.rr_snapshot.is_some()
-                || h.hudless() != 0,
+            effects: review::effects(&d, h.hudless() != 0, traced),
         };
     }
     boundary(&parts[..lists.len()], minimum)
 }
 
-pub(in crate::host) struct Plan {
-    cut: usize,
-    start: u64,
-    planned: u64,
+pub(in crate::host) enum Plan {
+    Live {
+        cut: usize,
+        start: u64,
+        planned: u64,
+    },
+    ReviewOnly,
 }
 
 /// Stage one uses only immutable metadata after the real wait/coalescing
@@ -138,20 +140,33 @@ pub(in crate::host) fn plan(
         return None;
     }
     let start = stamp();
+    let mut parts = [Part::default(); LIMIT];
     let result = if crate::pix::capturing() {
         Err(Skip::Opaque)
     } else {
-        candidate(lists, order, super::split().min_weight as usize)
+        candidate(
+            lists,
+            order,
+            super::split().min_weight as usize,
+            &mut parts,
+            start != 0,
+        )
     };
     let planned = stamp();
     match result {
-        Ok(cut) => Some(Plan {
+        Ok(cut) => Some(Plan::Live {
             cut,
             start,
             planned,
         }),
         Err(code) => {
             detail::held_plan(code as u64, 0, [start, planned, 0]);
+            if start != 0 && code == Skip::NoBoundary {
+                detail::held_rejected(review::masks(&parts[..lists.len()]));
+                if review::sample() {
+                    return Some(Plan::ReviewOnly);
+                }
+            }
             None
         }
     }
@@ -161,8 +176,19 @@ impl Plan {
     /// Stage two uses the same in-flight ranges and dependency rules as
     /// sendprep. No state is consumed until the entire cut has passed.
     pub(in crate::host) fn check(self, lists: &[Detached]) -> Option<usize> {
+        let Self::Live {
+            cut,
+            start,
+            planned,
+        } = self
+        else {
+            // Same lock and LINE snapshot as the live planner. A rejected
+            // release always stays intact, even if a replay finds a cut.
+            detail::held_review(review::snapshot(lists));
+            return None;
+        };
         let locked = stamp();
-        let (head, tail) = lists.split_at(self.cut);
+        let (head, tail) = lists.split_at(cut);
         let (written, by_copy) = {
             let line = host::line();
             (line.written.clone(), line.by_copy.clone())
@@ -189,8 +215,8 @@ impl Plan {
         } else {
             1
         };
-        detail::held_plan(code, self.cut, [self.start, self.planned, locked]);
-        (code == 1).then_some(self.cut)
+        detail::held_plan(code, cut, [start, planned, locked]);
+        (code == 1).then_some(cut)
     }
 }
 
@@ -229,7 +255,7 @@ mod tests {
         assert_eq!(boundary(&parts, 256), Ok(3));
         parts[3].setup = true;
         assert_eq!(boundary(&parts, 256), Ok(4));
-        parts[2].effect = true;
+        parts[2].effects = 1;
         assert_eq!(boundary(&parts, 256), Err(Skip::NoBoundary));
         parts[0].setup = true;
         parts[1].end = true;

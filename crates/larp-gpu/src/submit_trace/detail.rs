@@ -236,7 +236,24 @@ pub(crate) fn held_plan(code: u64, cut: usize, times: [u64; 3]) {
     }
 }
 
+use crate::host::sendprep::held::review::Snapshot;
+
+pub(crate) fn held_rejected(mut fields: [u64; 18]) {
+    if let Some(out) = OUT.get() {
+        fields[0] = RELEASE.get();
+        publish(out, Event::Detail(Row::HeldRejected(fields)));
+    }
+}
+
+pub(crate) fn held_review(snapshot: Box<Snapshot>) {
+    if let Some(out) = OUT.get() {
+        publish(out, Event::Detail(Row::HeldReview(RELEASE.get(), snapshot)));
+    }
+}
+
 pub(super) enum Row {
+    HeldRejected([u64; 18]),
+    HeldReview(u64, Box<Snapshot>),
     HeldPlan([u64; 7]),
     HeapPlan([u64; 9]),
     Outside([u64; 5]),
@@ -249,6 +266,8 @@ pub(super) enum Row {
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
     writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
+    writeln!(w, "#D\trelease\tlists\tweight\tweighted\tends\tgpu\tsetup\twrite_end\tvalue\ttimestamp\tmapped\tquery\tbacks\treadbacks\tkeep\thorizon\trr\thudless")?;
+    writeln!(w, "#J\trelease\tcut\tweight\tdependency\tcapture_ticks")?;
     writeln!(
         w,
         "#H\tgroup\tplan\twrites\tcode\trequest\tcopied\tworker\tready\tconsume"
@@ -279,6 +298,13 @@ impl Row {
         }
         match self {
             Self::HeldPlan(v) => line(w, 'V', &v),
+            Self::HeldRejected(v) => line(w, 'D', &v),
+            Self::HeldReview(release, snapshot) => {
+                for values in snapshot.report(release) {
+                    line(w, 'J', &values)?;
+                }
+                Ok(())
+            }
             Self::HeapPlan(v) => line(w, 'H', &v),
             Self::Outside(v) => line(w, 'B', &v),
             Self::Released(v) => line(w, 'R', &v),
@@ -327,6 +353,8 @@ mod tests {
         let mut bytes = Vec::new();
         header(&mut bytes, 10_000_000).unwrap();
         for row in [
+            Row::HeldPlan([7; 7]),
+            Row::HeldRejected([7; 18]),
             Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),
             Row::Outside([1, 2, 9, 8, 1]),
             Row::Released([7, 3, 1, 1, 3, 1, 1, 0, 0]),
