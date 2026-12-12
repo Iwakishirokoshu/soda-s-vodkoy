@@ -5186,6 +5186,8 @@ impl State {
     /// copy. A list refreshes them where it first runs such a shader;
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
+        use crate::submit_trace::{detail::HeapViews, stamp};
+
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
         let id = list.id();
         if Self::fast_heap_tables()
@@ -5230,6 +5232,7 @@ impl State {
         let Some(pass) = HeapPass::begin(&CLAIMED, &COMPLETED, &WHOLE_PASS, frame) else {
             return Some(gpu);
         };
+        let mut trace = HeapViews { start: stamp(), ..Default::default() };
         let started = std::time::Instant::now();
         // Diagnostics: the pass is a phase of its own (`crate::vmcalls`).
         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::HeapPass);
@@ -5253,6 +5256,11 @@ impl State {
         let ended = crate::descriptor::ended_count();
         let changes = crate::descriptor::stage::changes_in(picks.seq, seq);
         let entries = crate::descriptor::ended_in(picks.ended, ended);
+        trace.first = picks.passes == 0;
+        trace.changes_lost = changes.is_none();
+        trace.ended_lost = entries.is_none();
+        trace.watches = picks.by_watch.len();
+        trace.before = picks.spans.spans.len();
         let mut slots = host.buffer_changes();
         let mut why = [0u64; 5];
         let all = match (picks.passes, changes, entries) {
@@ -5264,11 +5272,14 @@ impl State {
                 let released = slots.len();
                 if !changes.is_empty() {
                     let changes = joined(changes);
+                    trace.joined = changes.len();
+                    trace.scan = stamp();
                     for (watch, at) in &picks.by_watch {
                         if meets(&changes, *watch) {
                             slots.extend(at.iter().copied());
                         }
                     }
+                    trace.scanned = stamp();
                 }
                 why[0] = written as u64;
                 why[1] = (released - written) as u64;
@@ -5317,6 +5328,8 @@ impl State {
         for (count, n) in HEAP_PASS_WHY.iter().zip(why) {
             count.fetch_add(n, Ordering::Relaxed);
         }
+        trace.slots = slots.len();
+        trace.selected = stamp();
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5424,10 +5437,14 @@ impl State {
         }
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
+        trace.mirrored = stamp();
+        trace.rebuilt = picks.spans.flat.is_none();
         // Each recording holds its own reference while other lists update the heap.
         let flat = picks.spans.snapshot().clone();
         drop(kept);
         let spans_len = flat.len();
+        trace.copies = spans_len;
+        trace.snapshot = stamp();
         // HeapPass admits a frame once, and SpanSet emits one range per live
         // Shadow, even for aliased views. This already limits whole refreshes
         // to one per copy per frame. Unwatched memory still needs every frame
@@ -5443,14 +5460,24 @@ impl State {
                     }
                 } else {
                     let len = to - from;
+                    trace.refresh += 1;
                     batch.refresh(shadow, *from, len, Ask::sized(Who::HeapViews, len));
                 }
             }
         });
+        trace.batched = stamp();
         for (shadow, from, len) in deferred_holds {
             shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
+            if trace.start != 0 {
+                if shadow.fed() {
+                    trace.fed += 1;
+                } else if shadow.has_uploaded() {
+                    trace.uploaded += 1;
+                }
+            }
         }
         pass.finish();
+        trace.record(frame, id);
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

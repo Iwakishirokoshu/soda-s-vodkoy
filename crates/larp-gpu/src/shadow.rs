@@ -2105,6 +2105,7 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
+    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }

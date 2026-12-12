@@ -339,7 +339,52 @@ pub(crate) fn held_review(snapshot: Box<Snapshot>) {
     }
 }
 
+/// One W row per admitted heap pass. The recorder can run before the S scope
+/// exists, so use its own frame, list ID, thread and QPC, never issuer().
+#[derive(Default)]
+pub(crate) struct HeapViews {
+    pub start: u64,
+    pub scan: u64,
+    pub scanned: u64,
+    pub selected: u64,
+    pub mirrored: u64,
+    pub snapshot: u64,
+    pub batched: u64,
+    pub first: bool,
+    pub changes_lost: bool,
+    pub ended_lost: bool,
+    pub watches: usize,
+    pub joined: usize,
+    pub slots: usize,
+    pub before: usize,
+    pub copies: usize,
+    pub rebuilt: bool,
+    pub refresh: usize,
+    pub fed: usize,
+    pub uploaded: usize,
+}
+
+impl HeapViews {
+    fn row(self, frame: u64, list: u64, thread: u32, end: u64) -> Row {
+        let plain = self.copies - self.refresh - self.fed - self.uploaded;
+        Row::HeapViews([
+            frame, list, thread as u64, self.start, self.scan, self.scanned, self.selected,
+            self.mirrored, self.snapshot, self.batched, end, self.first as u64,
+            self.changes_lost as u64, self.ended_lost as u64, self.watches as u64,
+            self.joined as u64, self.slots as u64, self.before as u64, self.copies as u64,
+            self.rebuilt as u64, self.refresh as u64, plain as u64, self.fed as u64, self.uploaded as u64,
+        ])
+    }
+
+    pub(crate) fn record(self, frame: u64, list: u64) {
+        if self.start != 0 && let Some(out) = OUT.get() {
+            publish(out, Event::Detail(self.row(frame, list, tid(), now())));
+        }
+    }
+}
+
 pub(super) enum Row {
+    HeapViews([u64; 24]),
     Timeline([u64; 9]),
     Sweep([u64; 5]),
     HeldRejected([u64; 18]),
@@ -355,6 +400,7 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#W\tframe\tlist\ttid\tstart\tscan\tscanned\tselected\tmirrored\tsnapshot\tbatched\tend\tfirst\tchanges_lost\tended_lost\twatches\tjoined\tslots\tbefore\tcopies\trebuilt\trefresh\tplain\tfed\tuploaded")?;
     writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
     writeln!(w, "#D\trelease\tlists\tweight\tweighted\tends\tgpu\tsetup\twrite_end\tvalue\ttimestamp\tmapped\tquery\tbacks\treadbacks\tkeep\thorizon\trr\thudless")?;
     writeln!(w, "#J\trelease\tcut\tweight\tdependency\tcapture_ticks")?;
@@ -390,6 +436,7 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::HeapViews(v) => line(w, 'W', &v),
             Self::Timeline(v) => line(w, 'T', &v),
             Self::Sweep(v) => line(w, 'L', &v),
             Self::HeldPlan(v) => line(w, 'V', &v),
@@ -453,6 +500,22 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn heap_views_report_the_winning_list_and_partition_copies() {
+        let mut bytes = Vec::new();
+        header(&mut bytes, 10_000_000).unwrap();
+        HeapViews {
+            start: 10, scan: 11, scanned: 12, selected: 13, mirrored: 14, snapshot: 15,
+            batched: 16, changes_lost: true, watches: 80, slots: 120, before: 31, copies: 30,
+            rebuilt: true, refresh: 2, fed: 3, uploaded: 5, ..Default::default()
+        }.row(40, 912, 71, 17).write(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let head = text.lines().find(|l| l.starts_with("#W\t")).unwrap();
+        let row = text.lines().find(|l| l.starts_with("W\t")).unwrap();
+        assert_eq!(head.split('\t').count(), row.split('\t').count());
+        assert_eq!(row, "W\t40\t912\t71\t10\t11\t12\t13\t14\t15\t16\t17\t0\t1\t0\t80\t0\t120\t31\t30\t1\t2\t20\t3\t5");
+    }
+
     #[test]
     fn merged_sources_and_physical_calls_have_separate_keys() {
         let mut bytes = Vec::new();
