@@ -2490,6 +2490,17 @@ impl Module {
                 }
             }
             Op::Call(f, args)
+                if args.len() == 4 && self.funcs[*f as usize].name == "dx.op.tertiary.i32" =>
+            {
+                // Only Ubfe is bounded by the field mask. Ibfe can sign-extend
+                // to u32::MAX even for a one-bit field.
+                match (self.int_k(args[0]), self.int_k(args[1])) {
+                    (Some((32, 51 | 52)), Some((32, 0))) => 0,
+                    (Some((32, 52)), Some((32, w))) if w < 32 => (1u32 << w) - 1,
+                    _ => u32::MAX,
+                }
+            }
+            Op::Call(f, args)
                 if args.len() == 3
                     && self.funcs[*f as usize].name == "dx.op.binary.i32"
                     && self.int_k(args[0]) == Some((32, 40)) =>
@@ -4282,6 +4293,24 @@ mod tests {
     use std::collections::HashMap;
 
     use super::*;
+
+    #[test]
+    fn umin_preserves_signed_bfe_and_folds_unsigned_bfe_only_with_a_known_bound() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let x = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let (zero, six, limit) = (s.m.i32(0), s.m.i32(6), s.m.i32(63));
+        for (opcode, width, bound) in [
+            (51, six, u32::MAX), (52, six, 63), (51, zero, 0), (52, zero, 0), (52, x, u32::MAX),
+        ] {
+            let field = s.op(b, "tertiary.i32", Attr::ReadNone, s.t.i32, opcode, &[width, zero, x]);
+            assert_eq!(s.m.max_u32_bound(field, 4), bound);
+            let V::Inst(i) = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[field, limit])
+                else { unreachable!() };
+            assert_eq!(s.m.simplify(i, &mut false), (bound <= 63).then_some(field));
+        }
+    }
 
     #[test]
     fn umin_preserves_unknown_and_overflowing_addresses() {
