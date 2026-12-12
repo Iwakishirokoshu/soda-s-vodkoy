@@ -225,7 +225,19 @@ pub(crate) fn heap_plan(id: u64, writes: usize, code: u64, times: [u64; 4]) {
     }
 }
 
+/// One verdict per eligible release, including a refusal before touching
+/// the queue. Multiple G rows may share this release, in submission order.
+pub(crate) fn held_plan(code: u64, cut: usize, times: [u64; 3]) {
+    if let Some(out) = OUT.get() {
+        let [start, planned, locked] = times;
+        publish(out, Event::Detail(Row::HeldPlan([
+            RELEASE.get(), code, cut as u64, start, planned, locked, now(),
+        ])));
+    }
+}
+
 pub(super) enum Row {
+    HeldPlan([u64; 7]),
     HeapPlan([u64; 9]),
     Outside([u64; 5]),
     Released([u64; 9]),
@@ -236,6 +248,7 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
     writeln!(
         w,
         "#H\tgroup\tplan\twrites\tcode\trequest\tcopied\tworker\tready\tconsume"
@@ -265,6 +278,7 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::HeldPlan(v) => line(w, 'V', &v),
             Self::HeapPlan(v) => line(w, 'H', &v),
             Self::Outside(v) => line(w, 'B', &v),
             Self::Released(v) => line(w, 'R', &v),

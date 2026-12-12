@@ -513,7 +513,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                     order.len()
                                 )
                             });
-                            host.execute_late(lists, order, hq, after);
+                            host.execute_late(lists, order, hq, after, all);
                         } else {
                             #[cfg(feature = "diagnostics")]
                             crate::capture::op(q, || {

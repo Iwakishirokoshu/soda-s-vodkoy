@@ -23,6 +23,7 @@ use crate::object::This;
 use std::sync::OnceLock;
 
 pub(crate) mod early;
+pub(super) mod held;
 pub(crate) mod retro;
 
 #[derive(Clone, Copy)]

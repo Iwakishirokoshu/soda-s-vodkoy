@@ -13028,14 +13028,30 @@ impl Host {
     /// the air, at the next point where what they do can be observed
     /// ([`late`] lists those points); their host lists are reset and kept
     /// for reuse then, as a queue does for the lists it ran.
-    pub(crate) fn execute_late(&self, lists: Vec<crate::list::Detached>, order: Vec<usize>, queue: usize, after: [u64; 2]) {
+    pub(crate) fn execute_late(
+        &self,
+        mut lists: Vec<crate::list::Detached>,
+        mut order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        forced: bool,
+    ) {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return;
         }
         self.sweep(true);
+        // The queue has resolved every gate in this run. Inspect only closed
+        // metadata here. Validate against LINE after acquiring submitted.
+        let plan = sendprep::held::plan(&lists, &order, queue, forced);
         let mut submitted = self.lock_submission();
-        let n_lists = self.execute_late_locked(&mut submitted, lists, order, queue, after);
+        let n_lists = if let Some(cut) = plan.and_then(|p| p.check(&lists)) {
+            let (tail, tail_order) = sendprep::held::take_tail(&mut lists, &mut order, cut);
+            let first = self.execute_with_open_tail(&mut submitted, lists, order, queue, after, &tail);
+            first + self.execute_late_locked(&mut submitted, tail, tail_order, queue, after)
+        } else {
+            self.execute_late_locked(&mut submitted, lists, order, queue, after)
+        };
         drop(submitted);
         crate::dlssfg::graphics_submitted(self, n_lists);
     }
@@ -13051,6 +13067,18 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> usize {
+        self.execute_with_open_tail(submitted, lists, order, queue, after, &[])
+    }
+
+    fn execute_with_open_tail(
+        &self,
+        submitted: &mut [u64; 2],
+        lists: Vec<crate::list::Detached>,
+        order: Vec<usize>,
+        queue: usize,
+        after: [u64; 2],
+        open_tail: &[crate::list::Detached],
+    ) -> usize {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
             return 0;
@@ -13061,7 +13089,7 @@ impl Host {
         let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_locked(submitted, &runs, true, false, queue, after)
+            self.submit_locked(submitted, &runs, true, false, queue, after, open_tail)
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -13299,7 +13327,7 @@ impl Host {
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         self.sweep(late);
         let mut submitted = self.lock_submission();
-        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after)?;
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after, &[])?;
         Some((submitted, sent))
     }
 
@@ -13311,6 +13339,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
+        open_tail: &[crate::list::Detached],
     ) -> Option<Sent> {
         let timing = crate::long_frame::start();
         let prior_readers = *submitted;
@@ -13634,7 +13663,12 @@ impl Host {
         // work instead of serializing graphics behind a late copy fence.
         trace_phase(TracePhase::Open);
         let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
-        for l in runs.iter() {
+        // One snapshot of open objects for the entire held run, in its
+        // original order. A suffix object can be visible via the directory
+        // in the first group. Never re-upload it for the second group.
+        // The cut excludes deferred title-memory writes in the suffix.
+        // Each flight still marks its own readers with its own number.
+        for l in runs.iter().copied().chain(open_tail.iter().map(crate::list::Detached::host)) {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
             #[cfg(feature = "diagnostics")]
