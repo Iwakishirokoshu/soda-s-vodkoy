@@ -2217,7 +2217,7 @@ struct ClockState {
     /// while something sent to it is not run).
     idle: [Option<std::time::Instant>; 2],
     /// While both are idle: since when, and what [`worked`] said then.
-    none: Option<(std::time::Instant, u64)>,
+    none: Option<(std::time::Instant, u64, u64, [u64; 2])>,
     /// Per queue, the waits for the other queue put on it and not yet
     /// watched, oldest first: the signals sent on its fence before the
     /// wait, and the value of the other queue's host fence it waits for.
@@ -2329,7 +2329,7 @@ fn card_clock_watch(clock: &'static CardClock, queue: usize) {
             state.idle[queue] = Some(now);
             clock_both(&mut state);
             if state.idle[other].is_some() {
-                state.none = Some((now, worked()));
+                state.none = Some((now, worked(), crate::submit_trace::stamp(), state.sent));
             }
         }
     }
@@ -11118,8 +11118,12 @@ impl Host {
         state.sent[queue] += 1;
         // SAFETY: our queue and the clock's fence.
         let _ = self.with_queue(queue, |q| unsafe { q.Signal(&clock.fences[queue], state.sent[queue]) });
+        let sent = crate::submit_trace::stamp();
+        let seq = state.sent[queue];
+        let mut gap = None;
         if state.idle[queue].take().is_some() {
-            if let Some((since, worked_then)) = state.none.take() {
+            if let Some((since, worked_then, at, previous)) = state.none.take() {
+                gap = Some((at, previous));
                 CARD_CLOCK_US[0].fetch_add(since.elapsed().as_micros() as u64, Ordering::Relaxed);
                 CARD_CLOCK_US[1].fetch_add(worked().saturating_sub(worked_then), Ordering::Relaxed);
             }
@@ -11127,6 +11131,7 @@ impl Host {
         }
         drop(state);
         clock.sent[queue].notify_one();
+        crate::submit_trace::detail::clock(queue, seq, sent, gap);
     }
 
     /// Whether the host has what copies in the card's memory need (three
@@ -12585,6 +12590,7 @@ impl Host {
         // SAFETY: our queue and its fence.
         self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
         self.signalled[queue].store(value, Ordering::Release);
+        crate::submit_trace::detail::signal(queue, value);
         Ok(value)
     }
 
@@ -12654,7 +12660,7 @@ impl Host {
                 self.with_queue(queue, |q| {
                     let start = crate::submit_trace::stamp();
                     q.ExecuteCommandLists(lists);
-                    crate::submit_trace::executed(queue, start);
+                    crate::submit_trace::executed(queue, start, lists.len(), false);
                 });
                 return Ok(());
             };
@@ -12667,7 +12673,7 @@ impl Host {
                 if kind(&run[0]) == D3D12_COMMAND_LIST_TYPE_COMPUTE {
                     let start = crate::submit_trace::stamp();
                     native.ExecuteCommandLists(run);
-                    crate::submit_trace::executed(queue, start);
+                    crate::submit_trace::executed(queue, start, run.len(), false);
                     helpers.said.call_once(|| tracing::info!(lists = run.len(), "native COMPUTE lists submitted"));
                     continue;
                 }
@@ -12678,7 +12684,7 @@ impl Host {
                 helpers.direct.Wait(&helpers.fence, ready)?;
                 let start = crate::submit_trace::stamp();
                 helpers.direct.ExecuteCommandLists(run);
-                crate::submit_trace::executed(queue, start);
+                crate::submit_trace::executed(queue, start, run.len(), true);
                 helpers.direct.Signal(&helpers.fence, ready + 1)?;
                 native.Wait(&helpers.fence, ready + 1)?;
             }
@@ -13167,6 +13173,7 @@ impl Host {
         self.sweep(true);
         let active = enter_submit_guard();
         let mut submitted = self.lock_submission();
+        let _group = crate::submit_trace::detail::begin(crate::queues::GRAPHICS, 1, true, [0; 2]);
         let was_working = working(true);
         submitting(1, 1);
         let number = active.advance_started();
@@ -13185,10 +13192,12 @@ impl Host {
             parallel_streamline::before_copy(self, list);
         }
         let enqueue = timing.map(|_| std::time::Instant::now());
+        crate::submit_trace::detail::phase(crate::submit_trace::detail::Phase::Send);
         let fence = crate::submitzones::host(|| {
             self.send_lists(&mut submitted, crate::queues::GRAPHICS, &[list.list.cast().ok()])
         });
         self.card_sent(crate::queues::GRAPHICS);
+        drop(_group);
         if let Some((started, enqueue)) = timing.zip(enqueue) {
             crate::long_frame::submission(started, enqueue, 1);
         }
@@ -13306,6 +13315,8 @@ impl Host {
         let timing = crate::long_frame::start();
         let prior_readers = *submitted;
         let queue = if late { queue } else { crate::queues::GRAPHICS };
+        use crate::submit_trace::detail::{Phase as TracePhase, phase as trace_phase};
+        let _group = crate::submit_trace::detail::begin(queue, runs.len(), own, after);
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -13621,6 +13632,7 @@ impl Host {
         // signal all buffer/piece/heap uploads ahead of `texture_send`,
         // overlapping copy-queue PCIe DMA with `texture_send`'s CPU & graphics
         // work instead of serializing graphics behind a late copy fence.
+        trace_phase(TracePhase::Open);
         let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
         for l in runs.iter() {
             // Diagnostics: the list's uses of textures against the title's
@@ -13644,6 +13656,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        trace_phase(TracePhase::Readers);
         if crate::bufobj::direct_wanted() {
             let mut reads_directory = false;
             for list in runs {
@@ -13667,6 +13680,7 @@ impl Host {
         // `card_before`, and `Touch::of`. Any GRAPHICS-queue readback uploads
         // are returned and submitted after `texture_send` so mip/texture
         // uploads keep their original graphics-queue ordering.
+        trace_phase(TracePhase::Upload);
         let mut deferred_owned = if crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
             self.small_and_heap_send(this_submission)
@@ -13687,6 +13701,7 @@ impl Host {
             }
             readback_owned
         };
+        trace_phase(TracePhase::Mapped);
         let mapped = deferred_owned.extract_if(.., |send| send.mapped_object()).collect();
         self.send_mapped_object_uploads(this_submission, mapped, prior_readers);
         crate::shadow::direct_uploads_cut(this_submission);
@@ -13694,6 +13709,7 @@ impl Host {
         // Textures of the title's events (`crate::texevents`): their copies
         // ahead of this submission's lists, then the slots the events wrote.
         crate::submitzones::to(crate::submitzones::Place::TextureSend);
+        trace_phase(TracePhase::Textures);
         self.texture_send(this_submission, prelude_sends.as_mut());
         // Readback objects stay on the GRAPHICS queue after `texture_send`,
         // preserving their original ordering relative to mip/texture uploads.
@@ -13784,6 +13800,7 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
+                trace_phase(TracePhase::Send);
                 let start = crate::submit_trace::stamp();
                 self.behind_copies(queue);
                 crate::submit_trace::copy_ordered(queue, start);

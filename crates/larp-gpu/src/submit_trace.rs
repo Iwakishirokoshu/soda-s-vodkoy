@@ -2,6 +2,9 @@
 //! the early-preparation experiment. QPCs describe CPU events, never GPU completion.
 //! Only the immediate sendprep path owns the native calls recorded here. A cut
 //! suffix or a held submission can be released under a different title call.
+//! The companion .groups.tsv follows those parts independently of the S scope.
+
+pub(crate) mod detail;
 
 use crate::queue::system_timestamp as now;
 use crate::host::sendprep::retro;
@@ -18,10 +21,19 @@ static DROPPED: AtomicU64 = AtomicU64::new(0);
 pub(crate) fn init() {
     let Some(path) = std::env::var_os("LARP_SUBMIT_TRACE").filter(|p| !p.is_empty()) else { return };
     let start = || -> io::Result<()> {
-        let file = std::fs::File::create_new(path)?;
+        let file = std::fs::File::create_new(&path)?;
+        let mut companion = path;
+        companion.push(".groups.tsv");
+        let groups: Box<dyn Write + Send> = match std::fs::File::create_new(companion) {
+            Ok(f) => Box::new(BufWriter::with_capacity(65536, f)),
+            Err(error) => {
+                tracing::warn!(%error, "submission group trace unavailable");
+                Box::new(io::sink())
+            }
+        };
         let (tx, rx) = mpsc::sync_channel(4096);
         std::thread::Builder::new().name("cnf-submit-log".into()).spawn(move || {
-            if let Err(error) = write_trace(rx, BufWriter::with_capacity(65536, file)) {
+            if let Err(error) = write_trace(rx, BufWriter::with_capacity(65536, file), groups) {
                 tracing::warn!(%error, "submission trace stopped");
             }
         })?;
@@ -105,6 +117,7 @@ struct Batch {
 }
 
 enum Event {
+    Detail(detail::Row),
     Submit(Batch),
     Present { frame: u64, presents: u64, at: u64, interval_us: u32, dropped: u64 },
 }
@@ -407,11 +420,12 @@ pub(crate) fn copy_ordered(queue: usize, start: u64) {
     }
 }
 
-pub(crate) fn executed(queue: usize, start: u64) {
+pub(crate) fn executed(queue: usize, start: u64, lists: usize, helper: bool) {
     if start == 0 {
         return;
     }
     let end = now();
+    detail::executed(queue, helper, lists, start, end);
     sending(queue, |b| {
         b.calls += 1;
         if b.calls == 1 {
@@ -429,10 +443,11 @@ pub(crate) fn signalled(queue: usize, value: u64) {
     sending(queue, |b| b.fence = value);
 }
 
-fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
+fn write_trace(rx: Receiver<Event>, mut w: impl Write, mut groups: impl Write) -> io::Result<()> {
     let mut frequency = 0;
     // SAFETY: valid output pointer.
     unsafe { windows_sys::Win32::System::Performance::QueryPerformanceFrequency(&mut frequency) };
+    detail::header(&mut groups, frequency)?;
     writeln!(w, "#qpc_hz\t{frequency}")?;
     writeln!(w, "#P\tframe\tpresents\tat\tinterval_us\tdropped")?;
     writeln!(
@@ -443,6 +458,7 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
     // Drain in bursts instead of waking a sleeping consumer for every submit.
     loop {
         match rx.try_recv() {
+            Ok(Event::Detail(row)) => row.write(&mut groups)?,
             Ok(Event::Present { frame, presents, at, interval_us, dropped }) => {
                 writeln!(w, "P\t{frame}\t{presents}\t{at}\t{interval_us}\t{dropped}")?;
             }
@@ -526,10 +542,11 @@ fn write_trace(rx: Receiver<Event>, mut w: impl Write) -> io::Result<()> {
                 writeln!(w)?;
             }
             Err(mpsc::TryRecvError::Empty) => {
+                groups.flush()?;
                 w.flush()?;
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(mpsc::TryRecvError::Disconnected) => return w.flush(),
+            Err(mpsc::TryRecvError::Disconnected) => { groups.flush()?; return w.flush(); }
         }
     }
 }
@@ -545,7 +562,7 @@ mod tests {
         publish(&tx, Event::Present { frame: 2, presents: 3, at: 101, interval_us: 33333, dropped: 0 });
         drop(tx);
         let mut bytes = vec![];
-        write_trace(rx, &mut bytes).unwrap();
+        write_trace(rx, &mut bytes, io::sink()).unwrap();
         let text = String::from_utf8(bytes).unwrap();
         let lines: Vec<_> = text.lines().collect();
         for (header, row) in [(2, 3), (1, 4)] {

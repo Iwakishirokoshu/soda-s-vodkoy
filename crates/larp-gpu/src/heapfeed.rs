@@ -961,6 +961,7 @@ impl Feed {
             self.scratch.clear();
             return Ok(());
         };
+        let flush_start = crate::submit_trace::stamp();
         let heap_start = heap.start;
         let max_gap = if self.may_fill() { COALESCE_GAP } else { 0 };
         let mut writes = std::mem::take(&mut self.pending_small);
@@ -974,13 +975,14 @@ impl Feed {
             MAX_BRIDGED_GAP_BYTES,
             &mut blocks,
         );
-        for block in &blocks {
+        for (index, block) in blocks.iter().enumerate() {
             let block_len = (block.end - block.start) as usize;
             let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
+                    crate::submit_trace::detail::staging(flush_start, index, index);
                     retain_unflushed_writes(&mut writes, block.first);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
@@ -1023,6 +1025,7 @@ impl Feed {
             }
             self.push_queued(buffer, offset, arena, block.start, block_len as u64, 0);
         }
+        crate::submit_trace::detail::staging(flush_start, blocks.len(), blocks.len());
         writes.clear();
         if writes.capacity() > 65536 {
             writes.shrink_to(65536);

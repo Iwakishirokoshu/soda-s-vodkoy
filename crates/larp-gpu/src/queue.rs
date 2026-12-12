@@ -106,7 +106,7 @@ enum Held {
     /// host queue (`crate::queues`) the fence value from which the card has
     /// run what came before the bottom-of-pipe write that met a wait before
     /// it ([`value_met`]; 0: none).
-    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2]),
+    Run(Vec<crate::list::Detached>, Vec<usize>, [u64; 2], crate::submit_trace::detail::Origin),
     /// A signal of the queue's, due after what it holds before it.
     Signal(crate::fence::FenceRef, u64),
     /// A PIX marker/event operation ordered behind held waits/submissions.
@@ -354,9 +354,10 @@ fn submit_cut(this: This, lists: &[This]) {
         }
         {
             let mut held = lock(&queue(this).held);
-            for (waits, taken, order) in parts {
+            for (part, (waits, taken, order)) in parts.into_iter().enumerate() {
+                let origin = crate::submit_trace::detail::Origin::held(part, waits.len(), !held.is_empty());
                 held.extend(waits.into_iter().map(Held::Value));
-                held.push(Held::Run(taken, order, [0; 2]));
+                held.push(Held::Run(taken, order, [0; 2], origin));
             }
         }
         let mut waiting = lock(&WAITING);
@@ -424,7 +425,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                         // The part behind the wait goes behind the write
                         // that meets it, on whichever host queue.
                         if let Some(after) = met
-                            && let Some(Held::Run(_, _, behind)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
+                            && let Some(Held::Run(_, _, behind, _)) = held.iter_mut().find(|h| matches!(h, Held::Run(..)))
                         {
                             for (b, a) in behind.iter_mut().zip(after) {
                                 *b = (*b).max(a);
@@ -443,7 +444,9 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                             }
                         }
                     }
-                    Held::Run(mut lists, mut order, mut after) => {
+                    Held::Run(mut lists, mut order, mut after, origin) => {
+                        let _release = crate::submit_trace::detail::release();
+                        crate::submit_trace::detail::released(origin, order.len(), all);
                         // Diagnostics: the fed heap's check names the
                         // lists a released part (`crate::heapfeed::Released`).
                         #[cfg(feature = "diagnostics")]
@@ -477,7 +480,7 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                             }
                                             None => break false,
                                         },
-                                        Some(Held::Run(_, _, next_after)) => {
+                                        Some(Held::Run(_, _, next_after, _)) => {
                                             let combined_other = gate_after[other].max(next_after[other]);
                                             break combined_other <= after[other];
                                         }
@@ -494,7 +497,8 @@ fn drain_held_with(all: bool, mut on_pix: impl FnMut(&Queue, PixOp)) {
                                 // Leave an unmet gate for the outer loop, even at a forced
                                 // present: sending this run can establish its dependency.
                                 held.drain(..peek);
-                                if let Held::Run(more_lists, more_order, more_after) = held.remove(0) {
+                                if let Held::Run(more_lists, more_order, more_after, origin) = held.remove(0) {
+                                    crate::submit_trace::detail::released(origin, more_order.len(), all);
                                     after[0] = after[0].max(gate_after[0]).max(more_after[0]);
                                     after[1] = after[1].max(gate_after[1]).max(more_after[1]);
                                     let base = lists.len();
@@ -660,7 +664,7 @@ pub(crate) fn held_report() -> Vec<String> {
                 )
             }
             Some(Held::Value(wait)) => format!("{wait:?} (in memory now: {:?})", wait.now()),
-            Some(Held::Run(_, order, _)) => format!("a submission of {} lists", order.len()),
+            Some(Held::Run(_, order, _, _)) => format!("a submission of {} lists", order.len()),
             Some(Held::Signal(fence, value)) => format!("a signal of the fence {:#x} to {value}", fence.addr()),
             Some(Held::Pix(op)) => match op {
                 PixOp::SetMarker(name) => format!("a PIX marker ({name})"),
@@ -850,7 +854,7 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
         }
         let kept = hold(this, || {
             let (taken, order) = crate::list::detach(lists);
-            Held::Run(taken, order, [0; 2])
+            Held::Run(taken, order, [0; 2], Default::default())
         });
         // Diagnostics: the order submissions are made in, next to the
         // commands of the frame's `ops` file (which are in recording order).
