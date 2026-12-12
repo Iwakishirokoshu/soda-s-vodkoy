@@ -193,6 +193,43 @@ check "AMD: GE-Proton11-3-x86_64 tarball (< 11-16) is also skipped" \
   "$(pick "$home" amd)" "$experimental"
 
 home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge_renamed="$home/.local/share/Steam/compatibilitytools.d/my-ge-build"
+fake_proton "$ge_renamed" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_renamed/version"
+check "AMD: a renamed GE-Proton11-3 copy (named by its version file) is also skipped" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+experimental="$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+ge_spoof="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16"
+fake_proton "$ge_spoof" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_spoof/version"
+check "AMD: a GE-Proton11-3 copy renamed GE-Proton11-16 (version file) is also skipped" \
+  "$(pick "$home" amd)" "$experimental"
+
+home="$(fake_home)"
+ge_renamed_new="$home/.local/share/Steam/compatibilitytools.d/renamed-ge"
+fake_proton "$ge_renamed_new" fsr4
+printf '1796000000 GE-Proton11-16\n' >"$ge_renamed_new/version"
+check "AMD: a renamed GE-Proton11-16 copy (named by its version file) is picked" \
+  "$(pick "$home" amd)" "$ge_renamed_new"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/zz-backup" fsr4
+printf '1796000000 GE-Proton11-16\n' >"$home/.local/share/Steam/compatibilitytools.d/zz-backup/version"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18" fsr4
+check "AMD: the newer GE build wins over a renamed older one (sorted by build version)" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-18"
+
+home="$(fake_home)"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/aaa" fsr4
+printf '1797000000 GE-Proton11-20\n' >"$home/.local/share/Steam/compatibilitytools.d/aaa/version"
+fake_proton "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-16" fsr4
+check "AMD: a renamed newer GE build wins over an older canonical name" \
+  "$(pick "$home" amd)" "$home/.local/share/Steam/compatibilitytools.d/aaa"
+
+home="$(fake_home)"
 ge17="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17-x86_64"
 fake_proton "$ge17" fsr4
 fake_proton "$home/system-compat/proton-cachyos-slr" fsr4
@@ -229,6 +266,20 @@ check "AMD: ... and reports a skip note on stderr" \
   "yes"
 check "NVIDIA: older proton-cachyos-slr is still allowed in fallback" \
   "$(pick "$home" nvidia)" "$cachy"
+
+home="$(fake_empty_home)"
+custom="$home/.local/share/Steam/steamapps/common/Proton custom"
+fake_proton "$custom" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$custom/version"
+check "AMD: a renamed GE-Proton11-3 under steamapps/common is not picked in fallback" \
+  "$(pick "$home" amd)" ""
+
+home="$(fake_empty_home)"
+custom="$home/.local/share/Steam/steamapps/common/Proton custom"
+fake_proton "$custom" fsr4
+printf '1797000000 GE-Proton11-18\n' >"$custom/version"
+check "AMD: a renamed GE-Proton11-18 under steamapps/common is picked in fallback" \
+  "$(pick "$home" amd)" "$custom"
 
 home="$(fake_empty_home)"
 ge3="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64"
@@ -348,6 +399,13 @@ home="$(fake_home)"
 ge3="$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-3-x86_64"
 fake_proton "$ge3" fsr4
 check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): GE-Proton11-3-x86_64 is still not picked for FSR 4" \
+  "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
+
+home="$(fake_home)"
+ge_renamed="$home/.local/share/Steam/compatibilitytools.d/my-ge-build"
+fake_proton "$ge_renamed" fsr4
+printf '1784963766 GE-Proton11-3\n' >"$ge_renamed/version"
+check "AMD non-RADV (AMD_VULKAN_ICD=AMDVLK): a renamed GE-Proton11-3 copy is still not picked for FSR 4" \
   "$(pick "$home" amd "" AMD_VULKAN_ICD=AMDVLK)" "$home/.local/share/Steam/steamapps/common/Proton - Experimental"
 
 home="$(fake_home)"
@@ -504,6 +562,14 @@ check "#4000 hint: offers the newest shader-fixed GE-Proton installed" \
 got="$(hint "$home" "$logs/frame0.log" "$home/.local/share/Steam/compatibilitytools.d/GE-Proton11-17")"
 check "#4000 hint: under a shader-fixed GE-Proton, asks for a report instead" "$(holds "$got" "Please report it")" "yes"
 check "#4000 hint: under a shader-fixed GE-Proton, offers no other Proton" "$(holds "$got" "PROTONPATH=")" "no"
+
+home2="$(fake_home)"
+experimental2="$home2/.local/share/Steam/steamapps/common/Proton - Experimental"
+fake_proton "$home2/.local/share/Steam/compatibilitytools.d/renamed-ge" fsr4
+printf '1797000000 GE-Proton11-18\n' >"$home2/.local/share/Steam/compatibilitytools.d/renamed-ge/version"
+got="$(hint "$home2" "$logs/frame0.log" "$experimental2")"
+check "#4000 hint: a renamed shader-fixed GE-Proton is offered" \
+  "$(holds "$got" "PROTONPATH=$home2/.local/share/Steam/compatibilitytools.d/renamed-ge ")" "yes"
 
 check "#4000 hint: silent when a swap chain was made" "$(hint "$home" "$logs/presented.log" "$experimental")" "rc=0"
 check "#4000 hint: silent for a stall in a later frame" "$(hint "$home" "$logs/later.log" "$experimental")" "rc=0"

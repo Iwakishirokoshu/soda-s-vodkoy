@@ -259,21 +259,39 @@ larp_using_radv() {
   return 0
 }
 
+# "<major> <minor>" of the GE-Proton build at $1 (its directory, or a bare
+# folder name): the build's version file ("<timestamp> GE-Proton11-3") when
+# it has one, so a renamed folder still names its build there, else the
+# folder name. Status 1 when neither names a GE-Proton build.
+larp_ge_proton_build() {
+  local cand="$1" ver
+  if [[ "$cand" == */* && -f "$cand/version" ]]; then
+    ver="$(<"$cand/version")"
+    if [[ "$ver" =~ GE-Proton([0-9]+)-([0-9]+) ]]; then
+      printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+      return 0
+    fi
+  fi
+  if [[ "${cand##*/}" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+    printf '%s %s\n' "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}"
+    return 0
+  fi
+  return 1
+}
+
 # Whether the Proton directory at $1 is known to crash/abort on AMD RADV during
 # auto-selection (explicit PROTONPATH still overrides).
 larp_proton_radv_skip() {
   local cand="$1"
   local name="${cand##*/}"
-  local minor ver cachy_date
+  local ver cachy_date ge_major ge_minor
 
   # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
-  # (11-3 seen). Match both GE-Proton11-3 and official tarball names like
-  # GE-Proton11-3-x86_64.
-  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
-    minor="${BASH_REMATCH[1]}"
-    if ((10#$minor < 16)); then
-      return 0
-    fi
+  # (11-3 seen). Match official names like GE-Proton11-3-x86_64 and renamed
+  # copies alike, by the build larp_ge_proton_build names.
+  if read -r ge_major ge_minor < <(larp_ge_proton_build "$cand") \
+    && ((10#$ge_major == 11 && 10#$ge_minor < 16)); then
+    return 0
   fi
 
   # Older proton-cachyos 11.0 builds (e.g. 20261015) bundle pre-fix
@@ -292,39 +310,54 @@ larp_proton_radv_skip() {
   return 1
 }
 
-# Whether a GE-Proton folder name is a build whose vkd3d-proton has the
-# dxil-spirv structurizer fix (GE-Proton11-16 and later, GE-Proton12+): older
-# ones translate some of the title's shaders into SPIR-V a driver can crash on.
+# Whether a GE-Proton build ($1: its directory, or a folder name) is a build
+# whose vkd3d-proton has the dxil-spirv structurizer fix (GE-Proton11-16 and
+# later, GE-Proton12+): older ones translate some of the title's shaders into
+# SPIR-V a driver can crash on. The build is the one larp_ge_proton_build
+# names (version file when present, else folder name).
 larp_ge_proton_fixed() {
-  local name="${1##*/}"
-  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
-    local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
-    if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
-      return 0
-    fi
+  local major minor
+  read -r major minor < <(larp_ge_proton_build "$1") || return 1
+  if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
+    return 0
   fi
   return 1
 }
 
+# A sort key for a Proton directory: its GE-Proton build version in canonical
+# GE-Proton<major>-<minor> form when it is a GE build (by version file or
+# folder name, larp_ge_proton_build), else its folder name. Version sort on
+# this key ranks builds alike however their folders are named.
+larp_ge_proton_sort_key() {
+  local cand="$1" major minor
+  if read -r major minor < <(larp_ge_proton_build "$cand"); then
+    printf 'GE-Proton%02d-%02d\n' "$((10#$major))" "$((10#$minor))"
+  else
+    printf '%s\n' "${cand##*/}"
+  fi
+}
+
 # The newest Proton under the given Steam roots' compatibilitytools.d, or the
 # system-wide one ($LARP_SYSTEM_COMPAT_TOOLS, /usr/share/steam/compatibilitytools.d),
-# that can run FSR 4; nothing when there is none. Newest by the folder's name
-# (GE-Proton11-16 before GE-Proton11-3), whichever root it is under.
+# that can run FSR 4; nothing when there is none. Newest by build version
+# (GE-Proton11-16 before GE-Proton11-3, however their folders are named),
+# whichever root it is under.
 larp_find_fsr4_proton() {
   local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
-  local tier name
+  local tier ge_major ge_minor
   local use_radv=0
   if larp_using_radv amd; then
     use_radv=1
   fi
-  while IFS=$'\t' read -r tier name cand; do
+  while IFS=$'\t' read -r tier _ cand; do
     # GE-Proton 11 before 11-16 is never picked for FSR 4 on AMD (as in
     # v1.2.3-linux.1): besides the RADV ray-tracing crash, its vkd3d-proton's
     # dxil-spirv mistranslates some of the title's shaders on any driver.
-    # The proton-cachyos date guard stays RADV-only.
-    if [[ "$name" =~ ^GE-Proton ]] && ! larp_ge_proton_fixed "$name" \
-      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+    # The proton-cachyos date guard stays RADV-only. A renamed copy is named
+    # by its version file (larp_ge_proton_build).
+    if read -r ge_major ge_minor < <(larp_ge_proton_build "$cand") \
+      && ((10#$ge_major == 11 && 10#$ge_minor < 16)); then
       continue
     fi
     if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
@@ -341,21 +374,38 @@ larp_find_fsr4_proton() {
       done
       [[ -d "$system" ]] && compgen -G "$system/*" 2>/dev/null
     } | while IFS= read -r cand; do
-      name="${cand##*/}"
       # Prefer GE-Proton over lowercase system compatibility tools (e.g.
       # proton-cachyos-slr), which would otherwise outrank uppercase "GE-*"
       # under reverse ASCII version sort regardless of build recency.
       # (Only a GE-Proton with the shader translation fix; older ones go
-      # with the rest.)
-      if [[ "$name" == GE-Proton* ]] && larp_ge_proton_fixed "$name"; then
+      # with the rest.) Within a tier, candidates sort by build version
+      # (larp_ge_proton_sort_key), so a renamed folder does not outrank a
+      # newer canonical name.
+      if larp_ge_proton_fixed "$cand"; then
         tier=2
       else
         tier=1
       fi
-      printf '%s\t%s\t%s\n' "$tier" "$name" "$cand"
+      printf '%s\t%s\t%s\n' "$tier" "$(larp_ge_proton_sort_key "$cand")" "$cand"
     done | sort -t$'\t' -k1,1nr -k2,2Vr
   )
   return 1
+}
+
+# Whether the Proton directory $1 is skipped on RADV ($2 = 1 when RADV is in
+# use): when it is, its folder name is recorded in the caller's seen_skipped
+# and skipped_radv for the closing note. Only called from larp_find_proton,
+# whose locals those are (bash dynamic scope).
+larp_radv_skip_note() {
+  local cand="$1" skip_name
+  [[ "$2" -eq 1 ]] || return 1
+  larp_proton_radv_skip "$cand" || return 1
+  skip_name="${cand##*/}"
+  if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
+    seen_skipped["$skip_name"]=1
+    skipped_radv+=("$skip_name")
+  fi
+  return 0
 }
 
 larp_find_proton() {
@@ -379,7 +429,7 @@ larp_find_proton() {
   local -A seen_roots=()
   local -a skipped_radv=()
   local -A seen_skipped=()
-  local root vdf lib cand gpu skip_name use_radv=0
+  local root vdf lib cand gpu use_radv=0
   gpu="$(larp_detect_gpu)"
   if larp_using_radv "$gpu"; then
     use_radv=1
@@ -437,6 +487,9 @@ larp_find_proton() {
   for root in "${library_roots[@]}"; do
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
+        if larp_radv_skip_note "$cand" "$use_radv"; then
+          continue
+        fi
         printf '%s\n' "$cand"
         return 0
       fi
@@ -444,12 +497,7 @@ larp_find_proton() {
 
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
-          skip_name="${cand##*/}"
-          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
-            seen_skipped["$skip_name"]=1
-            skipped_radv+=("$skip_name")
-          fi
+        if larp_radv_skip_note "$cand" "$use_radv"; then
           continue
         fi
         printf '%s\n' "$cand"
@@ -464,12 +512,7 @@ larp_find_proton() {
   if [[ -d "$system" ]]; then
     while IFS= read -r cand; do
       if [[ -f "$cand/proton" ]]; then
-        if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then
-          skip_name="${cand##*/}"
-          if [[ -z "${seen_skipped[$skip_name]:-}" ]]; then
-            seen_skipped["$skip_name"]=1
-            skipped_radv+=("$skip_name")
-          fi
+        if larp_radv_skip_note "$cand" "$use_radv"; then
           continue
         fi
         printf '%s\n' "$cand"
@@ -507,10 +550,11 @@ larp_log_no_first_frame() {
 }
 
 # The newest shader-fixed GE-Proton (larp_ge_proton_fixed) under the usual
-# Steam roots' compatibilitytools.d or the system-wide folder, newest by the
-# folder's name whichever root it is under; nothing (status 1) when none.
+# Steam roots' compatibilitytools.d or the system-wide folder, newest by
+# build version (renamed folders included, however they are named),
+# whichever root it is under; nothing (status 1) when none.
 larp_find_fixed_ge_proton() {
-  local root name cand
+  local root cand
   local system="${LARP_SYSTEM_COMPAT_TOOLS:-/usr/share/steam/compatibilitytools.d}"
   local -a roots=(
     "$HOME/.local/share/Steam/compatibilitytools.d"
@@ -519,16 +563,16 @@ larp_find_fixed_ge_proton() {
     "$HOME/.var/app/com.valvesoftware.Steam/.local/share/Steam/compatibilitytools.d"
     "$system"
   )
-  while IFS=$'\t' read -r name cand; do
-    if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$name"; then
+  while IFS=$'\t' read -r _ cand; do
+    if [[ -f "$cand/proton" ]] && larp_ge_proton_fixed "$cand"; then
       printf '%s\n' "$cand"
       return 0
     fi
   done < <(
     for root in "${roots[@]}"; do
-      compgen -G "$root/GE-Proton*" 2>/dev/null || true
+      compgen -G "$root/*" 2>/dev/null || true
     done | while IFS= read -r cand; do
-      printf '%s\t%s\n' "${cand##*/}" "$cand"
+      printf '%s\t%s\n' "$(larp_ge_proton_sort_key "$cand")" "$cand"
     done | sort -t$'\t' -k1,1Vr
   )
   return 1
@@ -551,7 +595,7 @@ larp_no_first_frame_hint() {
   {
     printf 'note: larp ended before its first frame under %s%s\n' "$name" "${ver:+ ($ver)}"
     printf '      (play.log: "stall: no frame begun ... (frame 1)", and no swap chain was made).\n'
-    if larp_ge_proton_fixed "$name"; then
+    if larp_ge_proton_fixed "$proton"; then
       printf '      Please report it with the logs (larp.exe zip-logs) and a PROTON_LOG=1 run.\n'
     else
       printf '      Seen with Proton Experimental experimental-11.0-20261123b, where GE-Proton 11-17\n'
