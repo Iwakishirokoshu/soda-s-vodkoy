@@ -129,6 +129,7 @@ pub(crate) extern "system" fn wait(
     larp_tracy::title_thread_name("title: waits for frame events");
     let _zones = crate::submitzones::enter(crate::submitzones::Place::FrameWait);
     let origin = kind == ORIGIN;
+    let origin_start = if origin { crate::submit_trace::stamp() } else { 0 };
     let (mut tick, mut wait, interval) = next_tick(kind);
     let limit = Duration::from_millis(u64::from(timeout_ms));
     // A poll: its time is up before the clock's next tick can come.
@@ -148,6 +149,7 @@ pub(crate) extern "system" fn wait(
     }
     crate::framewaits::slept(wait.min(limit).as_micros() as u64);
     let origin_wait = origin.then(|| crate::long_frame::scope(crate::long_frame::CpuSpan::OriginWait)).flatten();
+    let wait_start = if origin_start != 0 { crate::submit_trace::stamp() } else { 0 };
     let hr = if wait > limit {
         std::thread::sleep(limit);
         TIMEOUT
@@ -156,6 +158,7 @@ pub(crate) extern "system" fn wait(
         last(kind).fetch_max(tick, Ordering::Relaxed);
         S_OK
     };
+    let wait_end = if origin_start != 0 { crate::submit_trace::stamp() } else { 0 };
     drop(origin_wait);
     #[cfg(feature = "diagnostics")]
     {
@@ -171,11 +174,21 @@ pub(crate) extern "system" fn wait(
         larp_tracy::frame_mark_named!("title frame (origin event)");
         crate::host::tick();
         crate::stall::start();
-        crate::reflex::submit_begin();
+        let reflex = crate::reflex::submit_begin();
         if !token.is_null() {
             // SAFETY: checked non-null; the title passes its token.
             unsafe { token.write(frame) };
         }
+        if origin_start != 0 {
+            crate::submit_trace::detail::FrameMark::Origin.record(
+                reflex, frame, u64::from(hr == TIMEOUT),
+                [origin_start, wait_start, wait_end, crate::submit_trace::stamp()],
+            );
+        }
+    } else if origin_start != 0 {
+        crate::submit_trace::detail::FrameMark::Timeout.record(
+            0, 0, 0, [origin_start, wait_start, wait_end, crate::submit_trace::stamp()],
+        );
     }
     #[cfg(feature = "diagnostics")]
     tracing::trace!(

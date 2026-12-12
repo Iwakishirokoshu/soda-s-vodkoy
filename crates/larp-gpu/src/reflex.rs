@@ -299,6 +299,8 @@ fn load() -> Result<Api, String> {
 /// The counter the frames' numbers come from (the first is 1).
 static LAST: AtomicU64 = AtomicU64::new(0);
 
+use crate::submit_trace::{detail::FrameMark, stamp};
+
 fn number() -> u64 {
     LAST.fetch_add(1, Relaxed) + 1
 }
@@ -386,17 +388,21 @@ fn sleep_enabled() -> bool {
 /// sleep, then the simulation of a new frame begins.
 pub fn tick_begin() {
     let Some(api) = api() else { return };
+    let start = stamp();
+    let mut sleep = [0; 2];
     let frame = number();
     if sleep_enabled() {
         let _zone = larp_tracy::zone!("Reflex: the driver's sleep before the game tick");
         let _timing = crate::long_frame::scope(crate::long_frame::CpuSpan::ReflexSleep);
         let before = Instant::now();
+        sleep[0] = stamp();
         let refused = if api.streamline {
             crate::slfg::reflex_sleep(frame) != 0
         } else {
             // SAFETY: the host device.
             unsafe { (api.sleep)(api.device as *mut c_void) != 0 }
         };
+        sleep[1] = stamp();
         if refused {
             REFUSED.fetch_add(1, Relaxed);
         }
@@ -404,6 +410,7 @@ pub fn tick_begin() {
     }
     TICK.store(frame, Relaxed);
     mark(api, frame, Kind::SimulationStart);
+    FrameMark::Tick.record(frame, 0, 0, [start, sleep[0], sleep[1], stamp()]);
 }
 
 /// Counts a sleep before a game tick of `us` microseconds, for [`line`].
@@ -415,11 +422,13 @@ fn slept(us: u64) {
 
 /// The game tick [`tick_begin`] opened has returned.
 pub fn tick_end() {
+    let end = stamp();
     let frame = TICK.swap(0, Relaxed);
     if frame != 0
         && let Some(api) = api()
     {
         mark(api, frame, Kind::SimulationEnd);
+        FrameMark::TickEnd.point(frame, 0, 0, end);
     }
 }
 
@@ -428,8 +437,13 @@ pub fn tick_end() {
 /// a tick's second flip, nothing.
 pub fn frame_built() {
     let frame = TICK.load(Relaxed);
-    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame && BUILT.swap(frame, Relaxed) != 0 {
-        NOT_BEGUN.fetch_add(1, Relaxed);
+    if frame != 0 && FLIPPED.swap(frame, Relaxed) != frame {
+        let at = stamp();
+        let previous = BUILT.swap(frame, Relaxed);
+        if previous != 0 {
+            NOT_BEGUN.fetch_add(1, Relaxed);
+        }
+        FrameMark::Built.point(frame, 0, previous, at);
     }
 }
 
@@ -438,9 +452,11 @@ pub fn frame_built() {
 /// origin event. A record that has its token is shown again with no origin
 /// event; its present takes a number of its own.
 pub fn frame_posted(token: u64) {
+    let start = stamp();
     let built = BUILT.swap(0, Relaxed);
     if token != 0 {
         NOT_BEGUN.fetch_add(u64::from(built != 0), Relaxed);
+        FrameMark::Repeat.point(0, token, built, start);
         return;
     }
     if !ACTIVE.load(Relaxed) {
@@ -448,17 +464,24 @@ pub fn frame_posted(token: u64) {
     }
     let frame = if built != 0 { (built, true) } else { (number(), false) };
     let mut submitting = submitting();
+    let posted = stamp();
     submitting.posted.push_back(frame);
+    let mut evicted = None;
     while submitting.posted.len() > POSTED {
-        submitting.posted.pop_front();
+        evicted = submitting.posted.pop_front();
         NOT_RUN.fetch_add(1, Relaxed);
+    }
+    drop(submitting);
+    FrameMark::Posted.record(frame.0, 0, built, [start, 0, 0, posted]);
+    if let Some((id, _)) = evicted {
+        FrameMark::Evicted.point(id, 0, frame.0, posted);
     }
 }
 
 /// The title's submit thread begins a frame at the origin event: the oldest
 /// posted one, or with none posted one of its own.
-pub(crate) fn submit_begin() {
-    let Some(api) = api() else { return };
+pub(crate) fn submit_begin() -> u64 {
+    let Some(api) = api() else { return 0 };
     let frame = {
         let mut submitting = submitting();
         let frame = submitting.posted.pop_front().unwrap_or_else(|| (number(), false));
@@ -466,6 +489,7 @@ pub(crate) fn submit_begin() {
         frame.0
     };
     mark(api, frame, Kind::SubmitStart);
+    frame
 }
 
 /// The title presents: the frame its submission ends and its present
@@ -473,6 +497,10 @@ pub(crate) fn submit_begin() {
 pub(crate) fn present_begin() -> u64 {
     let Some(api) = api() else { return 0 };
     let (frame, ticked) = submitting().current.take().unwrap_or_else(|| (number(), false));
+    let at = stamp();
+    if at != 0 {
+        FrameMark::Present.point(frame, crate::frame::current(), crate::queue::presented(), at);
+    }
     if ticked { &OF_A_TICK } else { &OF_THEIR_OWN }.fetch_add(1, Relaxed);
     mark(api, frame, Kind::SubmitEnd);
     if !crate::host::parallel_streamline::configured() {

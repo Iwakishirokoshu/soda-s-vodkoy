@@ -7,6 +7,43 @@ use std::cell::{Cell, RefCell};
 use std::io::{self, Write};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
+// 10a: do not infer a frame from the most recent tick on a different thread.
+// The Reflex ID links Tick -> Built -> Posted -> Origin, then token links S,
+// and Present carries the counter used by P. Zero means no matching event.
+#[derive(Clone, Copy)]
+#[repr(u64)]
+pub(crate) enum FrameMark {
+    Tick = 1,
+    TickEnd,
+    Built,
+    Posted,
+    Repeat,
+    Evicted,
+    Origin,
+    Timeout,
+    Present,
+}
+
+impl FrameMark {
+    // Tick and Origin include the inner sleep boundaries. For Built, related
+    // is the superseded tick. Posted/Repeat carry the consumed built tick.
+    // Present uses related for the monotonically increasing present count.
+    #[inline]
+    pub(crate) fn record(self, reflex: u64, token: u64, related: u64, times: [u64; 4]) {
+        if let Some(out) = OUT.get() {
+            let [start, wait_start, wait_end, end] = times;
+            publish(out, Event::Detail(Row::Timeline([
+                self as u64, tid() as u64, reflex, token, related, start, wait_start, wait_end, end,
+            ])));
+        }
+    }
+
+    #[inline]
+    pub(crate) fn point(self, reflex: u64, token: u64, related: u64, at: u64) {
+        self.record(reflex, token, related, [at, 0, 0, at]);
+    }
+}
+
 fn issuer() -> u64 {
     STATE.with_borrow(|s| if s.depth == 1 { s.batch.id } else { 0 })
 }
@@ -72,6 +109,17 @@ pub(crate) fn released(origin: Origin, n: usize, at_present: bool) {
     }
 }
 
+// sweep precedes Group creation and the submission lock. Key by the release,
+// which may produce multiple groups or run on another thread than the caller.
+pub(crate) fn sweep(start: u64, work: u64, end: u64) {
+    if start != 0 && let Some(out) = OUT.get() {
+        let release = RELEASE.get();
+        if release != 0 {
+            publish(out, Event::Detail(Row::Sweep([release, tid() as u64, start, work, end])));
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Group {
     id: u64,
@@ -84,10 +132,15 @@ pub(super) struct Group {
     lists: usize,
     after: [u64; 2],
     start: u64,
-    phases: [u64; 6],
+    phases: [u64; Phase::CopiesDone as usize + 1],
+    copies: usize,
+    scatter: usize,
     blocks: usize,
     cuts: usize,
     flush_ticks: u64,
+    flush_first: u64,
+    flush_last: u64,
+    flush_count: u64,
 }
 
 pub(crate) struct Scope(Option<Group>);
@@ -115,6 +168,7 @@ impl Drop for Scope {
         }
     }
 }
+#[derive(Clone, Copy)]
 pub(crate) enum Phase {
     Open,
     Readers,
@@ -122,12 +176,40 @@ pub(crate) enum Phase {
     Mapped,
     Textures,
     Send,
+    // Extra marks only for held submissions. Preserve the existing G schema.
+    Ask,
+    Refresh,
+    Flush,
+    Snapshots,
+    Snapped,
+    HeapTake,
+    HeapTaken,
+    Pack,
+    Split,
+    Dispatch,
+    Scatter,
+    ScatterPack,
+    ScatterPacked,
+    ScatterExecute,
+    ScatterSent,
+    CopiesDone,
 }
 pub(crate) fn phase(p: Phase) {
     if OUT.get().is_some() {
         CURRENT.with_borrow_mut(|g| {
-            if let Some(g) = g {
+            if let Some(g) = g && (g.release != 0 || p as usize <= Phase::Send as usize) {
                 g.phases[p as usize] = now()
+            }
+        });
+    }
+}
+pub(crate) fn copy_batch(copies: usize, scatter: usize) {
+    if OUT.get().is_some() {
+        CURRENT.with_borrow_mut(|g| {
+            if let Some(g) = g && g.release != 0 {
+                g.copies = copies;
+                g.scatter = scatter;
+                g.phases[Phase::Dispatch as usize] = now();
             }
         });
     }
@@ -140,7 +222,13 @@ pub(crate) fn staging(start: u64, blocks: usize, cuts: usize) {
         if let Some(g) = g {
             g.blocks += blocks;
             g.cuts += cuts;
-            g.flush_ticks += now().saturating_sub(start);
+            let end = now();
+            g.flush_ticks += end.saturating_sub(start);
+            if g.flush_count == 0 {
+                g.flush_first = start;
+            }
+            g.flush_last = end;
+            g.flush_count += 1;
         } else if let Some(out) = OUT.get() {
             // Capacity flushes may run on a recording thread outside submit_locked.
             publish(
@@ -252,6 +340,8 @@ pub(crate) fn held_review(snapshot: Box<Snapshot>) {
 }
 
 pub(super) enum Row {
+    Timeline([u64; 9]),
+    Sweep([u64; 5]),
     HeldRejected([u64; 18]),
     HeldReview(u64, Box<Snapshot>),
     HeldPlan([u64; 7]),
@@ -284,6 +374,9 @@ pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#X\tgroup\tqueue\tdirect_helper\tlists\tstart\tend\ttid")?;
     writeln!(w, "#F\tgroup\tqueue\tvalue\tat")?;
     writeln!(w, "#C\tgroup\tqueue\tseq\tsent\tidle_start\tprev0\tprev1")?;
+    writeln!(w, "#T\tkind\ttid\treflex\ttoken\trelated\tstart\twait_start\twait_end\tend")?;
+    writeln!(w, "#L\trelease\ttid\tstart\twork\tend")?;
+    writeln!(w, "#A\tgroup\task\trefresh\tflush\tsnapshots\tsnapped\theap_take\theap_taken\tpack\tsplit\tdispatch\tscatter\tscatter_pack\tscatter_packed\tscatter_execute\tscatter_sent\tcopies_done\tcopies\tscatter_copies\tflush_first\tflush_last\tflush_count")?;
     w.flush()
 }
 
@@ -297,6 +390,8 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::Timeline(v) => line(w, 'T', &v),
+            Self::Sweep(v) => line(w, 'L', &v),
             Self::HeldPlan(v) => line(w, 'V', &v),
             Self::HeldRejected(v) => line(w, 'D', &v),
             Self::HeldReview(release, snapshot) => {
@@ -312,7 +407,17 @@ impl Row {
             Self::Fence(v) => line(w, 'F', &v),
             Self::Clock(v) => line(w, 'C', &v),
             Self::Group(g, end) => {
-                let [open, readers, upload, mapped, textures, send] = g.phases;
+                let [open, readers, upload, mapped, textures, send, ..] = g.phases;
+                if g.release != 0 {
+                    const N: usize = Phase::CopiesDone as usize + 1 - Phase::Ask as usize;
+                    let mut a = [0; N + 6];
+                    a[0] = g.id;
+                    a[1..1 + N].copy_from_slice(&g.phases[Phase::Ask as usize..]);
+                    a[1 + N..].copy_from_slice(&[
+                        g.copies as u64, g.scatter as u64, g.flush_first, g.flush_last, g.flush_count,
+                    ]);
+                    line(w, 'A', &a)?;
+                }
                 line(
                     w,
                     'G',
@@ -353,6 +458,8 @@ mod tests {
         let mut bytes = Vec::new();
         header(&mut bytes, 10_000_000).unwrap();
         for row in [
+            Row::Timeline([FrameMark::Origin as u64, 51, 45, 28, 0, 100, 102, 110, 115]),
+            Row::Sweep([7, 51, 104, 0, 110]),
             Row::HeldPlan([7; 7]),
             Row::HeldRejected([7; 18]),
             Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),
@@ -384,7 +491,59 @@ mod tests {
             assert_eq!(l.split('\t').count(), h.split('\t').count());
         }
         assert!(text.contains("G\t8\t5\t7\t"));
+        assert!(text.contains("A\t8\t"));
+        assert!(text.contains("T\t7\t51\t45\t28\t0\t100\t102\t110\t115\n"));
+        assert!(text.contains("L\t7\t51\t104\t0\t110\n"));
         assert!(text.contains("R\t7\t3\t1\t"));
         assert!(text.contains("R\t7\t4\t0\t"));
+    }
+
+    #[test]
+    fn preparation_stays_with_the_released_group_even_on_scatter_fallback() {
+        let mut bytes = Vec::new();
+        header(&mut bytes, 10_000_000).unwrap();
+        let mut g = Group {
+            release: 11,
+            id: 64,
+            copies: 200,
+            scatter: 155,
+            flush_first: 110,
+            flush_last: 129,
+            flush_count: 2,
+            flush_ticks: 15,
+            ..Group::default()
+        };
+        for (stage, value) in [
+            (Phase::Refresh, 80),
+            (Phase::Snapshots, 91),
+            (Phase::HeapTake, 101),
+            (Phase::Dispatch, 150),
+            (Phase::Scatter, 151),
+            // Acquisition failed. DMA fallback ends at CopiesDone, no scatter signal.
+            (Phase::CopiesDone, 180),
+            (Phase::Mapped, 184),
+        ] {
+            g.phases[stage as usize] = value;
+        }
+        Row::Group(g, 200).write(&mut bytes).unwrap();
+        Row::Group(Group { id: 65, ..Group::default() }, 210).write(&mut bytes).unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let get = |kind: &str, key: &str| {
+            let head = text.lines().find(|l| l.starts_with(&format!("#{kind}\t"))).unwrap();
+            let line = text.lines().find(|l| l.starts_with(&format!("{kind}\t64\t"))).unwrap();
+            let col = head.split('\t').position(|s| s == key).unwrap();
+            line.split('\t').nth(col).unwrap().parse::<u64>().unwrap()
+        };
+        assert_eq!(text.lines().filter(|l| l.starts_with("A\t")).count(), 1);
+        for (key, value) in [
+            ("refresh", 80), ("snapshots", 91), ("heap_take", 101), ("dispatch", 150),
+            ("scatter", 151), ("scatter_sent", 0), ("copies_done", 180), ("copies", 200),
+            ("scatter_copies", 155), ("flush_first", 110), ("flush_last", 129), ("flush_count", 2),
+        ] {
+            assert_eq!(get("A", key), value);
+        }
+        assert_eq!(get("G", "flush_ticks"), 15);
+        assert_eq!(get("G", "mapped"), 184);
+        assert_eq!(get("G", "release"), 11);
     }
 }

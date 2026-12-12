@@ -9928,6 +9928,7 @@ impl Host {
     /// need ordering after prior GPU reads, and the readback-object uploads
     /// that run on GRAPHICS after `texture_send`.
     fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+        use crate::submit_trace::detail::{Phase, copy_batch, phase};
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
         let owned_all = if crate::shadow::owned_sends_waiting() {
@@ -9938,11 +9939,13 @@ impl Host {
         let (owned, up): (Vec<_>, Vec<_>) = owned_all
             .into_iter()
             .partition(|send| send.copy.readback().is_some() || send.mapped_object());
+        phase(Phase::HeapTake);
         let heap = if crate::heapfeed::queued() {
             crate::heapfeed::take_for_send(number)
         } else {
             None
         };
+        phase(Phase::HeapTaken);
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
         let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
         if total > 0 {
@@ -9950,6 +9953,7 @@ impl Host {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
+            phase(Phase::Pack);
             let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
             for c in &pieces {
                 copies.push(CopyRef {
@@ -9985,7 +9989,9 @@ impl Host {
                     len: q.len,
                 }));
             }
+            phase(Phase::Split);
             let scatter_refs = split_heap_scatter(&mut copies, heap_start, |copy| (copy.at, copy.len));
+            copy_batch(total, scatter_refs.len());
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
             // concurrently and reduces behind_copies wait. If scatter fails
@@ -9998,6 +10004,7 @@ impl Host {
                 || self.signal_copies(),
                 |batch| self.send_disjoint_heap_scatter(batch),
             );
+            phase(Phase::CopiesDone);
             if !pieces.is_empty() {
                 crate::pieces::sent(&pieces);
             }
@@ -10295,7 +10302,9 @@ impl Host {
     /// The destinations are disjoint, so copy_runs would retain exactly one
     /// run in input order. The DMA fallback still uses the general planner.
     fn send_disjoint_heap_scatter(&self, copies: &[CopyRef<'_>]) -> bool {
+        use crate::submit_trace::detail::{Phase, phase};
         use windows::core::Interface;
+        phase(Phase::Scatter);
         if copies.len() < MIN_SCATTER_COPIES || checked_scatter_range(0, copies.len()).is_none() {
             return false;
         }
@@ -10345,6 +10354,7 @@ impl Host {
         let entries = unsafe {
             std::slice::from_raw_parts_mut(buf.data as *mut std::mem::MaybeUninit<ScatterEntry>, copies.len())
         };
+        phase(Phase::ScatterPack);
         let packed = scatter_pack::pack(
             copies,
             single_source,
@@ -10355,6 +10365,7 @@ impl Host {
             |c| scatter_pack::entry(c.offset, c.at, c.len),
         );
         let batches = packed.as_slice();
+        phase(Phase::ScatterPacked);
         let t2 = std::time::Instant::now();
         let list = &cmd.list;
         // SAFETY: live fed-heap card buffer.
@@ -10404,12 +10415,14 @@ impl Host {
                 );
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
+                phase(Phase::ScatterExecute);
                 list.Close()?;
                 self.scatter_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
                 let scatter_val = self.scatter_sent.load(Ordering::Acquire) + 1;
                 self.scatter_queue.Signal(&self.scatter_fence, scatter_val)?;
                 self.scatter_sent.store(scatter_val, Ordering::Release);
                 self.scatter_covers_copy.store(covered_copy, Ordering::Release);
+                phase(Phase::ScatterSent);
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(scatter_val)
             })
@@ -13256,6 +13269,8 @@ impl Host {
     /// immediately when no flights are in the air, or after [`SWEEP_SETTLE_MS`]
     /// while flights stay in the air.
     fn sweep(&self, late: bool) {
+        let start = crate::submit_trace::stamp();
+        let mut work = 0;
         tick();
         let behind = late && flying();
         // Before this submission counts as started: what the sweep lets go
@@ -13273,8 +13288,12 @@ impl Host {
             && let Some(_guard) = try_enter_sweep(&SWEEPING)
         {
             let _zone = crate::submitzones::enter(crate::submitzones::Place::Sweep);
+            work = crate::submit_trace::stamp();
             sweep();
             SWEPT.store(now_ms(), Ordering::Relaxed);
+        }
+        if start != 0 {
+            crate::submit_trace::detail::sweep(start, work, crate::submit_trace::stamp());
         }
     }
 
@@ -13440,6 +13459,7 @@ impl Host {
         // frame line (one run showed them twice, "preparing" 250 ms for 135).
         let mut settled = std::time::Duration::ZERO;
         crate::submitzones::to(crate::submitzones::Place::AskOnce);
+        trace_phase(TracePhase::Ask);
         crate::vmcalls::set(crate::vmcalls::Phase::AskOnce);
         // One write-watch asking for everything the submission refreshes
         // (`crate::watch::ask_once`): per copy, the span of its refreshed
@@ -13520,6 +13540,7 @@ impl Host {
             });
         }
         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+        trace_phase(TracePhase::Refresh);
         let mut noted = PreludeNotes::default();
         // Where groups of `lists` end ([`Host::send_groups`]), and per run
         // the group its list is in.
@@ -13615,6 +13636,7 @@ impl Host {
             }
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
+        trace_phase(TracePhase::Flush);
         batch.flush();
         batch.refreshes.reuse();
         batch.index.reuse();
@@ -13622,6 +13644,7 @@ impl Host {
         crate::submitzones::to(crate::submitzones::Place::Snapshots);
         crate::watch::ask_once_end();
         crate::vmcalls::set(crate::vmcalls::Phase::Snapshot);
+        trace_phase(TracePhase::Snapshots);
         // The snapshots of the ranges shaders may write, left for now
         // (`crate::shadow::take_snapshots`): the refreshes are done, the
         // lists have not gone to the card.
@@ -13632,6 +13655,7 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::SnapshotUs, snapshots.elapsed().as_micros() as u64);
         }
+        trace_phase(TracePhase::Snapped);
         crate::vmcalls::set(crate::vmcalls::Phase::CardBefore);
         // Copies in the card's memory: what changed on their CPU side goes
         // up ahead of the lists, and a compare of what the shaders may
