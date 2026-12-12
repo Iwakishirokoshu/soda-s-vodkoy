@@ -4317,6 +4317,20 @@ fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
                 && pos <= last.1 + BUFOBJ_DIFF_BLOCK
             {
                 last.1 = end;
+            } else if out.len() == BUFOBJ_MAX_SPANS {
+                // This new span forces a single covering upload. Only its end is
+                // unknown. Keep the original block grid even for a short tail.
+                let mut tail = len;
+                while tail > end {
+                    let start = (tail - 1) / BUFOBJ_DIFF_BLOCK * BUFOBJ_DIFF_BLOCK;
+                    if prev[start..tail] != cur[start..tail] {
+                        break;
+                    }
+                    tail = start;
+                }
+                out.truncate(1);
+                out[0].1 = tail;
+                return;
             } else {
                 out.push((pos, end));
             }
@@ -4325,7 +4339,7 @@ fn bufobj_dirty_spans(prev: &[u8], cur: &[u8], out: &mut Vec<(usize, usize)>) {
     }
     if out.len() > 1 {
         let dirty_bytes: usize = out.iter().map(|&(a, b)| b - a).sum();
-        if out.len() > BUFOBJ_MAX_SPANS || dirty_bytes.saturating_mul(4) >= len.saturating_mul(3) {
+        if dirty_bytes.saturating_mul(4) >= len.saturating_mul(3) {
             let first = out[0].0;
             let last = out[out.len() - 1].1;
             out.clear();
@@ -6169,6 +6183,49 @@ mod bufobj_diff_tests {
         let mut rebuilt = prev;
         apply_spans(&mut rebuilt, &cur, &spans);
         assert_eq!(rebuilt, cur);
+    }
+
+    #[test]
+    fn span_limit_keeps_the_exact_first_and_last_dirty_blocks() {
+        let block = BUFOBJ_DIFF_BLOCK;
+        let overflow = (1 + 3 * BUFOBJ_MAX_SPANS) * block;
+        let len = overflow + 6 * block + 17;
+        let prev = vec![0; len];
+        let mut cur = prev.clone();
+        let mut spans = Vec::new();
+        for i in 0..BUFOBJ_MAX_SPANS {
+            cur[(1 + 3 * i) * block] = 1;
+        }
+        // Extending the last span over a one-block gap still leaves exactly 32.
+        cur[overflow - block] = 1;
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans.len(), BUFOBJ_MAX_SPANS);
+        assert_eq!(spans.last().unwrap().1, overflow);
+        cur[overflow - block] = 0;
+        cur[overflow] = 1;
+        let tails = [(overflow, overflow + block), (len - 18, len - 17), (len - 1, len)];
+        for (at, expected_end) in tails {
+            cur[at] = 2;
+            bufobj_dirty_spans(&prev, &cur, &mut spans);
+            assert_eq!(spans, [(block, expected_end)]);
+        }
+        bufobj_dirty_spans(&prev[..=overflow], &cur[..=overflow], &mut spans);
+        assert_eq!(spans, [(block, overflow + 1)]);
+    }
+
+    #[test]
+    fn dense_diff_collapses_at_three_quarters_even_below_the_span_limit() {
+        let block = BUFOBJ_DIFF_BLOCK;
+        let prev = vec![0; 8 * block];
+        let mut cur = prev.clone();
+        cur[..3 * block].fill(1);
+        cur[5 * block..].fill(1);
+        let mut spans = Vec::new();
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans, [(0, 8 * block)]);
+        cur[7 * block..].fill(0);
+        bufobj_dirty_spans(&prev, &cur, &mut spans);
+        assert_eq!(spans, [(0, 3 * block), (5 * block, 7 * block)]);
     }
 
     #[test]
