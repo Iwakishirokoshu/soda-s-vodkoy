@@ -3813,16 +3813,9 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
-/// An answer of [`lookup`] a thread keeps: while the table is as it was
-/// (`opened`), every ask `[address, end)` with `from <= address < until` and
-/// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
-/// heap's.
-///
-/// The answer holds the copy (`copy`, counted on this thread alone): an ask
-/// it answers takes a count of the thread's and writes nothing another
-/// thread reads ([`Found`]). A copy the table has let go stays with the
-/// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
-/// copies, with a thread that asks no more.
+/// While the table is as it was (`opened`), every ask `[address, end)` with
+/// `from <= address < until` and `end <= self.end` finds the same registered
+/// holder. The validity of its copy may also depend on its object class.
 ///
 /// Why the span answers alike ([`holding_span`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
@@ -3830,12 +3823,37 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// `from` to `until` the buffers that start at or below the address are the
 /// same ones in the same order, and those passed over before the holder end
 /// at or below `from`, so they hold no ask that begins there.
-struct Kept {
+pub(crate) struct AnswerSpan<T> {
     opened: u64,
     from: u64,
     until: u64,
     end: u64,
-    copy: std::rc::Rc<Arc<Shadow>>,
+    copy: T,
+}
+
+/// A thread keeps up to [`KEPT`] fed-heap answers. A hit changes only a
+/// thread-local count ([`Found`]). Stale answers are dropped on the next miss.
+type Kept = AnswerSpan<std::rc::Rc<Arc<Shadow>>>;
+pub(crate) type IndirectSpan = AnswerSpan<Arc<Shadow>>;
+
+impl<T> AnswerSpan<T> {
+    fn covers(&self, opened: u64, address: u64, end: u64) -> bool {
+        self.opened == opened && self.from <= address && address < self.until && end <= self.end
+    }
+
+    fn argument_hit(&self, opened: u64, address: u64, len: u64, object: Option<&crate::bufobj::Object>) -> Option<&T> {
+        let end = address.checked_add(len.max(1))?;
+        (self.covers(opened, address, end) && !crate::pieces::holds(address, len) && object.is_none_or(|o| o.in_class()))
+            .then_some(&self.copy)
+    }
+}
+
+impl IndirectSpan {
+    /// Only the registered holder is reused. The caller still refreshes
+    /// the exact bytes at each new offset on the recording list.
+    pub(crate) fn arguments(&self, address: u64, len: u64) -> Option<&Arc<Shadow>> {
+        self.argument_hit(OPENED.load(Ordering::Acquire), address, len, self.copy.uploaded.as_deref())
+    }
 }
 
 /// A copy [`found`] gives. One a thread's kept answer gives ([`Kept`]) is
@@ -3908,9 +3926,7 @@ pub(crate) fn kept_report(frames: f64) {
 fn kept<R>(address: u64, end: u64, f: impl FnOnce(&std::rc::Rc<Arc<Shadow>>) -> R) -> Option<R> {
     let opened = OPENED.load(Ordering::Acquire);
     KEPT_ANSWERS.with_borrow(|(kept, _)| {
-        kept.iter()
-            .find(|k| k.opened == opened && k.from <= address && address < k.until && end <= k.end)
-            .map(|k| f(&k.copy))
+        kept.iter().find(|k| k.covers(opened, address, end)).map(|k| f(&k.copy))
     })
 }
 
@@ -4734,6 +4750,19 @@ pub(crate) fn find(address: u64, len: u64) -> Option<Arc<Shadow>> {
 /// ask that uses the copy and lets it go.
 #[track_caller]
 pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
+    found_with_span(address, len, None)
+}
+
+/// On a normal registered hit, return the proof from the same table read.
+/// Let go of the previous copy before taking any table lock.
+#[track_caller]
+pub(crate) fn find_arguments(address: u64, len: u64, span: &mut Option<IndirectSpan>) -> Option<Arc<Shadow>> {
+    *span = None;
+    found_with_span(address, len, Some(span)).map(Found::shared)
+}
+
+#[track_caller]
+fn found_with_span(address: u64, len: u64, span: Option<&mut Option<IndirectSpan>>) -> Option<Found> {
     let end = address.checked_add(len.max(1))?;
     // A piece's address (`crate::pieces`): its buffer's host copy object.
     if crate::pieces::holds(address, len) {
@@ -4760,7 +4789,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
             kept.retain(|k| k.opened == opened);
         }
     });
-    lookup(address, len, end).map(Found::Shared)
+    lookup(address, len, end, span).map(Found::Shared)
 }
 
 /// The first 64 KiB of the address space: never mapped on Windows (nor
@@ -5170,7 +5199,7 @@ static LOST: AtomicU64 = AtomicU64::new(0);
 /// alive, the bytes of copies in the card's memory, the small copies) its
 /// drop takes back (`impl Drop for Shadow`).
 #[track_caller]
-fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
+fn lookup(address: u64, len: u64, end: u64, span: Option<&mut Option<IndirectSpan>>) -> Option<Arc<Shadow>> {
     // Upload memory made for a copy's first upload ([`first_sends`]),
     // carried to the next try. Declared before the table's guards: what is
     // left of it is dropped after they are let go.
@@ -5200,16 +5229,31 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
                 }
-                match &entry.object {
-                    // A buffer object in its class: its copy as made.
-                    Some(object) if object.in_class() => return Some(shadow.clone()),
-                    // One that left its class: once its uploaded copy is
-                    // replaced (below), the mirrored copy.
-                    Some(_) if shadow.uploaded.is_some() => {}
-                    _ => {
+                // An uploaded copy of an object that left its class is
+                // replaced below. Its mirror still takes the ordinary path.
+                let in_class = entry.object.as_ref().is_some_and(|o| o.in_class());
+                if in_class || entry.object.is_none() || shadow.uploaded.is_none() {
+                    if !in_class {
                         note_small(shadow);
-                        return Some(shadow.clone());
                     }
+                    // A class change can precede the next table write. Only
+                    // cache objects whose class we can recheck on a hit.
+                    if let Some(slot) = span
+                        && match (&entry.object, &shadow.uploaded) {
+                            (None, None) => true,
+                            (Some(o), Some(u)) => Arc::ptr_eq(o, u),
+                            _ => false,
+                        }
+                    {
+                        *slot = Some(IndirectSpan {
+                            opened: OPENED.load(Ordering::Acquire),
+                            from,
+                            until,
+                            end: entry.end,
+                            copy: shadow.clone(),
+                        });
+                    }
+                    return Some(shadow.clone());
                 }
             }
             let bytes = entry.end - key.0;
@@ -5670,6 +5714,41 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indirect_span_respects_skipped_aliases_next_start_end_and_generation() {
+        let entry = |end| Entry { end, shadow: None, taken: false, upload: false, object: None };
+        let map = Buffers::from([((100, 1), entry(500)), ((200, 2), entry(240)), ((300, 3), entry(420))]);
+        // A long ask picks the parent. A shorter one there could hit the alias.
+        let (key, from, until) = holding_span(&map, 210, 250).unwrap();
+        let span = AnswerSpan { opened: 4, from, until, end: map[&key].end, copy: key };
+        assert_eq!((key, from, until), ((100, 1), 240, 300));
+        assert!(!span.covers(4, 210, 220));
+        assert!(span.covers(4, 240, 241));
+        assert!(span.covers(4, 299, 500));
+        assert!(!span.covers(4, 300, 310));
+        assert!(!span.covers(4, 299, 501));
+        assert!(!span.covers(5, 240, 241));
+        for address in 100..=500 {
+            for len in [1, 4, 12, 64, 256] {
+                if span.covers(4, address, address + len) {
+                    assert_eq!(holding(&map, address, address + len), Some(key));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn indirect_span_rechecks_class_even_before_the_table_changes() {
+        use crate::bufobj::{Heap, Leave, Object};
+        let object = Object::new(0x7000, 0x400, 0, 0, Heap::Coherent, false, false);
+        let span = AnswerSpan { opened: 4, from: 0x7000, until: u64::MAX, end: 0x7400, copy: 7 };
+        assert_eq!(span.argument_hit(4, 0x7010, 12, Some(&object)), Some(&7));
+        assert_eq!(span.argument_hit(4, 0x7400, 0, Some(&object)), None);
+        assert_eq!(span.argument_hit(4, 0x7010, u64::MAX, Some(&object)), None);
+        object.leave(Leave::ShaderWrites);
+        assert_eq!(span.argument_hit(4, 0x7010, 12, Some(&object)), None);
+    }
 
     #[test]
     fn snapshot_pool_caps_at_kept_and_rejects_oversized_single_buffers() {

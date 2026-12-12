@@ -429,6 +429,10 @@ pub(crate) struct Plan {
     /// The table constant views it reads through root SRVs of their own
     /// (`direct_constants`): their entries are in no list of `tables`.
     pub(crate) direct: Vec<larp_shader::emit::DirectConstant>,
+    /// Indices in direct, or u8::MAX. Lowering may discard unused root SRVs.
+    direct_by_slot: [u8; larp_shader::emit::MAX_DIRECT_SLOTS as usize],
+    /// Dword of USER_GROUP_BASE in this stage's user data, if present.
+    pub(crate) group_base: Option<u32>,
 }
 
 /// One table of a [`Plan`].
@@ -462,6 +466,12 @@ pub(crate) struct TablePlan {
 }
 
 impl Plan {
+    /// Called only for is_direct_constant_slot(slot).
+    pub(crate) fn direct_at(&self, slot: u8) -> Option<larp_shader::emit::DirectConstant> {
+        let i = self.direct_by_slot[usize::from(slot - larp_shader::emit::SLOT_DIRECT_BASE)];
+        self.direct.get(usize::from(i)).copied()
+    }
+
     fn of(t: &Translated) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
@@ -543,7 +553,23 @@ impl Plan {
                 }
             })
             .collect();
+        let mut direct_by_slot = [u8::MAX; larp_shader::emit::MAX_DIRECT_SLOTS as usize];
+        for (i, d) in host.direct_constants.iter().enumerate() {
+            if larp_shader::emit::is_direct_constant_slot(d.root_slot) {
+                let index = &mut direct_by_slot[usize::from(d.root_slot - larp_shader::emit::SLOT_DIRECT_BASE)];
+                if *index == u8::MAX {
+                    *index = i as u8;
+                }
+            }
+        }
+        let group_base = host
+            .user_data
+            .iter()
+            .find(|u| u.root == RootType::Other(larp_shader::emit::USER_GROUP_BASE))
+            .map(|u| u.index);
         Plan {
+            group_base,
+            direct_by_slot,
             lists: host.root_srvs.contains(&SLOT_TABLES),
             packed_shifts: !t.replaced,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -1955,6 +1981,33 @@ mod direct_tests {
         let plan = Plan::of(&t);
         assert!(!plan.lists && plan.tables.is_empty() && plan.table_used.is_empty());
         assert_eq!(plan.direct, [d]);
+    }
+
+    #[test]
+    fn plan_indexes_sparse_direct_slots_and_the_first_group_base_word() {
+        use larp_shader::emit::{MAX_DIRECT_SLOTS, USER_GROUP_BASE, UserData};
+        let mut t = Translated {
+            host: larp_shader::emit::host::stub_ps(),
+            used: vec![],
+            stores: false,
+            stores_by_address: false,
+            stores_images: false,
+            threads: None,
+            replaced: false,
+        };
+        let empty = Plan::of(&t);
+        assert_eq!(empty.group_base, None);
+        assert_eq!(empty.direct_at(SLOT_DIRECT_BASE), None);
+        let last = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS - 1;
+        let d = DirectConstant { root_slot: last, table_param: 1, entry: 2, end: 48 };
+        t.host.direct_constants = vec![d, DirectConstant { root_slot: SLOT_DIRECT_BASE, ..d }];
+        let base = UserData { index: 7, slot: 1, root: larp_shader::RootType::Other(USER_GROUP_BASE), dword: 2 };
+        t.host.user_data = vec![base, UserData { index: 8, ..base }];
+        let plan = Plan::of(&t);
+        assert_eq!(plan.group_base, Some(7));
+        for slot in SLOT_DIRECT_BASE..=last {
+            assert_eq!(plan.direct_at(slot), t.host.direct_constants.iter().find(|d| d.root_slot == slot).copied());
+        }
     }
 
     /// A stage of 40 dwords beside one whose root SRVs of table constant views

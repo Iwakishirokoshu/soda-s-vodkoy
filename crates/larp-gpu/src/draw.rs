@@ -727,6 +727,9 @@ const MEMO_SLOTS: usize = 64;
 #[derive(Default)]
 struct Memo {
     slots: Vec<Option<(u64, u64, std::sync::Arc<crate::shadow::Shadow>)>>,
+    /// Adjacent indirect draws usually change only the argument offset.
+    /// The count buffer continues to use the exact slots.
+    arguments: Option<crate::shadow::IndirectSpan>,
     /// Slots that hold an answer.
     filled: usize,
     /// The count of changes and the frame the answers were given at.
@@ -736,6 +739,7 @@ struct Memo {
 
 impl Memo {
     fn clear(&mut self) {
+        self.arguments = None;
         if self.filled > 0 {
             self.slots.iter_mut().for_each(|s| *s = None);
             self.filled = 0;
@@ -746,6 +750,11 @@ impl Memo {
     /// found and kept.
     #[track_caller]
     fn find(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
+        self.find_inner::<false>(address, len, asker)
+    }
+
+    #[track_caller]
+    fn find_inner<const ARGUMENTS: bool>(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
         #[cfg(not(feature = "diagnostics"))]
@@ -780,15 +789,20 @@ impl Memo {
             self.seq = seq;
             self.frame = frame;
         }
-        if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
-        }
-        let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
-            && *a == address
-            && *l == len
-        {
+        let slot = || {
+            let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            (h >> 58) as usize % MEMO_SLOTS
+        };
+        let hit = if ARGUMENTS && let Some(span) = &self.arguments {
+            // A rejected span must go through a fresh lookup, even for
+            // an offset that another binding put into the exact memo.
+            span.arguments(address, len)
+        } else {
+            self.slots.get(slot()).and_then(Option::as_ref)
+                .filter(|(a, l, _)| *a == address && *l == len)
+                .map(|(_, _, shadow)| shadow)
+        };
+        if let Some(shadow) = hit {
             #[cfg(feature = "diagnostics")]
             {
                 drawstat::add(drawstat::RESOLVED_MEMO, 1);
@@ -815,8 +829,20 @@ impl Memo {
             },
             1,
         );
-        let found = crate::shadow::find(address, len);
+        let found = if ARGUMENTS {
+            let found = crate::shadow::find_arguments(address, len, &mut self.arguments);
+            if self.arguments.is_some() {
+                return found;
+            }
+            found
+        } else {
+            crate::shadow::find(address, len)
+        };
         if let Some(shadow) = &found {
+            if self.slots.is_empty() {
+                self.slots.resize_with(MEMO_SLOTS, || None);
+            }
+            let i = slot();
             if self.slots[i].is_none() {
                 self.filled += 1;
             }
@@ -4724,11 +4750,7 @@ impl State {
                         // Ours: the constants of a table's constant view the shader reads at
                         // fixed offsets (`larp_shader::emit::DirectConstant`); none, the buffer
                         // of zeros, for the null view or no view.
-                        let gpu = plan
-                            .direct
-                            .iter()
-                            .find(|d| d.root_slot == slot)
-                            .and_then(|&d| self.direct_constants(list, compute, d));
+                        let gpu = plan.direct_at(slot).and_then(|d| self.direct_constants(list, compute, d));
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -8534,7 +8556,7 @@ impl State {
             return false;
         }
         let len = u64::from(stride) * u64::from(max.max(1));
-        let Some(args) = self.memo.find(arguments, len, Asker::Indirect) else {
+        let Some(args) = self.memo.find_inner::<true>(arguments, len, Asker::Indirect) else {
             why("arguments outside title buffers");
             return false;
         };
@@ -8804,9 +8826,7 @@ fn split_report(frames: f64) {
 fn group_base(p: &crate::pipeline::host::HostPipeline) -> Option<(u32, u32)> {
     let stage = p.stages.first().filter(|_| p.compute)?;
     let (param, _) = stage.user_data?;
-    let base = RootType::Other(larp_shader::emit::USER_GROUP_BASE);
-    let word = stage.translated().host.user_data.iter().find(|u| u.root == base)?;
-    Some((param, word.index))
+    Some((param, stage.plan.group_base?))
 }
 
 type HostSignatures = Vec<((u32, u32), ID3D12CommandSignature)>;
