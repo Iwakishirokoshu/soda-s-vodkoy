@@ -3301,6 +3301,7 @@ fn headless_adapters_are_named_by_their_description() {
 }
 
 fn create() -> windows::core::Result<Host> {
+    crate::submit_trace::init();
     // Before the device: vkd3d-proton reads its options when it is made.
     crate::pipeline::prepare_host();
     // And PIX's capture libraries hook its making.
@@ -12650,7 +12651,11 @@ impl Host {
         // SAFETY: lists are closed, and all queues and the bridge fence belong to this device.
         unsafe {
             let Some(helpers) = helpers else {
-                self.with_queue(queue, |q| q.ExecuteCommandLists(lists));
+                self.with_queue(queue, |q| {
+                    let start = crate::submit_trace::stamp();
+                    q.ExecuteCommandLists(lists);
+                    crate::submit_trace::executed(queue, start);
+                });
                 return Ok(());
             };
             let kind = |list: &Option<ID3D12CommandList>| list.as_ref().expect("null title list").GetType();
@@ -12660,7 +12665,9 @@ impl Host {
             }
             for run in lists.chunk_by(|a, b| kind(a) == kind(b)) {
                 if kind(&run[0]) == D3D12_COMMAND_LIST_TYPE_COMPUTE {
+                    let start = crate::submit_trace::stamp();
                     native.ExecuteCommandLists(run);
+                    crate::submit_trace::executed(queue, start);
                     helpers.said.call_once(|| tracing::info!(lists = run.len(), "native COMPUTE lists submitted"));
                     continue;
                 }
@@ -12669,7 +12676,9 @@ impl Host {
                 let ready = helpers.sequence.fetch_add(2, Ordering::Relaxed) + 1;
                 native.Signal(&helpers.fence, ready)?;
                 helpers.direct.Wait(&helpers.fence, ready)?;
+                let start = crate::submit_trace::stamp();
                 helpers.direct.ExecuteCommandLists(run);
+                crate::submit_trace::executed(queue, start);
                 helpers.direct.Signal(&helpers.fence, ready + 1)?;
                 native.Wait(&helpers.fence, ready + 1)?;
             }
@@ -13775,7 +13784,9 @@ impl Host {
                 // Behind every copy the copy queue was sent so far, whichever
                 // thread queued it: the lists may read what any of them
                 // copies.
+                let start = crate::submit_trace::stamp();
                 self.behind_copies(queue);
+                crate::submit_trace::copy_ordered(queue, start);
                 self.send_groups(&mut submitted, queue, &lists, &ends)
             });
             self.card_sent(queue);
@@ -13787,6 +13798,7 @@ impl Host {
                 Ok(sent) => sent,
                 Err(e) => fail(format_args!("a submission sent ahead could not be followed by a signal ({e})")),
             };
+            crate::submit_trace::signalled(queue, fence);
             if let Some(ref mut prelude) = prelude_sends {
                 prelude.finish_mips();
             }
@@ -17586,7 +17598,9 @@ impl Meter {
     /// to be tested without depending on how long the test machine takes.
     fn frame_at(&mut self, hwnd: HWND, now: std::time::Instant) {
         if let Some(before) = self.presented.replace(now) {
-            self.intervals.push((now - before).as_micros().min(u128::from(u32::MAX)) as u32);
+            let interval = (now - before).as_micros().min(u128::from(u32::MAX)) as u32;
+            self.intervals.push(interval);
+            crate::submit_trace::present(interval);
         }
         #[cfg(feature = "diagnostics")]
         tracing::trace!(target: "larp_gpu::frame", token = crate::frame::current(), "present: counted");

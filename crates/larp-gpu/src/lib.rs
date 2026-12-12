@@ -97,6 +97,7 @@ pub mod list;
 #[cfg(feature = "diagnostics")]
 mod loopreport;
 mod long_frame;
+mod submit_trace;
 pub mod object;
 pub mod overlay;
 mod output_mode;

@@ -278,6 +278,7 @@ struct Inner {
     back: usize,
     /// That list was closed by the stream.
     closed: bool,
+    ready: crate::submit_trace::Ready,
 }
 
 impl Recording {
@@ -377,6 +378,7 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                inner.ready = crate::submit_trace::closed();
                 self.done.store(true, Release);
                 drop(inner);
                 if batch_completion_wait() {
@@ -535,17 +537,29 @@ pub(crate) fn submitted(lists: &[This]) -> Vec<This> {
         _ => None,
     }).collect();
 
+    crate::submit_trace::finish_start(pending.len());
     match pending.as_slice() {
         [] => (),
         [recording] => recording.wait(true),
         _ => finish_batch(&mut pending),
     }
+    crate::submit_trace::finish_end();
 
     slots.into_iter().filter_map(|slot| match slot {
-        SubmittedList::Direct(list) => Some(list),
+        SubmittedList::Direct(list) => {
+            crate::submit_trace::slot(None);
+            Some(list)
+        }
         SubmittedList::Deferred(recording) => {
-            let back = recording.back();
-            (!back.is_null()).then_some(back)
+            let (back, ready) = {
+                let inner = held(&recording.inner);
+                (inner.back as This, inner.ready)
+            };
+            if back.is_null() {
+                return None;
+            }
+            crate::submit_trace::slot(Some(ready));
+            Some(back)
         }
     }).collect()
 }
@@ -607,6 +621,7 @@ fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
         }
 
         let started = timing.start_span();
+        let wait_start = crate::submit_trace::stamp();
         {
             let inner = held(&next.inner);
             if !next.done() {
@@ -620,6 +635,7 @@ fn finish_batch(pending: &mut Vec<&Arc<Recording>>) {
             }
         }
         timing.worker_wait_ended(started);
+        crate::submit_trace::worker_wait(wait_start);
         if next.trace_id != 0
             && let Some(started) = started
         {

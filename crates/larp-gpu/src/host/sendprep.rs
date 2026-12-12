@@ -323,9 +323,13 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
     if n == 0 {
         return;
     }
+    let _trace = crate::submit_trace::prep(queue, n);
     host.sweep(true);
     if n < 2 || (1..n).any(|i| !lists[i].is_null() && lists[..i].contains(&lists[i])) {
+        let lock = crate::submit_trace::stamp();
         let mut submitted = host.lock_submission();
+        crate::submit_trace::acquired(lock);
+        crate::submit_trace::planned(n, 1);
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
         drop(submitted);
@@ -333,9 +337,12 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         return;
     }
     let split = split();
+    let lock = crate::submit_trace::stamp();
     let mut submitted = host.lock_submission();
+    crate::submit_trace::acquired(lock);
     let hosts = lists.iter().flat_map(|&l| crate::list::host_lists_of(l));
     if !reaches_min_weight(hosts, split.min_weight) {
+        crate::submit_trace::planned(n, 1);
         let (taken, order) = crate::list::detach(lists);
         let n_lists = host.execute_late_locked(&mut submitted, taken, order, queue, [0; 2]);
         drop(submitted);
@@ -351,6 +358,7 @@ pub(crate) fn execute(host: &super::Host, lists: &[This], queue: usize) {
         .map(|&l| summary(crate::list::host_lists_of(l), Some((&written, &by_copy))))
         .collect();
     let bounds = plan_bounds(&sums, split);
+    crate::submit_trace::planned(bounds[1], bounds.len() - 1);
     if bounds.len() > 2 {
         static FIRST_SPLIT: std::sync::Once = std::sync::Once::new();
         FIRST_SPLIT.call_once(|| tracing::info!(groups = bounds.len() - 1, title_lists = n, "adaptive sendprep selected split groups"));
