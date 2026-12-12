@@ -44,6 +44,95 @@ fn trim(feed: &mut Feed) -> usize {
     feed.staging.trim(u64::MAX, u64::MAX).len()
 }
 
+fn snapshot(feed: &mut Feed, at: u64, bytes: &[u8]) {
+    let scratch_off = feed.scratch.len() as u32;
+    feed.scratch.extend_from_slice(bytes);
+    feed.pending_small.push(SmallWrite { at, scratch_off, len: bytes.len() as u32 });
+}
+
+#[test]
+fn batch_matches_scalar_bytes_alignment_overlap_and_trim() {
+    let memory = title(256, 7);
+    let start = memory.as_ptr() as usize;
+    let run = |batch| {
+        let mut feed = Feed::new();
+        let (made, upload) = fake::arena();
+        feed.cards_own.push((start + 18, start + 24));
+        snapshot(&mut feed, 32, &[8; 17]);
+        snapshot(&mut feed, 0, &[1, 2, 3, 4]);
+        snapshot(&mut feed, 2, &[5, 6]);
+        snapshot(&mut feed, 8, &[9]);
+        snapshot(&mut feed, 96, &[10]);
+        assert!(feed.flush_snapshots(&mut Some(made), start, 32, batch).is_ok());
+        let q = feed.drain(&Unfinished::new(), Vec::new(), 5);
+        assert_eq!(q.len(), 3);
+        assert_eq!(sent(&upload, &q[0]), [1, 2, 5, 6, 7, 7, 7, 7, 9]);
+        assert_eq!([q[0].offset, q[1].offset, q[2].offset], [0, 16, 48]);
+        assert!(q.windows(2).all(|p| p[0].seq < p[1].seq));
+        assert_eq!(upload.references.load(SeqCst), if batch { 2 } else { 4 });
+        let kept = trim_sent_copies(q, start, &[(start + 35, start + 38)]);
+        drop(feed);
+        assert_eq!(kept.len(), 4);
+        assert_eq!(upload.references.load(SeqCst), if batch { 1 } else { 4 });
+        let copies: Vec<_> = kept.iter().map(|q| (q.at, q.offset, q.pieces, sent(&upload, q))).collect();
+        drop(kept);
+        assert_eq!(upload.references.load(SeqCst), 0);
+        copies
+    };
+    assert_eq!(run(true), run(false));
+}
+
+#[test]
+fn batch_retries_only_the_suffix_after_an_exact_arena_fill() {
+    let mut feed = Feed::new();
+    let (made, first) = fake::arena();
+    let mut made = Some(made);
+    let max = crate::staging::ARENA_PIECE_MOST;
+    for len in [max, max, max, max - 32] {
+        let p = feed.staging.cut_from(len, &mut made).ok().unwrap();
+        feed.staging.taken(p.arena, 0);
+    }
+    for i in [3, 0, 1, 2] {
+        snapshot(&mut feed, i * 32, &[i as u8; 3]);
+    }
+    assert!(feed.flush_snapshots(&mut None, 0, 0, true).is_err());
+    // The coalescer sorts by destination. Capture order lives in scratch_off.
+    let pending: Vec<_> = feed.pending_small.iter().map(|w| (w.at, w.scratch_off)).collect();
+    assert_eq!(pending, [(64, 9), (96, 0)]);
+    snapshot(&mut feed, 97, &[55]);
+    assert_eq!(feed.queued.len(), 2);
+    assert_eq!(first.references.load(SeqCst), 2);
+    let (next, second) = fake::arena();
+    assert!(feed.flush_snapshots(&mut Some(next), 0, 0, true).is_ok());
+    assert_eq!(trim(&mut feed), 0);
+    let q = feed.drain(&Unfinished::new(), Vec::new(), 7);
+    assert_eq!(q.len(), 4);
+    for (i, copy) in q.iter().enumerate() {
+        assert_eq!(copy.at, i as u64 * 32);
+        assert_eq!(copy.arena, Some(i / 2));
+        let expected = if i == 3 { [3, 55, 3] } else { [i as u8; 3] };
+        assert_eq!(sent(if i < 2 { &first } else { &second }, copy), expected);
+    }
+    assert_eq!(trim(&mut feed), 1);
+    assert_eq!(first.references.load(SeqCst), 1);
+    drop(q);
+    assert_eq!(first.references.load(SeqCst), 0);
+}
+
+#[test]
+fn batch_does_not_extend_an_independent_upload() {
+    let mut feed = Feed::new();
+    let (made, upload) = fake::own(64);
+    snapshot(&mut feed, 0, &[1, 2]);
+    snapshot(&mut feed, 32, &[3, 4]);
+    assert!(feed.flush_snapshots(&mut Some(made), 0, 0, true).is_err());
+    assert_eq!(feed.pending_small.len(), 1);
+    assert!(feed.queued[0].arena.is_none());
+    assert_eq!(sent(&upload, &feed.queued[0]), [1, 2]);
+    drop(feed);
+    assert_eq!(upload.references.load(SeqCst), 0);
+}
+
 /// A delayed taker: a drain does not come back, the arena is neither cut from
 /// again nor given back, and the bytes arrive in it; then all of it happens.
 #[test]

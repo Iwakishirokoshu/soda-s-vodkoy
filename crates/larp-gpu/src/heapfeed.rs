@@ -212,6 +212,49 @@ pub struct Region {
     pub to: usize,
 }
 
+/// A batched run shares the head's COM reference. Each copy can still be
+/// trimmed, merged, reordered across shards or dropped independently.
+#[derive(Clone)]
+pub(crate) enum UploadSource {
+    Single(ID3D12Resource),
+    Shared(Arc<ID3D12Resource>),
+}
+
+impl std::ops::Deref for UploadSource {
+    type Target = ID3D12Resource;
+    fn deref(&self) -> &Self::Target {
+        match self {
+            Self::Single(r) => r,
+            Self::Shared(r) => r.as_ref(),
+        }
+    }
+}
+
+impl From<ID3D12Resource> for UploadSource {
+    fn from(buffer: ID3D12Resource) -> Self {
+        Self::Single(buffer)
+    }
+}
+
+impl UploadSource {
+    pub(crate) fn into_resource(self) -> ID3D12Resource {
+        match self {
+            Self::Single(r) => r,
+            Self::Shared(r) => Arc::unwrap_or_clone(r),
+        }
+    }
+}
+
+// Temporary 7a trial. Promote or remove after the road measurement.
+fn batch_staging() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        let enabled = std::env::var("LARP_BATCH_STAGING").as_deref() == Ok("1");
+        tracing::info!(target: "larp_gpu::host", enabled, "heapfeed: batch staging reservations");
+        enabled
+    })
+}
+
 /// A copy queued: `len` bytes from `offset` of upload buffer `buffer` (cut
 /// from arena `arena`, `crate::staging::Piece`), to offset `at` of the card
 /// buffer.
@@ -219,7 +262,7 @@ pub(crate) struct Queued {
     /// Its place among all copies queued, whichever shard queued it
     /// ([`SEQ`]): copies go to the card in this order.
     pub(crate) seq: u64,
-    pub(crate) buffer: ID3D12Resource,
+    pub(crate) buffer: UploadSource,
     pub(crate) offset: u64,
     pub(crate) arena: Option<usize>,
     pub(crate) at: u64,
@@ -961,9 +1004,13 @@ impl Feed {
             self.scratch.clear();
             return Ok(());
         };
-        let flush_start = crate::submit_trace::stamp();
         let heap_start = heap.start;
         let max_gap = if self.may_fill() { COALESCE_GAP } else { 0 };
+        self.flush_snapshots(made, heap_start, max_gap, batch_staging())
+    }
+
+    fn flush_snapshots(&mut self, made: &mut Option<Made>, heap_start: usize, max_gap: u64, batch: bool) -> Result<(), Want> {
+        let flush_start = crate::submit_trace::stamp();
         let mut writes = std::mem::take(&mut self.pending_small);
         let mut blocks = std::mem::take(&mut self.coalesced_blocks);
         coalesce_spans_into(
@@ -975,14 +1022,17 @@ impl Feed {
             MAX_BRIDGED_GAP_BYTES,
             &mut blocks,
         );
-        for (index, block) in blocks.iter().enumerate() {
-            let block_len = (block.end - block.start) as usize;
-            let Piece { buffer, offset, data, arena } = match self.staging.cut_from(block_len as u64, made) {
+        let mut index = 0;
+        let mut cuts = 0;
+        while index < blocks.len() {
+            let block = &blocks[index];
+            let first_len = block.end - block.start;
+            let head = match self.staging.cut_from(first_len, made) {
                 Ok(p) => p,
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
-                    crate::submit_trace::detail::staging(flush_start, index, index);
+                    crate::submit_trace::detail::staging(flush_start, index, cuts);
                     retain_unflushed_writes(&mut writes, block.first);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
@@ -991,41 +1041,71 @@ impl Feed {
                     return Err(want);
                 }
             };
-            let group = &mut writes[block.first..block.first + block.count];
-            if !block.has_overlap {
-                // Non-overlapping writes are already sorted by `w.at`: stream
-                // strictly sequentially into write-combined upload memory.
-                let mut cursor = block.start;
-                for w in group.iter() {
-                    if w.at > cursor {
-                        let gap_len = (w.at - cursor) as usize;
-                        let dst_off = (cursor - block.start) as usize;
+            cuts += 1;
+            let tail = &blocks[index + 1..];
+            let extra = if batch && !tail.is_empty() && made.is_none() {
+                self.staging.extend_cut(&head, first_len, tail.iter().map(|b| b.end - b.start))
+            } else {
+                0
+            };
+            let Piece { buffer, offset, data: base, arena } = head;
+            let source = if extra == 0 {
+                UploadSource::Single(buffer)
+            } else {
+                UploadSource::Shared(Arc::new(buffer))
+            };
+            let mut delta = 0;
+            let end = index + 1 + extra;
+            for (n, block) in blocks[index..end].iter().enumerate() {
+                let block_len = (block.end - block.start) as usize;
+                // SAFETY: cut_from reserved the head, extend_cut reserved every
+                // subsequent block at precisely these aligned offsets in it.
+                let data = unsafe { base.add(delta as usize) };
+                let group = &mut writes[block.first..block.first + block.count];
+                if !block.has_overlap {
+                    // Non-overlapping writes are already sorted by `w.at`: stream
+                    // strictly sequentially into write-combined upload memory.
+                    let mut cursor = block.start;
+                    for w in group.iter() {
+                        if w.at > cursor {
+                            let gap_len = (w.at - cursor) as usize;
+                            let dst_off = (cursor - block.start) as usize;
+                            // SAFETY: `data` is mapped upload memory of `block_len` bytes,
+                            // written sequentially left-to-right.
+                            take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        }
+                        let dst_off = (w.at - block.start) as usize;
+                        let len = w.len as usize;
                         // SAFETY: `data` is mapped upload memory of `block_len` bytes,
                         // written sequentially left-to-right.
-                        take(heap_start + cursor as usize, unsafe { data.add(dst_off) }, gap_len);
+                        unsafe {
+                            std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        }
+                        cursor = w.at + u64::from(w.len);
                     }
-                    let dst_off = (w.at - block.start) as usize;
-                    let len = w.len as usize;
+                } else {
+                    assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
+                        take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
+                    });
                     // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                    // written sequentially left-to-right.
+                    // written sequentially in one burst.
                     unsafe {
-                        std::ptr::copy_nonoverlapping(self.scratch.as_ptr().add(w.scratch_off as usize), data.add(dst_off), len);
+                        std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                     }
-                    cursor = w.at + u64::from(w.len);
                 }
-            } else {
-                assemble_block(block.start, block.end, group, &self.scratch, &mut self.block_buf, |gap_at, dst| {
-                    take(heap_start + gap_at as usize, dst.as_mut_ptr(), dst.len());
-                });
-                // SAFETY: `data` is mapped upload memory of `block_len` bytes,
-                // written sequentially in one burst.
-                unsafe {
-                    std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
+                let at = offset + delta;
+                // Keep one seq and one piece for each original block. The last
+                // one takes the source by move, including the single-cut path.
+                if n == extra {
+                    self.push_queued(source, at, arena, block.start, block_len as u64, 0);
+                    break;
                 }
+                self.push_queued(source.clone(), at, arena, block.start, block_len as u64, 0);
+                delta += Staging::piece(block_len as u64);
             }
-            self.push_queued(buffer, offset, arena, block.start, block_len as u64, 0);
+            index = end;
         }
-        crate::submit_trace::detail::staging(flush_start, blocks.len(), blocks.len());
+        crate::submit_trace::detail::staging(flush_start, blocks.len(), cuts);
         writes.clear();
         if writes.capacity() > 65536 {
             writes.shrink_to(65536);
@@ -1051,9 +1131,9 @@ impl Feed {
     /// Appends a queued copy, coalescing with the previous entry when both
     /// come from the same staging arena and touch contiguously in both upload
     /// offset and card-buffer destination.
-    fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64, pad: u32) {
+    fn push_queued(&mut self, buffer: impl Into<UploadSource>, offset: u64, arena: Option<usize>, at: u64, len: u64, pad: u32) {
         let was_empty = self.queued.is_empty();
-        push_in_order(&mut self.queued, Queued { seq: next_seq(), buffer, offset, arena, at, len, pad, pieces: 1 });
+        push_in_order(&mut self.queued, Queued { seq: next_seq(), buffer: buffer.into(), offset, arena, at, len, pad, pieces: 1 });
         if was_empty {
             QUEUED.store(true, Ordering::Release);
         }
@@ -1250,7 +1330,7 @@ fn push_in_order(queue: &mut Vec<Queued>, copy: Queued) {
             prev.len = len;
             prev.pad = pad;
         }
-        if prev.buffer == copy.buffer
+        if *prev.buffer == *copy.buffer
             && let Some(merged_len) = can_coalesce_span(
                 prev.arena, prev.offset, prev.at, prev.len, prev.pieces, copy.arena, copy.offset, copy.at, copy.len,
             )
@@ -1428,7 +1508,7 @@ fn written_sharded(address: usize, end: usize, len: usize, event: Event) -> bool
                         let generation = GENERATION.load(Ordering::Relaxed) & 1;
                         writing[generation].fetch_add(1, Ordering::AcqRel);
                         push_in_order(&mut s.queued, Queued {
-                            seq: next_seq(), buffer, offset, arena, at: (a - start) as u64, len: (b - a) as u64,
+                            seq: next_seq(), buffer: buffer.into(), offset, arena, at: (a - start) as u64, len: (b - a) as u64,
                             pad: 0, pieces: 1,
                         });
                         pending[n] = Some(Pending { src: a, dst: data, len: b - a, writer: &writing[generation] });
@@ -3093,7 +3173,7 @@ fn lie(queued: &[Queued]) {
                 None => counts[2] += 1,
                 Some(0) => {
                     counts[3] += 1;
-                    counts[4] += u64::from(q.buffer == r.buffer && q.offset == r.offset + r.len);
+                    counts[4] += u64::from(*q.buffer == *r.buffer && q.offset == r.offset + r.len);
                 }
                 Some(gap) if gap <= LIE_NEAR => (counts[5], counts[6]) = (counts[5] + 1, counts[6] + gap),
                 Some(gap) if gap <= LIE_CLOSE => (counts[7], counts[8]) = (counts[7] + 1, counts[8] + gap),
@@ -3284,7 +3364,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
             take(a, piece.data, len);
             queued.push(Queued {
                 seq: next_seq(),
-                buffer: piece.buffer,
+                buffer: piece.buffer.into(),
                 offset: piece.offset,
                 arena: piece.arena,
                 at: (a - heap_start) as u64,
@@ -3332,7 +3412,7 @@ pub(crate) fn send(host: &crate::host::Host, number: u64) {
     // queue ran behind the copy); an arena's piece by its arena.
     for q in queued {
         if q.arena.is_none() {
-            crate::host::retire(q.buffer);
+            crate::host::retire(q.buffer.into_resource());
         }
     }
 }
@@ -3714,7 +3794,7 @@ mod tests {
         let mut a = Vec::new();
         let mut b = Vec::new();
         let copy = |seq, offset, at| Queued {
-            seq, buffer: buffer.to_owned(), offset, arena: Some(0), at, len: 4, pad: 0, pieces: 1,
+            seq, buffer: buffer.to_owned().into(), offset, arena: Some(0), at, len: 4, pad: 0, pieces: 1,
         };
         push_in_order(&mut a, copy(0, 0, 0));
         push_in_order(&mut b, copy(1, 64, 4));
@@ -3732,7 +3812,7 @@ mod tests {
         let list = crate::host::host().expect("a D3D12 device").new_list().unwrap();
         let (buffer, _, _, _) = list.scratch_view(256).unwrap();
         let copy = |seq, offset, at, len, pad| Queued {
-            seq, buffer: buffer.to_owned(), offset, arena: Some(0), at, len, pad, pieces: 1,
+            seq, buffer: buffer.to_owned().into(), offset, arena: Some(0), at, len, pad, pieces: 1,
         };
 
         for (next_seq, next_at, expected_len) in [

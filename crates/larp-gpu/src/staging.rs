@@ -188,6 +188,34 @@ impl Staging {
         }
     }
 
+    /// Extend a fresh cut by the longest prefix that fits in the same mapping.
+    /// The caller still queues (and later takes) one piece per logical block.
+    /// A new arena or standalone buffer always goes through cut_from again.
+    pub(crate) fn extend_cut(&mut self, head: &Piece, first_len: u64, tail: impl Iterator<Item = u64>) -> usize {
+        let Some(i) = head.arena else { return 0 };
+        if self.current != Some(i) {
+            return 0;
+        }
+        let a = self.arenas[i].as_mut().unwrap();
+        if a.used != head.offset + Self::piece(first_len) || a.buffer != head.buffer {
+            return 0;
+        }
+        let mut end = a.used;
+        let mut extra = 0;
+        for len in tail {
+            if !Self::from_arena(len) || Self::piece(len) > ARENA - end {
+                break;
+            }
+            end += Self::piece(len);
+            extra += 1;
+        }
+        // Every piece is at least 16 bytes, including a zero-length cut.
+        // The head already cleared idle_since and holds the resource alive.
+        a.used = end;
+        a.usage.waiting += extra as u32;
+        extra
+    }
+
     fn has_room(&self, piece: u64) -> bool {
         self.current.is_some_and(|i| self.arenas[i].as_ref().unwrap().used + piece <= ARENA)
     }
@@ -355,6 +383,26 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn extended_cuts_stop_at_standalone_allocations_and_keep_every_reader() {
+        let mut staging = Staging::new("batch", |_, _| {});
+        let (made, _) = fake::arena();
+        let head = staging.cut_with(17, made).ok().unwrap();
+        let tail = [1, 16, 17, ARENA_PIECE_MOST + 1, 1];
+        assert_eq!(staging.extend_cut(&head, 17, tail.into_iter()), 3);
+        let arena = || staging.arenas[0].as_ref().unwrap();
+        assert_eq!(arena().used, 32 + 16 + 16 + 32);
+        assert_eq!(arena().usage.waiting, 4);
+        for n in [8, 3, 6] {
+            staging.taken(head.arena, n);
+        }
+        assert!(!staging.arenas[0].as_ref().unwrap().usage.reusable(100));
+        staging.taken(head.arena, 7);
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert!(!usage.reusable(7));
+        assert!(usage.reusable(8));
+    }
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {

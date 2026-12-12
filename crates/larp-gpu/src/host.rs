@@ -9992,7 +9992,7 @@ impl Host {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
-                        retired_up.push(q.buffer);
+                        retired_up.push(q.buffer.into_resource());
                     }
                 }
             }
