@@ -4450,6 +4450,15 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
     }
 }
 
+/// Reuse the initialized tail when a short upload is followed by a longer one.
+/// Only this prefix is read, compared, and copied into the mirror.
+fn bufobj_scratch_bytes(scratch: &mut Vec<u8>, len: usize) -> &mut [u8] {
+    if scratch.len() < len {
+        scratch.resize(len, 0);
+    }
+    &mut scratch[..len]
+}
+
 /// Incremental upload for a GPU-read-only `bufobj` shadow on `Upload::Written`.
 ///
 /// The first `Upload::Written` after `Upload::First` uploads the full buffer
@@ -4470,8 +4479,8 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
         let outcome = DIFF_SCRATCH.with(|cell| {
-            let (cur, spans) = &mut *cell.borrow_mut();
-            cur.resize(len, 0);
+            let (scratch, spans) = &mut *cell.borrow_mut();
+            let cur = bufobj_scratch_bytes(scratch, len);
             let readable = crate::host::read_title(shadow.start as *const u8, cur);
             let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
             if !readable {
@@ -4487,9 +4496,9 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 bufobj_dirty_spans(prev, cur, spans);
                 if spans.is_empty() {
                     crate::bufobj::sent_partial(object, cur, 0);
-                    if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
-                        cur.clear();
-                        cur.shrink_to_fit();
+                    if scratch.capacity() > (1 << 20) && len.saturating_mul(4) < scratch.capacity() {
+                        scratch.clear();
+                        scratch.shrink_to_fit();
                     }
                     return Ok(false);
                 }
@@ -4520,7 +4529,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                         release_bufobj_mirror_bytes(old.len() as u64);
                     }
                     if try_reserve_bufobj_mirror_bytes(len as u64) {
-                        *mirror = Some(cur.clone());
+                        *mirror = Some(cur.to_vec());
                     }
                 }
             } else {
@@ -4547,9 +4556,9 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
             });
             objdirect::queued(shadow);
             OWNED_WAITING.store(true, Ordering::Release);
-            if cur.capacity() > (1 << 20) && len.saturating_mul(4) < cur.capacity() {
-                cur.clear();
-                cur.shrink_to_fit();
+            if scratch.capacity() > (1 << 20) && len.saturating_mul(4) < scratch.capacity() {
+                scratch.clear();
+                scratch.shrink_to_fit();
             }
             Ok(true)
         });
@@ -6072,6 +6081,19 @@ mod grid_start_tests {
 mod bufobj_diff_tests {
     use super::{BUFOBJ_DIFF_BLOCK, BUFOBJ_MAX_SPANS, bufobj_dirty_spans, try_reserve_mirror_in};
     use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn shorter_upload_exposes_only_its_prefix_and_preserves_initialized_tail() {
+        let mut scratch = Vec::new();
+        super::bufobj_scratch_bytes(&mut scratch, 1024).fill(7);
+        let short = super::bufobj_scratch_bytes(&mut scratch, 257);
+        short.fill(3);
+        assert_eq!(short.to_vec(), vec![3; 257]);
+        let long = super::bufobj_scratch_bytes(&mut scratch, 1200);
+        assert_eq!(&long[..257], &[3; 257]);
+        assert_eq!(&long[257..1024], &[7; 767]);
+        assert_eq!(&long[1024..], &[0; 176]);
+    }
 
     #[test]
     fn mirror_budget_is_enforced_and_released() {
