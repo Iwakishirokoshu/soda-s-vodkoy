@@ -5428,32 +5428,13 @@ impl State {
         let flat = picks.spans.snapshot().clone();
         drop(kept);
         let spans_len = flat.len();
-        // Memory that is not write-watched is copied whole by every refresh.
-        // It was once refreshed only every 120 frames (unmapped pages read
-        // one by one cost 14 GB a frame in one run, before they were
-        // remembered): streamed geometry then drew from stale buffers, and
-        // the garbage ended runs (the card stopped answering 14-90 frames
-        // into the opening cutscene; with every frame it ran on). The pass
-        // costs some 30 ms a frame this way.
-        static WHOLE: std::sync::Mutex<Option<crate::host::FastMap<usize, u64>>> = std::sync::Mutex::new(None);
-        let mut whole_guard = WHOLE.lock().unwrap_or_else(|e| e.into_inner());
-        let whole = whole_guard.get_or_insert_with(Default::default);
+        // HeapPass admits a frame once, and SpanSet emits one range per live
+        // Shadow, even for aliased views. This already limits whole refreshes
+        // to one per copy per frame. Unwatched memory still needs every frame
+        // for streamed geometry. Revisit if either uniqueness guarantee changes.
         let mut deferred_holds = Vec::new();
         list.defer_refresh_batch(|batch| {
             for (shadow, from, to) in flat.iter() {
-                if shadow.unwatched() {
-                    // By the copy's number: a copy made where one let go was
-                    // (`shadow::let_go_idle`) has never been refreshed.
-                    let key = shadow.id() as usize;
-                    // At most one whole refresh of it a frame.
-                    const EVERY: u64 = 1;
-                    match whole.get(&key) {
-                        Some(&last) if frame < last + EVERY => continue,
-                        _ => {
-                            whole.insert(key, frame);
-                        }
-                    }
-                }
                 if shadow.only_held() {
                     if cfg!(feature = "diagnostics") || shadow.fed() || shadow.has_uploaded() {
                         deferred_holds.push((shadow, *from, to - from));
@@ -5466,7 +5447,6 @@ impl State {
                 }
             }
         });
-        drop(whole_guard);
         for (shadow, from, len) in deferred_holds {
             shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
         }
@@ -10751,6 +10731,58 @@ mod lasts_tests {
 mod heap_pass_tests {
     use super::{AtomicU64, HeapPass, Mutex, Ordering};
     use std::sync::Arc;
+
+    #[test]
+    fn heap_pass_snapshot_already_enforces_the_old_whole_refresh_gate() {
+        let claimed = AtomicU64::new(0);
+        let completed = AtomicU64::new(0);
+        let lock = Mutex::new(());
+        let mut spans = super::SpanSet::default();
+        let a = Arc::new(1u64);
+        let b = Arc::new(2u64);
+        spans.add(&a, 16, 48);
+        spans.add(&a, 16, 48);
+        spans.add(&a, 32, 96);
+        spans.add(&b, 16, 96);
+        let mut whole = std::collections::HashMap::new();
+        let mut accepted = Vec::new();
+        let mut run = |frame, spans: &mut super::SpanSet<u64>| {
+            let Some(pass) = HeapPass::begin(&claimed, &completed, &lock, frame) else {
+                return Vec::new();
+            };
+            accepted.push(frame);
+            let mut actions = Vec::new();
+            for (shadow, from, to) in spans.snapshot().iter() {
+                // Compare against the previous EVERY=1 filter, including a
+                // copy that becomes unwatched after its first refresh.
+                let id = **shadow;
+                let unwatched = id != 2 || frame > 0;
+                if unwatched {
+                    let last = whole.insert(id, frame);
+                    assert!(last.is_none_or(|last| last < frame));
+                }
+                actions.push((id, *from, *to));
+            }
+            actions.sort_unstable();
+            pass.finish();
+            actions
+        };
+        let both = [(1, 16, 96), (2, 16, 96)];
+        assert_eq!(run(0, &mut spans), both);
+        assert!(run(0, &mut spans).is_empty());
+        assert!(spans.remove(&a, 16, 48));
+        assert_eq!(run(1, &mut spans), both);
+        assert!(spans.remove(&a, 16, 48));
+        assert_eq!(run(3, &mut spans), [(1, 32, 96), (2, 16, 96)]);
+        assert!(run(2, &mut spans).is_empty());
+        assert!(run(3, &mut spans).is_empty());
+        assert!(spans.remove(&a, 32, 96));
+        assert_eq!(Arc::strong_count(&a), 1);
+        // A new copy over the same address range has a distinct identity.
+        spans.add(&Arc::new(3), 32, 96);
+        assert_eq!(run(4, &mut spans), [(2, 16, 96), (3, 32, 96)]);
+        assert_eq!(accepted, [0, 1, 3, 4]);
+    }
 
     #[test]
     fn heap_pass_eight_thread_burst_admits_exactly_one_without_blocking_siblings() {
