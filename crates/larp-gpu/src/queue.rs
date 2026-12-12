@@ -365,6 +365,11 @@ fn submit_cut(this: This, lists: &[This]) {
             waiting.push(this as usize);
         }
     }
+    // Recorders may have finished more writes since the first request. Count
+    // only the held tail, and retry once outside both queue locks before drain.
+    if lists.len() - first >= crate::heapfeed::planning::MIN_LISTS && queue(this).kind == 0 {
+        crate::heapfeed::planning::request();
+    }
     // What ran may be what another queue waits for, and what was just
     // given to the queue may be free to run already.
     release_held(false, Releaser::Queue);

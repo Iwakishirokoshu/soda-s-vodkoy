@@ -1,4 +1,4 @@
-//! 7b: sort the descriptions of pending snapshots while the recorders finish.
+//! Sort pending snapshot descriptions while recording finishes or lists are held.
 //! One reusable slot for the single FEED. No mapped pointer, staging allocation,
 //! live gap read or copy publication goes to the background thread.
 use super::{
@@ -9,6 +9,7 @@ use crate::{ahead, submit_trace};
 use std::sync::{LazyLock, Mutex, OnceLock};
 
 // Avoid waking the shared memory worker for short runs.
+pub(crate) const MIN_LISTS: usize = 16;
 const MIN_WRITES: usize = 128;
 static PLAN: LazyLock<Mutex<Plan>> = LazyLock::new(Default::default);
 
@@ -112,19 +113,27 @@ pub(crate) fn request() {
         let Ok(mut feed) = FEED.try_lock() else {
             return;
         };
-        if feed.pending_small.len() < MIN_WRITES || feed.plan_id != 0 {
-            return;
-        }
         let Some(start) = feed.heap.as_ref().map(|h| h.start) else {
             return;
         };
-        let Ok(mut plan) = PLAN.try_lock() else {
+        if !try_capture(&PLAN, &mut feed, start, requested) {
             return;
-        };
-        let max_gap = if feed.may_fill() { COALESCE_GAP } else { 0 };
-        plan.capture(&mut feed, start, max_gap, requested);
+        }
     }
     ahead::want(ahead::Job::HeapPlan);
+}
+
+fn try_capture(slot: &Mutex<Plan>, feed: &mut Feed, start: usize, requested: u64) -> bool {
+    // Both request sites share the same ticket until the consumer takes it.
+    if feed.plan_id != 0 || feed.pending_small.len() < MIN_WRITES {
+        return false;
+    }
+    let Ok(mut plan) = slot.try_lock() else {
+        return false;
+    };
+    let max_gap = if feed.may_fill() { COALESCE_GAP } else { 0 };
+    plan.capture(feed, start, max_gap, requested);
+    true
 }
 
 /// Runs on the existing make-ahead worker. Never takes FEED or a host lock.
@@ -184,6 +193,33 @@ mod tests {
         push(&mut f, 8, &[4, 5]);
         push(&mut f, 0, &[1, 2]);
         f
+    }
+
+    #[test]
+    fn held_retry_can_fill_a_miss_but_cannot_replace_a_pending_or_ready_plan() {
+        let slot = Mutex::new(Plan::default());
+        let mut f = Feed::new();
+        for i in 0..MIN_WRITES - 1 {
+            push(&mut f, (i * 4) as u64, &[1; 4]);
+        }
+        assert!(!try_capture(&slot, &mut f, 0, 10));
+        push(&mut f, ((MIN_WRITES - 1) * 4) as u64, &[2; 4]);
+        {
+            let _busy = slot.lock().unwrap();
+            assert!(!try_capture(&slot, &mut f, 0, 20));
+        }
+        assert_eq!(f.plan_id, 0);
+        assert!(try_capture(&slot, &mut f, 0, 30));
+        let ticket = f.plan_id;
+        assert!(!try_capture(&slot, &mut f, 0, 40));
+        slot.lock().unwrap().build();
+        assert!(!try_capture(&slot, &mut f, 0, 50));
+        assert_eq!(f.plan_id, ticket);
+        let gap = if f.may_fill() { COALESCE_GAP } else { 0 };
+        let (outcome, times) = consume(&slot, &mut f, 0, gap);
+        assert_eq!(outcome, Outcome::Used);
+        assert_eq!(times[0], 30);
+        assert_eq!(f.plan_id, 0);
     }
 
     #[test]
