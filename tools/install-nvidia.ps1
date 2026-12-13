@@ -5,25 +5,16 @@ param(
     [Parameter(Mandatory, ParameterSetName='Online')][switch]$Download
 )
 $ErrorActionPreference = 'Stop'
-$release = 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip'
-$archiveHash = '32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B'
-
-# Exact production files from the x64 asset. DLSS-G is needed by both loaders.
-$files = [ordered]@{
-    'dlss/nvngx_dlss.dll'     = 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E'
-    'dlss/nvngx_dlssd.dll'    = 'B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE'
-    'dlss/nvngx_dlssg.dll'    = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
-    'streamline/sl.common.dll'     = '38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75'
-    'streamline/sl.dlss_g.dll'     = '3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F'
-    'streamline/sl.interposer.dll' = 'B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF'
-    'streamline/sl.pcl.dll'        = '5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770'
-    'streamline/sl.reflex.dll'     = '443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122'
-    'streamline/streamline.license.txt' = '7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D'
-    'streamline/nvngx_dlss.license.txt' = '3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294'
-    'streamline/reflex.license.txt'     = 'EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE'
-    'streamline/3rd-party-licenses.md'  = 'CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA'
+$manifest = Get-Content -Raw -LiteralPath (Join-Path $PSScriptRoot 'nvidia-runtime.json') | ConvertFrom-Json
+$release = $manifest.url
+$archiveHash = $manifest.sha256
+$files = [ordered]@{}
+foreach ($item in $manifest.files.PSObject.Properties) {
+    if ($item.Name -notmatch '^(dlss|streamline)/[a-z0-9_.-]+\.(dll|txt|md)$') {
+        throw 'Invalid NVIDIA runtime filename.'
+    }
+    $files[$item.Name] = $item.Value
 }
-$files['streamline/nvngx_dlssg.dll'] = $files['dlss/nvngx_dlssg.dll']
 
 function Test-SodaHash([string]$Path, [string]$Expected) {
     if (-not [IO.File]::Exists($Path)) { return $false }

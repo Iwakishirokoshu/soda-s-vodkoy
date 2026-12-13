@@ -1,8 +1,31 @@
-# Running larp on Linux (Proton / Wine)
+# Running soda on Linux and SteamOS
 
-`larp.exe` compiles on Linux as a Windows `x86_64-pc-windows-msvc` binary via `cargo-xwin`, then runs through `umu-launcher` and Steam Proton (`vkd3d-proton`).
+The Linux package runs the same Windows x64 `larp.exe` through `umu-run`, Steam Proton and vkd3d-proton. The support scripts and platform fixes are adapted from [LarpCity](https://github.com/larpcity/larp). Treat this build as experimental until tested on your GPU.
 
-## Proprietary and Copyrighted Files
+## Installing a Linux package
+
+1. Install a Vulkan driver and Proton Experimental through Steam. Install `umu-launcher`, `winetricks`, `cabextract`, `curl` and Python 3 with your distribution's package manager.
+2. Extract the Linux FULL ZIP to a writable folder on a Linux filesystem. If you already play LarpCity, back up your saves. To keep the prefix, saves and caches separate, set `export LARP_HOME="$HOME/.local/share/soda"` before both commands or set it in a dedicated config file.
+3. In the extracted `Larp` directory, run the following. If your extractor dropped the executable bits, run `chmod +x linux/*.sh linux/*.py` first.
+
+```bash
+./linux/setup.sh
+./linux/run.sh "/path/to/game/game_scarlett_master.exe"
+```
+
+To select Series S, append `--console series-s` after the game path. Run `./linux/setup.sh --check` for a status report. To inspect the launch configuration without starting the title, use `./linux/run.sh --print-env "/path/to/game/game_scarlett_master.exe"`.
+
+The executable contains the same performance defaults as the Windows package. They take effect inside the process, so `--print-env` only shows launcher values. Check the `launch` line in `play.log` to see effective values. To change one setting, put a line such as `LARP_OBJECT_DIRECT=0` in `~/.config/larp/linux.env`. Use `LARP_LINUX_CONFIG` to specify another file. These files are shell scripts. Use only a configuration you trust.
+
+### NVIDIA runtime
+
+On an interactive NVIDIA launch with no configured DLSS runtime, the package offers a verified 276 MB download from [NVIDIA Streamline 2.14.16](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16). Review the [NVIDIA terms](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) and [Streamline license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) first. **Y** installs the production files in `bin/dlss` and `bin/streamline`. **N** skips the download. The installer checks the ZIP and every selected file against the same SHA-256 values as Windows. Files already verified are reused offline.
+
+You can also run `python3 linux/install-nvidia.py --archive "/path/to/streamline-sdk-v2.14.16.zip"` with the original x64 ZIP, or `python3 linux/install-nvidia.py --download`. Both commands authorize replacement of differing files in the package runtime folders. Back up custom versions first. An existing DLSS installation in the configured data directory takes priority. The Linux scripts enable 2× frame generation when they find DLSS-G. To keep generated frames off, set `LARP_FRAME_GENERATION=off`.
+
+The following build instructions are for source checkouts. A Linux FULL install already contains the executable and shaders.
+
+## Building from source
 
 This repository contains **zero** game files, Windows system DLLs, MSVC/Windows SDK redistributables, or GPU vendor binaries. You must supply your own:
 
@@ -10,7 +33,7 @@ This repository contains **zero** game files, Windows system DLLs, MSVC/Windows 
 - **Proton**: installed locally through Steam (`Proton - Experimental` recommended).
 - **Windows cross-compilation SDK**: downloaded locally at build time by `cargo-xwin` into your user cache (never committed to the repo).
 - **Native `d3dcompiler_47.dll`**: fetched locally into your Proton prefix at setup time via `winetricks` (`linux/setup.sh`). If winetricks installs the known 2013 version, setup upgrades its 64-bit DLL from Microsoft's Windows SDK because it cannot compile shader model 5.1.
-- **Optional NVIDIA DLSS / AMD FSR DLLs**: `nvngx_dlssg.dll` / `nvngx_dlssd.dll` come from your installed NVIDIA driver's Wine directory, while `nvngx_dlss.dll` (or AMD FidelityFX DLLs) must be supplied from your own game or SDK copy.
+- **Optional NVIDIA DLSS or AMD FSR libraries**. Source builds can use user-provided libraries and driver links as described below. The Linux FULL package includes FSR.
 
 Runtime caches, saves, logs, and the Proton prefix are always kept outside the repository because of `.larp-root` (`~/.local/share/larp` and `~/.cache/larp` by default, or `LARP_HOME` if configured).
 
@@ -45,7 +68,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
 ---
 
-## Quickstart
+## Source build quick start
 
 1. **Cross-compile `larp.exe` and replacement DXIL shaders:**
 
@@ -81,7 +104,7 @@ Copy [linux/config.example.env](../linux/config.example.env) to `~/.config/larp/
 
 ```bash
 mkdir -p ~/.config/larp
-cp linux/config.example.env ~/.config/larp/linux.env
+cp -n linux/config.example.env ~/.config/larp/linux.env
 ```
 
 For `PROTONPATH`, a value in `linux.env` takes precedence over an inherited shell
@@ -100,7 +123,7 @@ Once configured, you can start the game simply with:
 
 `options.ini` in the package folder is read only by the Windows launchers (`series-x.cmd` / `series-s.cmd`, through `bin\launch.ps1`); `linux/run.sh` does not read it, so its `stream_budget` and `frame_rate` have no effect on Linux. Set the streaming budget in `F10` → **Memory** → **Memory budgets** → **Streaming budget** (a tab of the new menu look: `F10` → Picture → **Menu style** → new), or pass it to `larp.exe` after `--`, as `./linux/run.sh -- --stream-budget 3000`; either takes effect at the next start. The frame rate is `LARP_FRAME_RATE` in `linux.env` (default `60`).
 
-The [environment-variable reference](environment-variables.md) lists accepted values. Use `LARP_RESOLUTION=720p` for 1280×720 output, quote values with spaces such as `LARP_UPSCALER_SCALE="ultra performance"`, use `LARP_FRAME_GENERATION=off` to disable generated frames, and use `LARP_TEXTURE_DETAIL=2` for two levels down. `--print-env` shows what the launcher passes. Check the startup settings summary and the warning for rejected overrides in `play.log` to see what the application used.
+See the [environment variable reference](https://github.com/thehexieoss/soda/blob/main/docs/environment-variables.md) for available settings. Quote values that contain spaces.
 
 ---
 
@@ -120,16 +143,6 @@ Choose the upscaler and its mode in F10 or `settings.ini`. With no saved choice,
 - `linux/setup.sh` fetches AMD's signed FidelityFX DLLs (SDK v2.4.0: loader, FSR 4 upscaler, frame generation; SHA-256 checked) into `~/.local/share/larp/fsr/` (`--skip-fsr` to skip; a failed download only warns and leaves FSR off). A release package already ships them in `bin/fsr`: nothing is fetched and that folder is used. `linux/run.sh` then sets `LARP_FSR_PATH` to that folder so larp can find FSR. A `LARP_FSR_PATH` of your own (a `Z:\...` Windows path) takes precedence.
 - FSR 4 itself (not 3.1) and its ML frame generation need a Proton that reads `PROTON_FSR4_UPGRADE` and ships an `amdxc64.dll` exporting `UpdateFfxApiProviderEx` (GE-Proton 11, proton-cachyos). On AMD, when `PROTONPATH` is unset, the scripts pick the newest such Proton before Proton Experimental (which runs FSR 3.1 only) and `linux/run.sh` sets `PROTON_FSR4_UPGRADE=1`. The log's `runs=` on the `FSR: the title's upscaler context made` line says which version runs. Keep that Proton recent: GE-Proton 11-3 (July 2026) crashed RADV 26.2 in `vkCreateComputePipelines` right after host ray tracing started; GE-Proton 11-16 runs. `linux/tests/proton-selection.sh` tests this choice on fake Proton trees (no Steam or GPU needed); `larp-check` runs it. Frame generation: `LARP_FRAME_GENERATION=2x` with `LARP_FRAME_GENERATOR=fsr`.
 - `LARP_AMD_GLASS_PREPASS=1` by default: the breakable-glass prepass is left out only for AMD's Windows compiler (`amdxc64`), which RADV is not.
-
-### AMD BC-250 (UMA override)
-
-A [reported BC-250 system](https://github.com/larpcity/larp/issues/4291) exposes its 15.2 GiB of unified RAM as a 3.50 GiB host-visible heap plus a 7 GiB device-local heap over the same physical memory. Under Proton, vkd3d reports that 7 GiB as `DedicatedVideoMemory`, which fails the layer's APU heuristic (its `<= 4 GiB` dedicated-memory test, alongside a shared-memory test, does not pass), so the log says `uma=false source="d3d12-arch1"` and the APU is budgeted like a discrete card. If the BC-250 is your GPU, force the override in `~/.config/larp/linux.env`:
-
-```bash
-LARP_UMA="1"
-```
-
-Then start a run and look for `uma=true` and `source="env"` on the `host device: memory architecture` line in `play.log`. Unset `LARP_UMA` in `~/.config/larp/linux.env` and the launch environment to restore auto-detection; `LARP_UMA="0"` instead forces discrete mode. Whether this prevents paging or OOM kills is unverified.
 
 ---
 

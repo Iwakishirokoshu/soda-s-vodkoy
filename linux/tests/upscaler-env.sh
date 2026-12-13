@@ -49,4 +49,11 @@ for vendor in nvidia amd; do
   assert_value "$explicit" LARP_UPSCALER off
   assert_value "$explicit" LARP_UPSCALER_SCALE quality
 done
+# Keep the configured user directory ahead of the optional package installation.
+mkdir -p "$tmp/package/bin/dlss"
+touch "$tmp/package/bin/dlss/nvngx_dlss.dll" "$tmp/package/bin/nvidia-runtime.json"
+printf 'exit 1\n' > "$tmp/package/linux/install-nvidia.py"
+assert_value "$(print_env nvidia /dev/null)" LARP_DLSS_PATH "Z:${tmp//\//\\}\\dlss"
+rm "$tmp/dlss/nvngx_dlss.dll"
+assert_value "$(print_env nvidia /dev/null)" LARP_DLSS_PATH "Z:${tmp//\//\\}\\package\\bin\\dlss"
 printf 'Upscaler launcher environment checks passed (NVIDIA and AMD).\n'

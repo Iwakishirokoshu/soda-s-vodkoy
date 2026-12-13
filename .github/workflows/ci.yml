@@ -16,6 +16,20 @@ permissions:
   contents: read
 
 jobs:
+  linux-scripts:
+    name: Linux / Proton launcher tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check Linux scripts and run isolated launcher tests
+        run: |
+          shellcheck -s bash -x -P linux -S warning linux/*.sh linux/tests/*.sh
+          for test in linux/tests/*.sh; do
+            bash "$test"
+          done
+          python3 -m unittest discover -s linux/tests -p 'test_*.py'
+
   hygiene:
     name: Hygiene, LF Scripts & Binary Guard
     runs-on: ubuntu-latest
@@ -27,7 +41,7 @@ jobs:
       - name: Check Linux shell scripts (pure LF and bash -n)
         run: |
           if [ -d linux ]; then
-            for f in linux/*.sh linux/tests/*.sh linux/*.env; do
+            for f in linux/*.sh linux/tests/*.sh linux/*.env linux/*.py linux/tests/*.py linux/*.txt; do
               [ -f "$f" ] || continue
               if LC_ALL=C grep -q $'\r' "$f"; then
                 echo "::error file=$f::CRLF line endings found; linux/ scripts must be pure LF."

@@ -1,8 +1,8 @@
 # soda
 
-**soda** is a Windows x64 fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer. It focuses on higher rendered frame rates, steadier frame times and image quality on NVIDIA RTX hardware.
+**soda** is a fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer. It runs on Windows x64 and has experimental [Linux and SteamOS support through Proton](#linux-and-steamos). It focuses on higher rendered frame rates, steadier frame times and image quality on NVIDIA RTX hardware.
 
-**[Download soda v1.1.2 for Windows](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip)** · [All releases](https://github.com/thehexieoss/soda/releases) · [Quick start](#quick-start) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
+**[Download soda v1.1.2 for Windows](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip)** · [All releases](https://github.com/thehexieoss/soda/releases) · [Quick start](#quick-start) · [Linux / Proton](#linux-and-steamos) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
 
 On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** for LarpCity v1.3.1. Frame Generation and Ray Reconstruction were off in both runs. Peak sampled VRAM was **2,522 MB higher** in the soda run.
 
@@ -23,6 +23,19 @@ On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** 
 5. Allow the initial shader and pipeline warm-up to finish. Press **F10** for graphics and controls. Start with **DLSS Performance** at 4K. Adjust the frame cap and streaming budget in `options.ini`.
 
 The executable stays named `larp.exe` for compatibility with launchers and driver profiles. Keep `bin`, `data` and `cache` together. Back up `data` before migrating saves. See the [release guide](docs/releases.md) for updates and verification.
+
+## Linux and SteamOS
+
+The Linux preview uses the same x64 `larp.exe` and replacement shaders as Windows. The [Linux scripts](linux/) handle Proton, paths, the Wine prefix and graphics libraries. The v1.1.2 downloads above are Windows packages. For Linux, use a build with a `-linux-proton-FULL.zip` asset or follow the [source build guide](docs/linux.md#building-from-source).
+
+Install Proton Experimental through Steam, `umu-launcher`, `winetricks`, `curl`, `cabextract`, Python 3 and a Vulkan driver. Extract the Linux FULL archive into a writable folder and run these commands from `Larp/`.
+
+```bash
+./linux/setup.sh
+./linux/run.sh "/path/to/game/game_scarlett_master.exe"
+```
+
+Append `--console series-s` for Series S. Use `./linux/setup.sh --check` to check dependencies. See [Linux setup](docs/linux.md) for NVIDIA downloads, existing saves, config paths and logs. Back up your LarpCity saves first if you already use it. Windows and Linux UPDATE packages each require their own platform's FULL installation.
 
 ## Performance defaults
 
@@ -127,7 +140,7 @@ To try the parallel presentation path, add `LARP_FG_BACKEND=streamline-parallel`
 
 ## Compatibility and troubleshooting
 
-- **Tested configuration.** Windows x64, DirectX 12 and NVIDIA RTX. The benchmark covers one RTX 5090 system. Other GPUs and operating systems have not been validated for this release.
+- **Tested configuration.** Windows x64, DirectX 12 and NVIDIA RTX. The benchmark covers one RTX 5090 system. Linux support is experimental. The Windows benchmark does not establish performance or visual quality under Proton.
 - **First launch.** Shader translation and pipeline creation can temporarily reduce FPS. Keep the cache between launches and compare performance on a repeat drive.
 - **Visual issues.** Reflections on water can still look noisy. Foliage and shadow transitions may be visible at a distance. If you see a regression, include the location, time of day and whether RR or FG was active.
 - **Startup or rendering failures.** Check `logs\play.log` for the build name, selected GPU, driver and active settings. If using a source build, verify the runtime folders and compiled shaders first.
@@ -160,7 +173,7 @@ The build script compiles replacement shaders from `shaders\replace`. Point the 
 
 ## Documentation hub
 
-- [soda downloads, checksums and updates](docs/releases.md)
+- [soda downloads, checksums and updates](docs/releases.md) · [Linux and SteamOS](docs/linux.md)
 - [Setup and save migration](docs/setup-and-quickstart.md) · [Controls and input](docs/controls-and-input.md)
 - [Environment variables](docs/environment-variables.md) · [Troubleshooting](docs/troubleshooting-and-crashes.md)
 - [Architecture](docs/architecture.md) · [Replacement shaders](shaders/replace/README.md)

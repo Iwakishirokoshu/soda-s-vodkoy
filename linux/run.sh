@@ -255,6 +255,22 @@ case "$GPU_VENDOR" in
     export __GL_SHADER_DISK_CACHE_SKIP_CLEANUP="${__GL_SHADER_DISK_CACHE_SKIP_CLEANUP:-1}"
     export __GL_SHADER_DISK_CACHE_PATH="${__GL_SHADER_DISK_CACHE_PATH:-$LARP_LINUX_CACHE/gl-shader-cache}"
 
+    # Keep user-managed DLSS folders ahead of the optional soda package runtime.
+    # A diagnostic command never downloads or installs software.
+    if [[ -z "${LARP_DLSS_PATH:-}" && ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" &&
+          -f "$REPO_ROOT/bin/nvidia-runtime.json" && -f "$SCRIPT_DIR/install-nvidia.py" ]]; then
+      if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && -t 0 ]]; then
+        if command -v python3 >/dev/null 2>&1; then
+          python3 "$SCRIPT_DIR/install-nvidia.py"
+        else
+          printf 'Install Python 3 to use the optional NVIDIA runtime installer.\n' >&2
+        fi
+      fi
+      if [[ -f "$REPO_ROOT/bin/dlss/nvngx_dlss.dll" ]]; then
+        LARP_LINUX_DLSS_DIR="$REPO_ROOT/bin/dlss"
+      fi
+    fi
+
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"

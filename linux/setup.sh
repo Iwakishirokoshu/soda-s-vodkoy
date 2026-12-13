@@ -97,6 +97,9 @@ if [[ "$CHECK_ONLY" -eq 1 ]]; then
     printf '  d3dcompiler: missing or Wine builtin (host ray tracing disabled)\n'
   fi
   if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+    if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" && -f "$REPO_ROOT/bin/dlss/nvngx_dlss.dll" ]]; then
+      LARP_LINUX_DLSS_DIR="$REPO_ROOT/bin/dlss"
+    fi
     for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
       if [[ -e "$LARP_LINUX_DLSS_DIR/$dll" ]]; then
         printf '  %s: present (%s)\n' "$dll" "$LARP_LINUX_DLSS_DIR/$dll"

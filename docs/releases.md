@@ -9,7 +9,13 @@ Download from [thehexieoss/soda on GitHub](https://github.com/thehexieoss/soda/r
 | [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.2/SHA256SUMS.txt) | SHA-256 digests of the two Windows archives. |
 | Source code | GitHub archives the tagged source tree automatically. Follow the [build instructions](../README.md#building-from-source) to compile it. |
 
-## First installation
+## Linux and SteamOS packages after v1.1.2
+
+Use the `-linux-proton-FULL.zip` asset for a first install. Extract it to a writable Linux filesystem and follow [the Proton guide](linux.md). Run `./linux/setup.sh` once and use `./linux/run.sh` for subsequent launches. Check the download with `sha256sum --ignore-missing -c SHA256SUMS.txt` in the same directory as the ZIP. Verify that the expected filename is listed as OK.
+
+Use `-linux-proton-UPDATE.zip` only with a compatible Linux FULL installation. The Windows and Linux packages share the same executable and shaders. Their startup scripts and runtime setup differ. Close the game and merge the new `Larp` directory into the old one. Linux saves, settings, the Proton prefix and caches live outside the installation. Back up your LarpCity data before using a shared profile.
+
+## Windows first installation
 
 1. Download **FULL** and `SHA256SUMS.txt` from the same release. In PowerShell, open the download folder and run the check below.
 2. Extract into a fresh directory, separate from the game and any other fork. Run `Larp\configure.cmd` and select the folder containing `game_scarlett_master.exe`.
@@ -29,7 +35,7 @@ To verify UPDATE, set `$file` to the UPDATE filename first.
 
 ## NVIDIA runtime setup
 
-The Windows packages contain no DLSS or Streamline DLLs. Both Series scripts call `bin\launch.ps1`, which runs [install-nvidia.ps1](../tools/install-nvidia.ps1) before starting the game. It uses Windows PowerShell 5.1 and needs no separate launcher.
+Both platforms install NVIDIA components separately. See [the Linux instructions](linux.md#nvidia-runtime) for Proton. On Windows, both Series scripts call `bin\launch.ps1`, which runs [install-nvidia.ps1](../tools/install-nvidia.ps1) before starting the game. It uses Windows PowerShell 5.1 and needs no separate launcher.
 
 - **Y** downloads the [NVIDIA Streamline 2.14.16 x64 release](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) from NVIDIA on GitHub (276 MB). This single ZIP also contains DLSS 310.9.16. The script installs production DLLs under `bin\dlss` and `bin\streamline` and saves the license files under `bin\streamline`. Review the [NVIDIA RTX SDK terms](https://github.com/NVIDIA/DLSS/blob/main/LICENSE.txt) and [Streamline license](https://github.com/NVIDIA-RTX/Streamline/blob/v2.14.16/license.txt) before installing.
 - **N** skips the download for this launch. On a clean installation you can use FSR. The next launch will offer setup again.
