@@ -3738,8 +3738,16 @@ fn enhanced_barriers(device: &ID3D12Device) -> windows::core::Result<()> {
         })
 }
 
-/// Places of a list's `held_lately`.
-const HELD_LATELY: usize = 8;
+/// Keep the permanent fed heap out of the eight address buckets. Repeated
+/// binds of its constants and byte views must not evict other copies, or
+/// have to lock the list again after one of those copies displaced it.
+const HELD_BUCKETS: usize = 8;
+const HELD_LATELY: usize = HELD_BUCKETS + 1;
+
+#[inline]
+fn held_slot(copy: usize, fed: bool) -> usize {
+    if fed { HELD_BUCKETS } else { (copy >> 6) % HELD_BUCKETS }
+}
 
 /// A host command list, recorded from allocators of the threads that open
 /// it (`crate::allocators`).
@@ -3913,8 +3921,8 @@ pub(crate) struct HostList {
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
-    /// Copies the list holds (`Deferred::held_copy_ids`), each at the place
-    /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
+    /// Copies the list holds (`Deferred::held_copy_ids`), each at its
+    /// [`held_slot`], 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
     held_lately: [std::sync::atomic::AtomicUsize; HELD_LATELY],
@@ -6595,7 +6603,7 @@ impl DeferredRefreshBatch<'_> {
     #[inline]
     pub(crate) fn hold_plain(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[held_slot(copy, shadow.fed())];
         if lately.load(Ordering::Relaxed) == copy {
             #[cfg(feature = "diagnostics")]
             crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::COPIES_HELD_AGAIN, 1);
@@ -16195,8 +16203,7 @@ impl HostList {
     /// and the heap pass ask at their every use).
     pub(crate) fn hold_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         let copy = std::sync::Arc::as_ptr(shadow) as usize;
-        // (A copy is its own line of memory at least: the bits above 6.)
-        let lately = &self.held_lately[(copy >> 6) % HELD_LATELY];
+        let lately = &self.held_lately[held_slot(copy, shadow.fed())];
         let first = if lately.load(Ordering::Relaxed) == copy {
             false
         } else {
