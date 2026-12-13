@@ -94,6 +94,7 @@ pub(crate) struct Feed {
     pub direct: u64,
     pub queued: u64,
     pub pieces: u64,
+    pub completed: u64,
 }
 
 /// Heap-relative request, clipped to the mapping, before subtracting GPU
@@ -159,6 +160,12 @@ impl Feed {
             publish(out, Event::Detail(row));
         }
         if let Some(i) = interval {
+            // Keep I and Y scoped to FEED. Z measures the copy outside it.
+            if self.completed != 0 {
+                publish(out, Event::Detail(detail::Row::DirectCopy([
+                    thread, self.acquired, released, self.completed, i.from, i.to, i.cut,
+                ])));
+            }
             let row = detail::Row::Interval([
                 thread, i.event, caller as u64, i.large as u64, i.from, i.to,
                 self.start, self.acquired, release, released, self.direct, self.queued,

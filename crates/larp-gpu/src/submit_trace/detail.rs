@@ -417,6 +417,7 @@ pub(super) enum Row {
     Open([u64; 15]),
     WriteBack([u64; 13]),
     Interval([u64; 17]),
+    DirectCopy([u64; 7]),
     PostDrain([u64; 6]),
     Timeline([u64; 9]),
     Sweep([u64; 5]),
@@ -435,6 +436,7 @@ pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
     writeln!(w, "#U\tgroup\tsubmission\tranges\tbytes\tredirected\tredirected_bytes")?;
     writeln!(w, "#O\tgroup\tobject\tevent\tlen\topen\tlast_open_frame\troute\tbytes\tfinished\tcopy\treader\tdirectory\tstart\tacquired\tend")?;
+    writeln!(w, "#Z\ttid\tacquired\treleased\tcompleted\tfrom\tto\tcut")?;
     writeln!(w, "#I\ttid\tevent\tcaller\tlarge\tfrom\tto\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tstarted\tcut\tdrained")?;
     writeln!(w, "#Y\ttid\tsequence\ttotal_bytes\tlen\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tcaller")?;
     writeln!(w, "#E\tissuer\thead\tprefix\tstop\treason\tstart\tend\tchecked\treviewed\tvalue32\tvalue64\tgpu_clock\tsystem_clock\tmapped\tquery\tother\twrite_end\tbacks\treadbacks\tkeep\thorizon\trr\twrites\tshared\toverlap\talias32")?;
@@ -479,6 +481,7 @@ impl Row {
             Self::Open(v) => line(w, 'O', &v),
             Self::WriteBack(v) => line(w, 'Y', &v),
             Self::Interval(v) => line(w, 'I', &v),
+            Self::DirectCopy(v) => line(w, 'Z', &v),
             Self::PostDrain(v) => line(w, 'U', &v),
             Self::Timeline(v) => line(w, 'T', &v),
             Self::Sweep(v) => line(w, 'L', &v),
@@ -572,6 +575,7 @@ mod tests {
             Row::Open([1; 15]),
             Row::WriteBack([2; 13]),
             Row::Interval([3; 17]),
+            Row::DirectCopy([4; 7]),
             Row::PostDrain([8, 29, 7, 1000, 3, 500]),
             Row::HeldPlan([7; 7]),
             Row::HeldRejected([7; 18]),

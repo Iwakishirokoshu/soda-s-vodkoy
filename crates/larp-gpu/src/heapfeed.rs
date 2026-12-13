@@ -62,6 +62,7 @@ use crate::staging::{Made, Piece, Staging, Want};
 
 /// `LARP_HEAP_DIRECT=1` (opt-in, default off): announcements written in place.
 mod direct;
+mod overlap;
 pub(crate) mod planning;
 
 /// `LARP_HEAP_DIRECT`: whether the fed heap is asked for in card memory the
@@ -589,6 +590,7 @@ struct Feed {
     // Upload trace only, protected by FEED. Retain across small writes so all
     // contenders (including an overtaken waiter) can observe the last release.
     last_large_release: u64,
+    overlap: overlap::Slot,
     queued: Vec<Queued>,
     /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
     /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
@@ -643,8 +645,17 @@ pub(crate) fn check_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("LARP_HEAP_CHECK").is_some_and(|v| v == "1"))
 }
 
-fn feed() -> std::sync::MutexGuard<'static, Feed> {
+// Only written() may admit a disjoint write before the large copy completes.
+// All other users, notably cut (even without queued copies), drain and
+// ownership changes, must observe completion before proceeding.
+fn feed_for_write() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn feed() -> std::sync::MutexGuard<'static, Feed> {
+    let mut guard = feed_for_write();
+    guard.overlap.barrier();
+    guard
 }
 
 /// Releases idle upload arenas of the feed and of its shards ([`shards`]).
@@ -764,9 +775,9 @@ fn can_coalesce_span(
     }
 }
 
-/// Bytes a queued copy is still owed: `len` of title memory at `src`, into
-/// its upload memory at `dst`. Good while the copy stays in [`Feed::queued`]:
-/// used under the feed's lock, or handed to a [`Taking`] under it.
+/// Copy `len` title bytes at `src` to an exclusive destination at `dst`.
+/// Staging memory stays live in [`Feed::queued`] under FEED or a [`Taking`].
+/// A mapped destination stays reserved under an [`overlap::Permit`].
 #[must_use]
 struct Owed {
     src: usize,
@@ -1001,6 +1012,7 @@ impl Feed {
             instance_probe: None,
             drained: None,
             last_large_release: 0,
+            overlap: overlap::Slot::new(),
             queued: Vec::new(),
             dirty: Vec::new(),
             pending_small: Vec::new(),
@@ -1457,6 +1469,7 @@ impl Feed {
         from: usize,
         to: usize,
         event: Event,
+        whole: bool,
         made: &mut Option<Made>,
         may_write: impl FnOnce(usize, usize) -> bool,
     ) -> Result<Announcement, Want> {
@@ -1464,6 +1477,19 @@ impl Feed {
         let eligible = self.direct != 0 && may_write(from - start, to - start);
         let instances = event == Event::InstanceLists && self.instance_probe.is_some();
         let post_drain = event == Event::WriteBack && self.drained.is_some();
+        if self.overlap.consider(to - from) {
+            let independent = overlap::allowed(
+                event, whole, eligible, self.drained.is_some(), crate::host::started(), direct::current_cut(),
+            );
+            if let Some(permit) = self.overlap.enter(from - start..to - start, independent) {
+                let dst = (self.direct + (from - start)) as *mut u8;
+                // Reserve next-cut marks now. The cut and all overlapping
+                // announcements must acquire the permit before using them.
+                direct::wrote(from - start, to - start);
+                let bytes = Owed { src: from, dst, len: to - from };
+                return Ok(Announcement::Reserved(overlap::CopyOut { permit, bytes }));
+            }
+        }
         if !eligible || instances || post_drain {
             let owed = self.queue(start, heap.end, from, to, made)?;
             // On Want no write has been accepted. Re-evaluate the gate on
@@ -1486,6 +1512,7 @@ impl Feed {
 
 enum Announcement {
     InPlace,
+    Reserved(overlap::CopyOut),
     Queued(Option<Owed>),
 }
 
@@ -1888,6 +1915,10 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         if let Some(mapped) = shadow.fed_mapping() {
             feed.direct = mapped as usize;
             direct::start(end - start);
+            if larp_core::switch::on("LARP_HEAP_DIRECT_OVERLAP") {
+                feed.overlap.enabled = true;
+                tracing::info!(target: "larp_gpu::host", "heapfeed: large direct write overlap enabled");
+            }
             tracing::info!(
                 "the fed graphics heap in card memory the CPU maps (LARP_HEAP_DIRECT=1): announcements written in place, \
                  no copy queue, once the first fill has run"
@@ -2266,7 +2297,7 @@ pub fn written(address: usize, len: usize, event: Event) {
     use crate::submit_trace::uploads::{Feed as Probe, Interval};
     loop {
         let (mut sample, request) = Probe::begin(len, event == Event::WriteBack && made.is_none());
-        let mut feed = feed();
+        let mut feed = feed_for_write();
         let observe = Probe::acquired(&mut sample, request, end - at, feed.last_large_release);
         let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
@@ -2281,19 +2312,26 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut wanted: Option<(Want, usize)> = None;
         // The last range's bytes, taken with the lock let go.
         let mut owed: Option<Owed> = None;
+        let mut reserved = None;
         if from < to {
             let mut kept = 0;
             wanted = feed.for_write_parts(from, to, |feed, a, b| {
-                match feed.announce(start..heap_end, a, b, event, &mut made, direct::may) {
+                // A clipped, split or retried range always uses the original ordering.
+                let whole = b - a == len && made.is_none();
+                match feed.announce(start..heap_end, a, b, event, whole, &mut made, direct::may) {
                     Ok(route) => {
                         if let Some(p) = sample.as_mut() {
                             p.pieces += 1;
-                            if matches!(route, Announcement::InPlace) {
+                            if !matches!(route, Announcement::Queued(_)) {
                                 p.direct += (b - a) as u64;
                             }
                         }
                         let bytes = match route {
                             Announcement::InPlace => None,
+                            Announcement::Reserved(copy) => {
+                                reserved = Some(copy);
+                                None
+                            }
                             Announcement::Queued(bytes) => bytes,
                         };
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {
@@ -2340,7 +2378,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             from: from.clamp(start, heap_end).saturating_sub(start) as u64,
             to: to.clamp(start, heap_end).saturating_sub(start) as u64,
             started: crate::host::started(),
-            cut: direct::trace_cut(),
+            cut: direct::current_cut(),
             drained: feed.drained.as_ref().map_or(0, |(number, _)| *number),
         });
         let release = sample.as_ref().map(|_| crate::queue::system_timestamp());
@@ -2351,6 +2389,12 @@ pub fn written(address: usize, len: usize, event: Event) {
         let released = release.map(|_| crate::queue::system_timestamp());
         if let Some(held) = held {
             count(HELD_NS, held.elapsed().as_nanos() as u64);
+        }
+        if let Some(copy) = reserved {
+            copy.finish();
+            if let Some(p) = sample.as_mut() {
+                p.completed = crate::queue::system_timestamp();
+            }
         }
         if let Some(taking) = taking {
             taking.take();
@@ -3361,6 +3405,15 @@ pub(crate) fn line(frames: f64) {
     lie_line(frames);
     direct::line(frames);
     // Missing a sample on contention loses no counts. Log outside the lock.
+    if let Ok(feed) = FEED.try_lock()
+        && feed.overlap.enabled
+        && crate::submit_trace::uploads::enabled()
+    {
+        let c = feed.overlap.counts;
+        drop(feed);
+        tracing::info!(target: "larp_gpu::host", large = c.large, passed = c.passed, blocked = c.blocked,
+            barriers = c.barriers, "heapfeed: large direct totals since start");
+    }
     if queue_instances() {
         let probe = FEED.try_lock().ok().and_then(|feed| feed.instance_probe);
         let Some(p) = probe else { return };
@@ -3670,19 +3723,19 @@ mod coalesce_tests {
             true
         };
         // No switch: even an instance list can use the original direct path.
-        assert!(matches!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible), Ok(Announcement::InPlace)));
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, instances, true, &mut None, eligible), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
         feed.instance_probe = Some(QueueProbe::default());
         mapped.fill(0);
-        assert!(matches!(feed.announce(heap.clone(), start, start + 4, Event::RecordPool, &mut None, eligible), Ok(Announcement::InPlace)));
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, Event::RecordPool, true, &mut None, eligible), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
         mapped.fill(0);
         // No staging space on the first attempt. Only the retry should count.
-        assert!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible).is_err());
+        assert!(feed.announce(heap.clone(), start, start + 4, instances, true, &mut None, eligible).is_err());
         assert_eq!(feed.instance_probe.unwrap().ranges, 0);
         for allowed in [true, false] {
             let (made, upload) = crate::staging::fake::own(4);
-            let Ok(Announcement::Queued(Some(owed))) = feed.announce(heap.clone(), start, start + 4, instances, &mut Some(made), |_, _| allowed) else {
+            let Ok(Announcement::Queued(Some(owed))) = feed.announce(heap.clone(), start, start + 4, instances, true, &mut Some(made), |_, _| allowed) else {
                 panic!("expected a staged copy");
             };
             owed.take();
@@ -3739,22 +3792,22 @@ mod coalesce_tests {
         assert!(f.finish_drain(4).is_none());
         f.direct = mapped.as_mut_ptr() as usize;
         f.after_drain(5, false);
-        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, true, &mut None, |_, _| true), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
         assert!(f.finish_drain(5).is_none());
 
         assert!(f.drain(&Unfinished::new(), Vec::new(), 6).is_empty());
         f.after_drain(6, true);
         mapped.fill(0);
-        assert!(matches!(f.announce(start..end, start, end, Event::RecordPool, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert!(matches!(f.announce(start..end, start, end, Event::RecordPool, true, &mut None, |_, _| true), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
         mapped.fill(0);
         // Failing a reservation must not change the counters or the mapping.
-        assert!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true).is_err());
+        assert!(f.announce(start..end, start, end, Event::WriteBack, true, &mut None, |_, _| true).is_err());
         assert_eq!(f.drained.as_ref().unwrap().1.ranges, 0);
         for allowed in [true, false] {
             let (made, upload) = crate::staging::fake::own(src.len() as u64);
-            let route = f.announce(start..end, start, end, Event::WriteBack, &mut Some(made), |_, _| allowed);
+            let route = f.announce(start..end, start, end, Event::WriteBack, true, &mut Some(made), |_, _| allowed);
             let Ok(Announcement::Queued(Some(owed))) = route else { panic!("expected staging") };
             owed.take();
             assert_eq!(mapped, [0; 92]);
@@ -3764,7 +3817,7 @@ mod coalesce_tests {
         assert_eq!((p.ranges, p.bytes, p.redirected, p.redirected_bytes), (2, 184, 1, 92));
         assert_eq!(f.drain(&Unfinished::new(), Vec::new(), 7).len(), 2);
         // Model a subsequent eligible stripe after the window has closed.
-        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, true, &mut None, |_, _| true), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
     }
 
@@ -3777,11 +3830,11 @@ mod coalesce_tests {
         let mut f = Feed::new();
         f.direct = mapped.as_mut_ptr() as usize;
         f.after_drain(9, true);
-        assert!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true).is_err());
+        assert!(f.announce(start..end, start, end, Event::WriteBack, true, &mut None, |_, _| true).is_err());
         assert_eq!(f.finish_drain(9).unwrap().ranges, 0);
         let (made, _) = crate::staging::fake::own(4);
         let mut made = Some(made);
-        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut made, |_, _| true), Ok(Announcement::InPlace)));
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, true, &mut made, |_, _| true), Ok(Announcement::InPlace)));
         assert!(made.is_some());
         assert_eq!(mapped, src);
     }
