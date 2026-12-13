@@ -83,11 +83,13 @@ pub(crate) fn mapped_heap_allowed(upload_heaps: bool) -> bool {
 /// `Host::submit`, under the submission lock, right after its last take of
 /// the queued copies ([`take_for_send`], [`send`]): publish the cut for
 /// host submission `number`. The feed lock orders it after earlier writes.
-pub(crate) fn cut(number: u64) {
-    if direct::in_use() {
-        let _feed = feed();
-        direct::cut_locked(number);
+pub(crate) fn cut(number: u64) -> Option<QueueProbe> {
+    if !direct::in_use() {
+        return None;
     }
+    let mut guard = feed();
+    direct::cut_locked(number);
+    guard.finish_drain(number)
 }
 
 /// What the title's announcement was (for the counts only).
@@ -580,7 +582,10 @@ struct Feed {
     /// announcements are written in place ([`direct`]); 0 otherwise.
     direct: usize,
     /// Temporary foliage probe. Counters live under the existing FEED lock.
-    instance_probe: Option<InstanceProbe>,
+    instance_probe: Option<QueueProbe>,
+    // Set and cleared only under FEED. After the held run took its copies,
+    // a new writeback must go with the next batch until CUT catches up.
+    drained: Option<(u64, QueueProbe)>,
     queued: Vec<Queued>,
     /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
     /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
@@ -958,18 +963,23 @@ fn queue_instances() -> bool {
     *ON.get_or_init(|| larp_core::switch::on("LARP_HEAP_QUEUE_INSTANCES"))
 }
 
-/// Cumulative counts of accepted instance-list ranges, after clipping.
+/// Counts of accepted ranges after clipping. Shared by the instance-list
+/// probe and the per-submission drain-to-cut probe.
 /// A queued write marks its stripes pending. Later writes to those stripes
 /// are counted as ordinary fallbacks, not as additional redirects.
 #[derive(Clone, Copy, Default)]
-struct InstanceProbe {
+pub(crate) struct QueueProbe {
     ranges: u64,
     bytes: u64,
     redirected: u64,
     redirected_bytes: u64,
 }
 
-impl InstanceProbe {
+impl QueueProbe {
+    pub(crate) fn report(self, number: u64) {
+        crate::submit_trace::detail::post_drain(number, self.ranges, self.bytes, self.redirected, self.redirected_bytes);
+    }
+
     fn accepted(&mut self, eligible: bool, bytes: usize) {
         self.ranges += 1;
         self.bytes += bytes as u64;
@@ -986,6 +996,7 @@ impl Feed {
             heap: None,
             direct: 0,
             instance_probe: None,
+            drained: None,
             queued: Vec::new(),
             dirty: Vec::new(),
             pending_small: Vec::new(),
@@ -1004,6 +1015,19 @@ impl Feed {
             #[cfg(feature = "diagnostics")]
             follow: Follow::new(),
         }
+    }
+
+    fn after_drain(&mut self, number: u64, held_graphics: bool) {
+        debug_assert!(self.drained.is_none());
+        if held_graphics && self.direct != 0 {
+            self.drained = Some((number, QueueProbe::default()));
+        }
+    }
+
+    fn finish_drain(&mut self, number: u64) -> Option<QueueProbe> {
+        let (drained, counts) = self.drained.take()?;
+        debug_assert_eq!(drained, number);
+        Some(counts)
     }
 
     /// The queued copies, in order, taken by submission `number`; `next` is
@@ -1398,8 +1422,9 @@ impl Feed {
         Some(Owed { src: from, dst: data, len })
     }
 
-    /// Decide and publish under FEED. Keep the usual eligibility check even
-    /// for the probe, so only writes which could go in place count as diverted.
+    /// Decide and publish under FEED. Keep the usual eligibility check so
+    /// only writes which could go in place count as diverted. Report the
+    /// actual route to the sampler, including a queued snapshot with no Owed.
     fn announce(
         &mut self,
         heap: std::ops::Range<usize>,
@@ -1408,26 +1433,34 @@ impl Feed {
         event: Event,
         made: &mut Option<Made>,
         may_write: impl FnOnce(usize, usize) -> bool,
-    ) -> Result<Option<Owed>, Want> {
+    ) -> Result<Announcement, Want> {
         let start = heap.start;
         let eligible = self.direct != 0 && may_write(from - start, to - start);
-        if event == Event::InstanceLists && self.instance_probe.is_some() {
+        let instances = event == Event::InstanceLists && self.instance_probe.is_some();
+        let post_drain = event == Event::WriteBack && self.drained.is_some();
+        if !eligible || instances || post_drain {
             let owed = self.queue(start, heap.end, from, to, made)?;
-            // Count after a successful reservation only. On Want the caller retries.
-            if let Some(probe) = &mut self.instance_probe {
+            // On Want no write has been accepted. Re-evaluate the gate on
+            // retry, since a cut can occur while staging is allocated.
+            if instances && let Some(probe) = &mut self.instance_probe {
                 probe.accepted(eligible, to - from);
             }
-            return Ok(owed);
-        }
-        if !eligible {
-            return self.queue(start, heap.end, from, to, made);
+            if post_drain && let Some((_, probe)) = &mut self.drained {
+                probe.accepted(eligible, to - from);
+            }
+            return Ok(Announcement::Queued(owed));
         }
         let dst = (self.direct + (from - start)) as *mut u8;
         take(from, dst, to - from);
         std::sync::atomic::fence(Ordering::SeqCst);
         direct::wrote(from - start, to - start);
-        Ok(None)
+        Ok(Announcement::InPlace)
     }
+}
+
+enum Announcement {
+    InPlace,
+    Queued(Option<Owed>),
 }
 
 /// Trim unannounced trailing padding where the next copy begins inside it.
@@ -1836,7 +1869,7 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
         }
         // Keep the heap mapped so the gap-filling policy stays intact.
         if queue_instances() {
-            feed.instance_probe = Some(InstanceProbe::default());
+            feed.instance_probe = Some(QueueProbe::default());
             tracing::info!(target: "larp_gpu::host", mapped = feed.direct != 0, "heapfeed: queue instance lists enabled");
         }
         // (Before the range: a caller that finds the range finds the copy.)
@@ -2226,18 +2259,18 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let mut kept = 0;
             for (a, b) in outside(from, to, &feed.cards_own) {
-                let staged = feed.announce(start..heap_end, a, b, event, &mut made, |from, to| {
-                    let allowed = direct::may(from, to);
-                    if allowed && let Some(p) = sample.as_mut() {
-                        p.direct += (to - from) as u64;
-                    }
-                    allowed
-                });
-                match staged {
-                    Ok(bytes) => {
+                match feed.announce(start..heap_end, a, b, event, &mut made, direct::may) {
+                    Ok(route) => {
                         if let Some(p) = sample.as_mut() {
                             p.pieces += 1;
+                            if matches!(route, Announcement::InPlace) {
+                                p.direct += (b - a) as u64;
+                            }
                         }
+                        let bytes = match route {
+                            Announcement::InPlace => None,
+                            Announcement::Queued(bytes) => bytes,
+                        };
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {
                             before.take();
                         }
@@ -3428,7 +3461,7 @@ fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>, usize
 /// Drains queued and deferred fed-heap copies for submission `number` so
 /// `Host::submit` can batch them with disjoint `small_send` copies in one
 /// `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, usize)> {
+pub(crate) fn take_for_send(number: u64, held_graphics: bool) -> Option<(Vec<Queued>, ID3D12Resource, usize)> {
     thread_local! {
         static DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         static BLOCKS_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3447,6 +3480,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
     let (mut queued, heap_start, buffer) = {
         let next = if deferred { Vec::new() } else { Vec::with_capacity(QUEUE_ROOM) };
         let mut queued = guard.drain(&UNFINISHED, next, number);
+        guard.after_drain(number, held_graphics);
         generation = if deferred || coalesce_on() { None } else { Some(take_all(number, &mut queued)) };
         std::mem::swap(&mut guard.dirty, &mut dirty);
         let Some(heap) = guard.heap.as_ref() else {
@@ -3558,8 +3592,8 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource,
 /// to the copy queue (`Host::copy_send`), in the order queued, the staging
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
-pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer, _)) = take_for_send(number) else { return };
+pub(crate) fn send(host: &crate::host::Host, number: u64, held_graphics: bool) {
+    let Some((queued, buffer, _)) = take_for_send(number, held_graphics) else { return };
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued
@@ -3601,11 +3635,11 @@ mod coalesce_tests {
             true
         };
         // No switch: even an instance list can use the original direct path.
-        assert!(matches!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible), Ok(None)));
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, instances, &mut None, eligible), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
-        feed.instance_probe = Some(InstanceProbe::default());
+        feed.instance_probe = Some(QueueProbe::default());
         mapped.fill(0);
-        assert!(matches!(feed.announce(heap.clone(), start, start + 4, Event::RecordPool, &mut None, eligible), Ok(None)));
+        assert!(matches!(feed.announce(heap.clone(), start, start + 4, Event::RecordPool, &mut None, eligible), Ok(Announcement::InPlace)));
         assert_eq!(mapped, src);
         mapped.fill(0);
         // No staging space on the first attempt. Only the retry should count.
@@ -3613,7 +3647,7 @@ mod coalesce_tests {
         assert_eq!(feed.instance_probe.unwrap().ranges, 0);
         for allowed in [true, false] {
             let (made, upload) = crate::staging::fake::own(4);
-            let Ok(Some(owed)) = feed.announce(heap.clone(), start, start + 4, instances, &mut Some(made), |_, _| allowed) else {
+            let Ok(Announcement::Queued(Some(owed))) = feed.announce(heap.clone(), start, start + 4, instances, &mut Some(made), |_, _| allowed) else {
                 panic!("expected a staged copy");
             };
             owed.take();
@@ -3622,6 +3656,65 @@ mod coalesce_tests {
         }
         let p = feed.instance_probe.unwrap();
         assert_eq!((p.ranges, p.bytes, p.redirected, p.redirected_bytes), (2, 8, 1, 4));
+    }
+
+    #[test]
+    fn held_drain_queues_only_writebacks_until_the_matching_cut() {
+        let src = [7u8; 92];
+        let mut mapped = [0u8; 92];
+        let start = src.as_ptr() as usize;
+        let end = start + src.len();
+        let mut f = Feed::new();
+        // Non-mapped and immediate submissions have no drain window.
+        f.after_drain(4, true);
+        assert!(f.finish_drain(4).is_none());
+        f.direct = mapped.as_mut_ptr() as usize;
+        f.after_drain(5, false);
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert_eq!(mapped, src);
+        assert!(f.finish_drain(5).is_none());
+
+        assert!(f.drain(&Unfinished::new(), Vec::new(), 6).is_empty());
+        f.after_drain(6, true);
+        mapped.fill(0);
+        assert!(matches!(f.announce(start..end, start, end, Event::RecordPool, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert_eq!(mapped, src);
+        mapped.fill(0);
+        // Failing a reservation must not change the counters or the mapping.
+        assert!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true).is_err());
+        assert_eq!(f.drained.as_ref().unwrap().1.ranges, 0);
+        for allowed in [true, false] {
+            let (made, upload) = crate::staging::fake::own(src.len() as u64);
+            let route = f.announce(start..end, start, end, Event::WriteBack, &mut Some(made), |_, _| allowed);
+            let Ok(Announcement::Queued(Some(owed))) = route else { panic!("expected staging") };
+            owed.take();
+            assert_eq!(mapped, [0; 92]);
+            assert!(upload.bytes.iter().zip(src).all(|(byte, expected)| byte.load(Ordering::Relaxed) == expected));
+        }
+        let p = f.finish_drain(6).unwrap();
+        assert_eq!((p.ranges, p.bytes, p.redirected, p.redirected_bytes), (2, 184, 1, 92));
+        assert_eq!(f.drain(&Unfinished::new(), Vec::new(), 7).len(), 2);
+        // Model a subsequent eligible stripe after the window has closed.
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true), Ok(Announcement::InPlace)));
+        assert_eq!(mapped, src);
+    }
+
+    #[test]
+    fn cut_while_reserving_staging_rechecks_writeback_eligibility() {
+        let src = [1u8; 4];
+        let mut mapped = [0u8; 4];
+        let start = src.as_ptr() as usize;
+        let end = start + src.len();
+        let mut f = Feed::new();
+        f.direct = mapped.as_mut_ptr() as usize;
+        f.after_drain(9, true);
+        assert!(f.announce(start..end, start, end, Event::WriteBack, &mut None, |_, _| true).is_err());
+        assert_eq!(f.finish_drain(9).unwrap().ranges, 0);
+        let (made, _) = crate::staging::fake::own(4);
+        let mut made = Some(made);
+        assert!(matches!(f.announce(start..end, start, end, Event::WriteBack, &mut made, |_, _| true), Ok(Announcement::InPlace)));
+        assert!(made.is_some());
+        assert_eq!(mapped, src);
     }
 
     #[test]

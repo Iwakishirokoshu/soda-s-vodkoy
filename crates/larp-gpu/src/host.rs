@@ -9968,6 +9968,13 @@ fn prepend_batch<T>(prefix: &mut Vec<T>, target: &mut Vec<T>, ends: &mut [usize]
     }
 }
 
+/// The released graphics run corresponds to S2 on the road. Identify it by
+/// the actual release path, independently of tracing or the number of submits.
+enum SubmitSource<'a> {
+    Immediate,
+    Held { open_tail: &'a [crate::list::Detached] },
+}
+
 impl Host {
     /// Whether the host runs mesh shaders at shader model 6.6 (translated
     /// mesh shaders need both); logged once.
@@ -10363,7 +10370,7 @@ impl Host {
     /// clones and batched retirement. Returns the mapped-object copies that
     /// need ordering after prior GPU reads, and the readback-object uploads
     /// that run on GRAPHICS after `texture_send`.
-    fn small_and_heap_send(&self, number: u64) -> Vec<crate::shadow::OwnedSend> {
+    fn small_and_heap_send(&self, number: u64, held_graphics: bool) -> Vec<crate::shadow::OwnedSend> {
         use crate::submit_trace::detail::{Phase, copy_batch, phase};
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -10377,7 +10384,7 @@ impl Host {
             .partition(|send| send.copy.readback().is_some() || send.mapped_object());
         phase(Phase::HeapTake);
         let heap = if crate::heapfeed::queued() {
-            crate::heapfeed::take_for_send(number)
+            crate::heapfeed::take_for_send(number, held_graphics)
         } else {
             None
         };
@@ -13525,10 +13532,10 @@ impl Host {
         let mut submitted = self.lock_submission();
         let n_lists = if let Some(cut) = plan.and_then(|p| p.check(&lists)) {
             let (tail, tail_order) = sendprep::held::take_tail(&mut lists, &mut order, cut);
-            let first = self.execute_with_open_tail(&mut submitted, lists, order, queue, after, &tail);
-            first + self.execute_late_locked(&mut submitted, tail, tail_order, queue, after)
+            let first = self.execute_with_open_tail(&mut submitted, lists, order, queue, after, SubmitSource::Held { open_tail: &tail });
+            first + self.execute_with_open_tail(&mut submitted, tail, tail_order, queue, after, SubmitSource::Held { open_tail: &[] })
         } else {
-            self.execute_late_locked(&mut submitted, lists, order, queue, after)
+            self.execute_with_open_tail(&mut submitted, lists, order, queue, after, SubmitSource::Held { open_tail: &[] })
         };
         drop(submitted);
         crate::dlssfg::graphics_submitted(self, n_lists);
@@ -13545,7 +13552,7 @@ impl Host {
         queue: usize,
         after: [u64; 2],
     ) -> usize {
-        self.execute_with_open_tail(submitted, lists, order, queue, after, &[])
+        self.execute_with_open_tail(submitted, lists, order, queue, after, SubmitSource::Immediate)
     }
 
     fn execute_with_open_tail(
@@ -13555,7 +13562,7 @@ impl Host {
         order: Vec<usize>,
         queue: usize,
         after: [u64; 2],
-        open_tail: &[crate::list::Detached],
+        source: SubmitSource<'_>,
     ) -> usize {
         if order.is_empty() {
             crate::list::recycle(lists, &order);
@@ -13567,7 +13574,7 @@ impl Host {
         let n_lists = order.len();
         let sent = {
             let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
-            self.submit_locked(submitted, &runs, true, false, queue, after, open_tail)
+            self.submit_locked(submitted, &runs, true, false, queue, after, source)
         };
         let Some(sent) = sent else {
             // (Not reached: a submission sent ahead always comes back.)
@@ -13811,7 +13818,7 @@ impl Host {
     ) -> Option<(std::sync::MutexGuard<'a, [u64; 2]>, Sent)> {
         self.sweep(late);
         let mut submitted = self.lock_submission();
-        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after, &[])?;
+        let sent = self.submit_locked(&mut submitted, runs, late, own, queue, after, SubmitSource::Immediate)?;
         Some((submitted, sent))
     }
 
@@ -13823,7 +13830,7 @@ impl Host {
         own: bool,
         queue: usize,
         after: [u64; 2],
-        open_tail: &[crate::list::Detached],
+        source: SubmitSource<'_>,
     ) -> Option<Sent> {
         let timing = crate::long_frame::start();
         let prior_readers = *submitted;
@@ -14157,6 +14164,10 @@ impl Host {
         // in the first group. Never re-upload it for the second group.
         // The cut excludes deferred title-memory writes in the suffix.
         // Each flight still marks its own readers with its own number.
+        let (open_tail, held_graphics) = match source {
+            SubmitSource::Immediate => (&[][..], false),
+            SubmitSource::Held { open_tail } => (open_tail, queue == crate::queues::GRAPHICS),
+        };
         for l in runs.iter().copied().chain(open_tail.iter().map(crate::list::Detached::host)) {
             // Diagnostics: the list's uses of textures against the title's
             // barriers, in the order of submission.
@@ -14207,7 +14218,7 @@ impl Host {
         trace_phase(TracePhase::Upload);
         let mut deferred_owned = if crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.small_and_heap_send(this_submission)
+            self.small_and_heap_send(this_submission, held_graphics)
         } else {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
@@ -14221,7 +14232,7 @@ impl Host {
             // queued them: to the copy queue, and this submission's lists behind
             // them where they are sent ([`Host::behind_copies`]).
             if crate::heapfeed::queued() {
-                crate::heapfeed::send(self, this_submission);
+                crate::heapfeed::send(self, this_submission, held_graphics);
             }
             readback_owned
         };

@@ -252,6 +252,16 @@ pub(crate) fn staging(start: u64, blocks: usize, cuts: usize, prepared: usize) {
 pub(crate) fn current() -> u64 {
     CURRENT.with_borrow(|g| g.as_ref().map_or(0, |g| g.id))
 }
+
+/// Exact totals for one held graphics drain. Emit after releasing both
+/// OWNED_SENDS and FEED, even if the gate did not divert a write.
+pub(crate) fn post_drain(number: u64, ranges: u64, bytes: u64, redirected: u64, redirected_bytes: u64) {
+    if let Some(out) = OUT.get() {
+        let row = Row::PostDrain([current(), number, ranges, bytes, redirected, redirected_bytes]);
+        publish(out, Event::Detail(row));
+    }
+}
+
 pub(super) fn executed(queue: usize, helper: bool, lists: usize, start: u64, end: u64) {
     if let Some(out) = OUT.get() {
         publish(
@@ -406,6 +416,7 @@ pub(super) enum Row {
     HeapViews([u64; 26]),
     Open([u64; 15]),
     WriteBack([u64; 13]),
+    PostDrain([u64; 6]),
     Timeline([u64; 9]),
     Sweep([u64; 5]),
     HeldRejected([u64; 18]),
@@ -421,6 +432,7 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#U\tgroup\tsubmission\tranges\tbytes\tredirected\tredirected_bytes")?;
     writeln!(w, "#O\tgroup\tobject\tevent\tlen\topen\tlast_open_frame\troute\tbytes\tfinished\tcopy\treader\tdirectory\tstart\tacquired\tend")?;
     writeln!(w, "#Y\ttid\tsequence\ttotal_bytes\tlen\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tcaller")?;
     writeln!(w, "#E\tissuer\thead\tprefix\tstop\treason\tstart\tend\tchecked\treviewed\tvalue32\tvalue64\tgpu_clock\tsystem_clock\tmapped\tquery\tother\twrite_end\tbacks\treadbacks\tkeep\thorizon\trr\twrites\tshared\toverlap\talias32")?;
@@ -464,6 +476,7 @@ impl Row {
             Self::HeapViews(v) => line(w, 'W', &v),
             Self::Open(v) => line(w, 'O', &v),
             Self::WriteBack(v) => line(w, 'Y', &v),
+            Self::PostDrain(v) => line(w, 'U', &v),
             Self::Timeline(v) => line(w, 'T', &v),
             Self::Sweep(v) => line(w, 'L', &v),
             Self::HeldPlan(v) => line(w, 'V', &v),
@@ -555,6 +568,7 @@ mod tests {
             Row::EarlyLimit([5; 26]),
             Row::Open([1; 15]),
             Row::WriteBack([2; 13]),
+            Row::PostDrain([8, 29, 7, 1000, 3, 500]),
             Row::HeldPlan([7; 7]),
             Row::HeldRejected([7; 18]),
             Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),
@@ -586,6 +600,7 @@ mod tests {
             assert_eq!(l.split('\t').count(), h.split('\t').count());
         }
         assert!(text.contains("G\t8\t5\t7\t"));
+        assert!(text.contains("U\t8\t29\t7\t1000\t3\t500\n"));
         assert!(text.contains("A\t8\t"));
         assert!(text.contains("T\t7\t51\t45\t28\t0\t100\t102\t110\t115\n"));
         assert!(text.contains("L\t7\t51\t104\t0\t110\n"));
