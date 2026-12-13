@@ -9109,7 +9109,15 @@ impl Built {
     /// Reuse an unchanged slot only when both table builds have the same layout
     /// and the slot belongs to the heap. An in-heap empty slot is a valid record.
     fn prior_entry(&self, from_before: bool, in_heap: bool, index: usize, record: [u64; 4]) -> Option<u32> {
-        (from_before && in_heap && self.records[index] == record).then(|| self.before[index])
+        if !from_before || !in_heap {
+            return None;
+        }
+        // Compare all 32 bytes in the same words the decoder consumes.
+        // Array equality here spills the words to the stack for a byte comparison.
+        let [a, b, c, d] = self.records[index];
+        let [w, x, y, z] = record;
+        let diff = (a ^ w) | (b ^ x) | (c ^ y) | (d ^ z);
+        (diff == 0).then(|| self.before[index])
     }
 
     fn reset_owing(&mut self) {
@@ -10073,6 +10081,18 @@ mod tests {
         assert_eq!(built.prior_entry(true, true, 0, [1; 4]), None);
         assert_eq!(built.prior_entry(true, false, 0, [0; 4]), None);
         assert_eq!(built.prior_entry(false, true, 0, [0; 4]), None);
+    }
+
+    #[test]
+    fn a_change_to_any_record_bit_prevents_reuse() {
+        let record = [0x0123_4567_89ab_cdef, 0, u64::MAX, 0xfedc_ba98_7654_3210];
+        let built = Built { records: vec![record], before: vec![7], ..Default::default() };
+        assert_eq!(built.prior_entry(true, true, 0, record), Some(7));
+        for bit in 0..256 {
+            let mut changed = record;
+            changed[bit / 64] ^= 1u64 << (bit % 64);
+            assert_eq!(built.prior_entry(true, true, 0, changed), None, "bit {bit}");
+        }
     }
 
     #[test]
