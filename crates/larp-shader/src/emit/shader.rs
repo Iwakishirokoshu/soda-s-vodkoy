@@ -944,7 +944,9 @@ impl Shader {
                 self.m.hoist_gather_constants();
             }
             if self.pixel {
-                self.m.fold_shadow_discards(super::by_hash::current_hash());
+                let hash = super::by_hash::current_hash();
+                self.m.fold_shadow_discards(hash);
+                self.m.share_vehicle_predicates(hash, self.t.i1);
             }
             let used = self.m.usage();
             for (flag, used) in [

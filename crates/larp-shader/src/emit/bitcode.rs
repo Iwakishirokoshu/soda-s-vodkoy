@@ -12,6 +12,7 @@ mod mesh_bounds;
 pub mod opt;
 mod pairs;
 mod shadow_discard;
+mod vehicle_predicates;
 
 /// Fast, deterministic non-cryptographic hasher (FxHash) for internal lookup
 /// tables that are never iterated (so output ordering never depends on hashes).
