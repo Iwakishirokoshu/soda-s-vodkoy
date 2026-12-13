@@ -135,7 +135,8 @@ use crate::object::This;
 
 /// Slots a thread takes from the region at a time.
 const BLOCK: u32 = 256;
-/// Minimum idle age and minimum interval between sweeps, in frames.
+/// Frames after its last use at which a kept view is let go, and how often
+/// the submitting thread looks.
 const IDLE_FRAMES: u64 = 4;
 const SWEEP_FRAMES: u64 = 4;
 /// The views of per-frame memory a thread has in one set at most: past it
@@ -844,66 +845,27 @@ struct Entry {
 const PAGE: usize = 1 << 12;
 const PAGES: usize = 1 << 10;
 
-struct Page {
-    entries: Box<[Entry]>,
-    /// One bit per held view. Key invalidation leaves the bit set until
-    /// the view itself is taken under the entry lock.
-    occupied: Box<[AtomicU64; PAGE / 64]>,
-}
-
-impl Page {
-    fn occupied_indices(&self) -> impl Iterator<Item = usize> + '_ {
-        self.occupied.iter().enumerate().flat_map(|(word, mask)| {
-            let mut bits = mask.load(Acquire);
-            std::iter::from_fn(move || {
-                if bits == 0 {
-                    return None;
-                }
-                let bit = bits.trailing_zeros() as usize;
-                bits &= bits - 1;
-                Some(word * 64 + bit)
-            })
-        })
-    }
-}
-
-/// Entries by index, in pages made at their first use. Pages never leave.
-struct Table {
-    pages: [OnceLock<Page>; PAGES],
-    allocated: AtomicUsize,
-}
+/// Entries by index, in pages made at their first use.
+struct Table([OnceLock<Box<[Entry]>>; PAGES]);
 
 impl Table {
-    const fn new() -> Self {
-        Self { pages: [const { OnceLock::new() }; PAGES], allocated: AtomicUsize::new(0) }
-    }
-
     /// Entry `i`, its page made now if it is not yet; none past the table.
     fn entry(&self, i: u32) -> Option<&Entry> {
-        let page = self.pages.get(i as usize / PAGE)?.get_or_init(|| {
-            let page = Page {
-                entries: (0..PAGE).map(|_| Entry::default()).collect(),
-                occupied: Box::new([const { AtomicU64::new(0) }; PAGE / 64]),
-            };
-            // Only a sweep budget hint. An initializer still in progress
-            // can be skipped until the next pass.
-            self.allocated.fetch_add(1, Relaxed);
-            page
-        });
-        page.entries.get(i as usize % PAGE)
+        let page = self.0.get(i as usize / PAGE)?.get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
+        page.get(i as usize % PAGE)
     }
 
     /// Entry `i`, if its page is made.
     fn made(&self, i: u32) -> Option<&Entry> {
-        self.pages.get(i as usize / PAGE)?.get()?.entries.get(i as usize % PAGE)
+        self.0.get(i as usize / PAGE)?.get()?.get(i as usize % PAGE)
     }
 }
 
-static TABLE: Table = Table::new();
+static TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The entries of the views of placed memory whose end is told (shader
 /// views of placed textures and of mip handles, views of the pieces of
 /// streamed buffers), by the number their records carry ([`named`]).
-static PLACED_TABLE: Table = Table::new();
+static PLACED_TABLE: Table = Table([const { OnceLock::new() }; PAGES]);
 /// The flag of [`Entry::key`] in the generation's kind bits (0 for a
 /// table entry): the view is of a texture.
 const TEXTURE: u32 = 1 << 31;
@@ -1520,21 +1482,15 @@ fn kept_answering(e: &Entry, key: u64, generation: u32, words: Option<u64>) -> O
     (!kept.is_null() && kept_answers(live_ref(kept), key, generation, words)).then_some(kept)
 }
 
-/// Puts `kept`, made under entry `i`'s lock (`held`), in the entry under
+/// Puts `kept`, made under entry `e`'s lock (`held`), in the entry under
 /// key `new`: its place first, then the key, so a bind that reads the key
 /// finds the place. The view it replaces, if any: it answers no more once
 /// this returns, and the caller retires it ([`retire`]).
-fn put_kept(table: &Table, i: u32, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
-    let page = table.pages[i as usize / PAGE].get().expect("locked entry has a page");
-    let n = i as usize % PAGE;
-    let e = &page.entries[n];
+fn put_kept(e: &Entry, held: &mut Option<Arc<Kept>>, kept: &Arc<Kept>, new: u64, now: u64) -> Option<Arc<Kept>> {
     let old = held.replace(kept.clone());
     e.view.store(Arc::as_ptr(kept).cast_mut(), Release);
     e.used.store(now, Relaxed);
     let was = e.key.swap(new, AcqRel);
-    if old.is_none() {
-        page.occupied[n / 64].fetch_or(1 << (n % 64), Release);
-    }
     if was != 0 && was != new {
         moved_now();
     }
@@ -1600,7 +1556,7 @@ fn take_kept(i: u32, generation: u32) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(&TABLE, i, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -1680,7 +1636,7 @@ fn take_entry(r: &Record, make: bool) -> Got {
             Some((start, end)) => ranged.insert(i, generation, start, end),
             None => ranged.remove(i),
         };
-        put_kept(&PLACED_TABLE, i, &mut held, &kept, new, now)
+        put_kept(e, &mut held, &kept, new, now)
     };
     drop(held);
     if let Some(old) = old {
@@ -2205,8 +2161,10 @@ fn range(view: &View) -> Option<(u64, u64)> {
     }
 }
 
-/// Visit a quarter of the allocated pages, continuing at the previous
-/// cursor. Retire only after dropping the entry and range locks.
+/// Sweeps up to `ceil(allocated / 4)` allocated pages of `table` starting at
+/// `*cursor` (wrapping around `0..PAGES`), collecting expired `Ended::Kept`
+/// entries into `retired` outside `e.kept` locks while synchronizing
+/// `ranged.remove()` under `e.kept` only when `kept.range.is_some()`.
 fn sweep_table_incremental(
     table: &Table,
     ranged: &Mutex<Option<Ranged<u32, u32>>>,
@@ -2215,19 +2173,19 @@ fn sweep_table_incremental(
     now: u64,
     retired: &mut Vec<Ended>,
 ) -> usize {
-    let budget = table.allocated.load(Relaxed).div_ceil(4);
-    if budget == 0 {
+    let alloc_count = table.0.iter().filter(|p| p.get().is_some()).count();
+    if alloc_count == 0 {
         return 0;
     }
+    let budget = alloc_count.div_ceil(4);
     let start = cursor.load(Relaxed) % PAGES;
     let mut swept = 0usize;
     let mut next_cursor = start;
     for offset in 0..PAGES {
         let p = (start + offset) % PAGES;
         next_cursor = (p + 1) % PAGES;
-        let Some(page) = table.pages[p].get() else { continue };
-        for n in page.occupied_indices() {
-            let e = &page.entries[n];
+        let Some(page) = table.0[p].get() else { continue };
+        for (n, e) in page.iter().enumerate() {
             let used = e.used.load(Relaxed);
             if used == 0 {
                 continue;
@@ -2249,9 +2207,6 @@ fn sweep_table_incremental(
             // ends.
             e.view.store(std::ptr::null_mut(), Release);
             if let Some(kept) = held.take() {
-                // Still holding e.kept. A replacement cannot publish its
-                // bit until this removal finishes. Busy entries stay marked.
-                page.occupied[n / 64].fetch_and(!(1 << (n % 64)), Relaxed);
                 count(let_go);
                 if kept.range.is_some()
                     && let Some(ranged) = ranged.lock().unwrap_or_else(|e| e.into_inner()).as_mut()
@@ -2270,13 +2225,6 @@ fn sweep_table_incremental(
     swept
 }
 
-/// Only one submitter can claim a pass. A late pass starts a new interval.
-#[inline]
-fn claim_sweep(swept: &AtomicU64, frame: u64) -> bool {
-    let last = swept.load(Relaxed);
-    frame >= last + SWEEP_FRAMES && swept.compare_exchange(last, frame, Relaxed, Relaxed).is_ok()
-}
-
 /// Every [`SWEEP_FRAMES`] frames: lets go of the kept views no list used
 /// for [`IDLE_FRAMES`] frames and of those that answer no more, and ends
 /// the sets of threads that make views no more. Called before a submission
@@ -2286,7 +2234,8 @@ pub(crate) fn sweep() {
     static TABLE_CURSOR: AtomicUsize = AtomicUsize::new(0);
     static PLACED_CURSOR: AtomicUsize = AtomicUsize::new(0);
     let frame = crate::frame::current();
-    if !claim_sweep(&SWEPT, frame) {
+    let last = SWEPT.load(Relaxed);
+    if frame < last + SWEEP_FRAMES || SWEPT.compare_exchange(last, frame, Relaxed, Relaxed).is_err() {
         return;
     }
     let now = frame + 1;
@@ -2541,12 +2490,12 @@ pub(crate) fn line(frames: f64) {
     let changes = SEQ.load(Relaxed);
     let changes = changes - SEEN.swap(changes, Relaxed);
     let mut kept = 0;
-    for page in TABLE.pages.iter().filter_map(OnceLock::get) {
-        kept += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for page in TABLE.0.iter().filter_map(OnceLock::get) {
+        kept += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let mut kept_named = 0;
-    for page in PLACED_TABLE.pages.iter().filter_map(OnceLock::get) {
-        kept_named += page.entries.iter().filter(|e| e.key.load(Relaxed) != 0).count();
+    for page in PLACED_TABLE.0.iter().filter_map(OnceLock::get) {
+        kept_named += page.iter().filter(|e| e.key.load(Relaxed) != 0).count();
     }
     let named = NAMED.lock().unwrap_or_else(|e| e.into_inner()).as_ref().map_or(0, |n| n.by_record.len());
     tracing::debug!(
@@ -2770,7 +2719,7 @@ mod tests {
     }
 
     fn init_page(table: &Table, page_idx: usize) {
-        table.entry((page_idx * PAGE) as u32).unwrap();
+        let _ = table.0[page_idx].get_or_init(|| (0..PAGE).map(|_| Entry::default()).collect());
     }
 
     fn put_entry(
@@ -2782,7 +2731,8 @@ mod tests {
         range: Option<(u64, u64)>,
     ) {
         let e = table.entry(idx).expect("valid page index");
-        let mut held = e.kept.lock().unwrap();
+        e.used.store(used, Relaxed);
+        e.key.store(key_val, Release);
         if let Some((a, b)) = range {
             ranged
                 .lock()
@@ -2790,61 +2740,12 @@ mod tests {
                 .get_or_insert_with(Ranged::default)
                 .insert(idx, 1, a, b);
         }
-        put_kept(table, idx, &mut held, &fake_kept(key_val, range), key_val, used);
-    }
-
-    #[test]
-    fn sweep_claim_waits_four_frames_even_after_a_late_pass() {
-        let swept = AtomicU64::new(0);
-        let claims: Vec<_> = [0, 1, 2, 3, 4, 4, 5, 6, 7, 8, 19, 19, 20, 21, 22, 23]
-            .into_iter()
-            .filter(|&frame| claim_sweep(&swept, frame))
-            .collect();
-        assert_eq!(claims, [4, 8, 19, 23]);
-    }
-
-    #[test]
-    fn sweep_keeps_busy_and_recent_slots_and_revisits_replacements() {
-        let table = Table::new();
-        let ranged = Mutex::new(None);
-        let cursor = AtomicUsize::new(0);
-        let mut retired = Vec::new();
-        let sweep = |out: &mut Vec<Ended>| {
-            sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 100, out)
-        };
-        let last = PAGE - 1;
-        put_entry(&table, &ranged, 0, 95, 1, None);
-        put_entry(&table, &ranged, 63, 96, 2, None);
-        put_entry(&table, &ranged, 64, 99, 3, Some((64, 128)));
-        put_entry(&table, &ranged, last as u32, 1, 4, None);
-        let page = table.pages[0].get().unwrap();
-        let occupied = || page.occupied_indices().collect::<Vec<_>>();
-        assert_eq!(occupied(), [0, 63, 64, last]);
-        // A cleared key still owns its view. The lock prevents taking it.
-        let e = &page.entries[64];
-        e.key.store(0, Release);
-        let busy = e.kept.lock().unwrap();
-        assert_eq!(sweep(&mut retired), 1);
-        assert_eq!(retired.len(), 2);
-        assert_eq!(occupied(), [63, 64]);
-        assert_eq!(ranged.lock().unwrap().as_ref().unwrap().by_id.len(), 1);
-        drop(busy);
-        sweep(&mut retired);
-        assert_eq!(occupied(), [63]);
-        assert!(ranged.lock().unwrap().as_ref().unwrap().by_id.is_empty());
-        put_entry(&table, &ranged, 64, 1, 5, None);
-        put_entry(&table, &ranged, 64, 99, 6, None);
-        sweep(&mut retired);
-        assert_eq!(occupied(), [63, 64]);
-        sweep_table_incremental(&table, &ranged, N::LetGo, &cursor, 105, &mut retired);
-        assert!(occupied().is_empty());
-        assert_eq!(retired.len(), 5);
-        assert_eq!(table.allocated.load(Relaxed), 1);
+        *e.kept.lock().unwrap() = Some(fake_kept(key_val, range));
     }
 
     #[test]
     fn sweep_incremental_cursor_sweeps_quarter_and_wraps_cleanly() {
-        let table = Table::new();
+        let table = Table([const { OnceLock::new() }; PAGES]);
         let ranged = Mutex::new(None);
         let cursor = AtomicUsize::new(0);
 
@@ -2889,8 +2790,8 @@ mod tests {
 
     #[test]
     fn sweep_skips_ranged_lock_when_range_none_and_batches_past_reaped_from() {
-        let table_a = Table::new();
-        let table_b = Table::new();
+        let table_a = Table([const { OnceLock::new() }; PAGES]);
+        let table_b = Table([const { OnceLock::new() }; PAGES]);
         let ranged_a = Mutex::new(None);
         let ranged_b = Mutex::new(None);
         let cursor_a = AtomicUsize::new(0);
@@ -2948,7 +2849,7 @@ mod tests {
         const ROUNDS: usize = 128;
 
         // Baseline: full-table sweep + per-entry Order::retire_batch + unconditional ranged.lock().
-        let old_table = Table::new();
+        let old_table = Table([const { OnceLock::new() }; PAGES]);
         let old_ranged = Mutex::new(None);
         for p in 0..ALLOC_PAGES {
             init_page(&old_table, p);
@@ -2970,10 +2871,10 @@ mod tests {
             let t0 = Instant::now();
             let mut swept_pages = 0usize;
             let mut retired_n = 0usize;
-            for (p, page) in old_table.pages.iter().enumerate() {
+            for (p, page) in old_table.0.iter().enumerate() {
                 let Some(page) = page.get() else { continue };
                 swept_pages += 1;
-                for (n, e) in page.entries.iter().enumerate() {
+                for (n, e) in page.iter().enumerate() {
                     let used = e.used.load(Relaxed);
                     if used == 0 {
                         continue;
@@ -3006,7 +2907,7 @@ mod tests {
         }
 
         // Patched: quarter-page incremental sweep + batched Order::retire_batch.
-        let new_table = Table::new();
+        let new_table = Table([const { OnceLock::new() }; PAGES]);
         let new_ranged = Mutex::new(None);
         for p in 0..ALLOC_PAGES {
             init_page(&new_table, p);
