@@ -21705,11 +21705,19 @@ impl Borderless {
 /// also sets `WS_POPUP` so Wayland/KWin/Hyprland compositors treat it as a true
 /// borderless fullscreen surface without altering native Windows DWM
 /// Direct/Composed Flip style bits.
+///
+/// Under Wine it also clears `WS_MAXIMIZE`: winex11 keeps a maximized window
+/// `_NET_WM_STATE_MAXIMIZED` beside `_NET_WM_STATE_FULLSCREEN`. When the
+/// window manager's full-screen size is not the monitor's (KWin at a scale
+/// that does not divide the output, 3840 / 2.2), Wine drops full screen, the
+/// manager maximizes the frameless window back over the monitor, and Wine asks
+/// for full screen again, every few frames. The saved placement maximizes the
+/// window again on the way back ([`switch_borderless`]).
 fn borderless_style(style: isize, wine: bool) -> isize {
     let frame = WS_OVERLAPPEDWINDOW.0 as isize;
     let stripped = style & !frame;
     if wine {
-        stripped | (WS_POPUP.0 as isize)
+        (stripped & !(WS_MAXIMIZE.0 as isize)) | (WS_POPUP.0 as isize)
     } else {
         stripped
     }
@@ -23434,6 +23442,53 @@ mod fullscreen_tests {
         assert_eq!(native & (WS_POPUP.0 as isize), 0);
         assert_ne!(native & (WS_VISIBLE.0 as isize), 0);
         assert_eq!(borderless_style(native, false), native);
+    }
+
+    /// A window maximized before the switch is not maximized while it is a
+    /// Wine borderless window, and the saved style maximizes it again on the
+    /// way back; a native window keeps the bit.
+    #[test]
+    fn borderless_style_unmaximizes_only_on_wine_and_restore_maximizes_again() {
+        // `WS_MAXIMIZE` per winuser.h.
+        const MAXIMIZE: isize = 0x0100_0000;
+        assert_eq!(WS_MAXIMIZE.0 as isize, MAXIMIZE);
+        let maximized = (WS_OVERLAPPEDWINDOW | WS_VISIBLE | WS_MAXIMIZE).0 as isize;
+
+        let wine = borderless_style(maximized, true);
+        assert_eq!(
+            wine & MAXIMIZE,
+            0,
+            "a Wine borderless window still has WS_MAXIMIZE: {wine:#x}"
+        );
+        assert_ne!(
+            wine & (WS_VISIBLE.0 as isize),
+            0,
+            "the window was hidden: {wine:#x}"
+        );
+        assert_ne!(
+            wine & (WS_POPUP.0 as isize),
+            0,
+            "WS_POPUP missing: {wine:#x}"
+        );
+
+        let native = borderless_style(maximized, false);
+        assert_ne!(
+            native & MAXIMIZE,
+            0,
+            "a native window lost WS_MAXIMIZE: {native:#x}"
+        );
+
+        let back = restored_style(maximized, wine);
+        assert_ne!(
+            back & MAXIMIZE,
+            0,
+            "leaving borderless did not maximize again: {back:#x}"
+        );
+        assert_eq!(
+            back & (WS_POPUP.0 as isize),
+            0,
+            "WS_POPUP left on the framed window: {back:#x}"
+        );
     }
 
     #[test]
