@@ -266,15 +266,15 @@ impl Map {
         Ok(map)
     }
 
-    pub(crate) fn slots(&self) -> Vec<(&'static str, usize)> {
-        let mut slots = vec![("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)];
-        if let Roughness::Slot(s) | Roughness::Gloss(s) = self.roughness {
-            slots.push(("roughness", s));
-        }
-        if let Some(s) = self.specular_motion {
-            slots.push(("specmv", s));
-        }
-        slots
+    pub(crate) fn slots(&self) -> impl Iterator<Item = (&'static str, usize)> {
+        let roughness = match self.roughness {
+            Roughness::Slot(s) | Roughness::Gloss(s) => Some(("roughness", s)),
+            Roughness::Packed => None,
+        };
+        [("albedo", self.albedo), ("specular", self.specular), ("normals", self.normals)]
+            .into_iter()
+            .chain(roughness)
+            .chain(self.specular_motion.map(|s| ("specmv", s)))
     }
 
     fn roughness_slot(&self) -> usize {
@@ -298,7 +298,7 @@ impl Map {
     }
 }
 
-pub(crate) fn map() -> Option<Result<&'static Map, String>> {
+pub(crate) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -312,7 +312,7 @@ pub(crate) fn map() -> Option<Result<&'static Map, String>> {
         }
     })
     .as_ref()
-    .map(|r| r.as_ref().map_err(Clone::clone))
+    .map(|r| r.as_ref().map_err(String::as_str))
 }
 
 fn srgb(format: u32) -> bool {

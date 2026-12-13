@@ -402,7 +402,9 @@ pub(crate) struct State {
     /// the host list is given when the targets are set on it again
     /// ([`State::set_again`]), whatever the title wrote into the
     /// descriptors since.
-    target_views: Vec<crate::descriptor::RtvRecord>,
+    /// Preserve holes so a probe can identify the original slot even
+    /// when a handle has no record. Such a binding cannot feed RR.
+    target_views: Vec<Option<crate::descriptor::RtvRecord>>,
     depth_view: Option<crate::descriptor::RtvRecord>,
     viewports: Vec<D3D12_VIEWPORT>,
     scissors: Vec<RECT>,
@@ -4006,13 +4008,11 @@ impl State {
         self.targets_set = true;
         self.target_views.clear();
         for &h in handles {
-            match crate::descriptor::rtv_record(h) {
-                Some(record) => self.target_views.push(record),
-                None => once!(
-                    handle = format_args!("{h:#x}"),
-                    "render target: no recorded view"
-                ),
+            let record = crate::descriptor::rtv_record(h);
+            if record.is_none() {
+                once!(handle = format_args!("{h:#x}"), "render target: no recorded view");
             }
+            self.target_views.push(record);
         }
         self.depth_view = crate::descriptor::dsv_record(depth);
         if self.depth_view.is_some_and(|record| crate::resource::depth_and_unordered(record.resource)) {
@@ -4033,13 +4033,12 @@ impl State {
         self.targets.clear();
         let mut rtvs = std::mem::take(&mut self.scratch.rtvs);
         rtvs.clear();
-        let collect_rr = crate::rr::gbuffer::active();
-        let mut gb_slots = if collect_rr { Vec::with_capacity(self.target_views.len()) } else { Vec::new() };
-        for record in &self.target_views {
+        let count = self.target_handles.len();
+        let mut gb_slots = crate::rr::gbuffer::active(count, self.depth_view.is_some())
+            .then(|| [(0usize, 0u32); crate::rr::gbuffer::MAX_SLOTS]);
+        for (i, record) in self.target_views.iter().enumerate() {
+            let Some(record) = record else { continue };
             let Some(texture) = crate::resource::host_resource(record.resource) else {
-                if collect_rr {
-                    gb_slots.push((0, 0));
-                }
                 // A typed null view (or a target without a host copy) still
                 // takes its slot: left out, the next live target would move
                 // into it and the pixel shader's outputs reach the wrong
@@ -4054,14 +4053,14 @@ impl State {
                 }
                 continue;
             };
-            if collect_rr {
-                let fmt = record.desc().map_or(0, |d| d.Format.0 as u32);
-                gb_slots.push((record.resource as usize, fmt));
+            let desc = record.desc();
+            if let Some(slot) = gb_slots.as_mut().and_then(|slots| slots.get_mut(i)) {
+                *slot = (record.resource as usize, desc.as_ref().map_or(0, |d| d.Format.0 as u32));
             }
             self.targets.push(record.resource as usize);
             #[cfg(feature = "diagnostics")]
             crate::capture::note_target(record.resource);
-            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), record.desc().as_ref()));
+            rtvs.push(host.rtv(rtvs.len() as u32, Some(texture), desc.as_ref()));
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -4076,8 +4075,12 @@ impl State {
             crate::capture::note_target(record.resource);
             Some(host.dsv(texture, dd.as_ref()))
         });
-        if collect_rr {
-            crate::rr::gbuffer::bound(&gb_slots, self.depth, gb_depth_fmt);
+        if let Some(slots) = &gb_slots {
+            // A typed null takes its slot. A missing record or an unrepresentable
+            // null leaves the host binding incomplete, even when counts would
+            // match some other pass after compacting the views.
+            let complete = count <= slots.len() && rtvs.len() == count;
+            crate::rr::gbuffer::bound(&slots[..count.min(slots.len())], self.depth, gb_depth_fmt, complete);
         }
         self.targets_key = self.targets.iter().fold(self.depth as u64, |key, &t| key.rotate_left(17) ^ t as u64) << 2 | 2;
         // SAFETY: an open list; the views were just made.
