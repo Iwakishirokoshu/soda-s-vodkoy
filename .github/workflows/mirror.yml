@@ -13,6 +13,7 @@ permissions:
 
 jobs:
   mirror-git:
+    if: github.repository == 'larpcity/larp'
     name: Mirror branches & tags to Codeberg
     runs-on: ubuntu-latest
     continue-on-error: true
@@ -52,7 +53,7 @@ jobs:
           fi
 
   mirror-release:
-    if: github.event_name == 'release'
+    if: github.repository == 'larpcity/larp' && github.event_name == 'release'
     needs: mirror-git
     name: Mirror GitHub Release assets to Codeberg
     runs-on: ubuntu-latest
