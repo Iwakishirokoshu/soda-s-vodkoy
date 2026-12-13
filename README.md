@@ -2,7 +2,7 @@
 
 **soda** is a fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer. It runs on Windows x64 and has experimental [Linux and SteamOS support through Proton](#linux-and-steamos). It focuses on higher rendered frame rates, steadier frame times and image quality on NVIDIA RTX hardware.
 
-**[Download soda v1.1.2 for Windows](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip)** · [All releases](https://github.com/thehexieoss/soda/releases) · [Quick start](#quick-start) · [Linux / Proton](#linux-and-steamos) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
+**[Download soda v1.1.3](https://github.com/thehexieoss/soda/releases/tag/v1.1.3)** · [Windows](#windows-x64) · [Linux / Proton](#linux-and-steamos) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
 
 On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** for LarpCity v1.3.1. Frame Generation and Ray Reconstruction were off in both runs. Peak sampled VRAM was **2,522 MB higher** in the soda run.
 
@@ -10,13 +10,16 @@ On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** 
 
 ## Quick start
 
-| Download | When to use it |
-|---|---|
-| [**FULL** · Windows x64](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip) | First install or switching from another fork. Includes startup scripts, D3D12, FSR and compiled replacement shaders. The first launch offers to install the NVIDIA runtimes. |
-| [**UPDATE** · Windows x64](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-UPDATE.zip) | Refresh an existing compatible soda installation. Keeps your settings, saves and cache. |
-| [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.2/SHA256SUMS.txt) | Verify the downloaded ZIP using `Get-FileHash` in PowerShell. |
+| Platform | First install | Update an existing soda install |
+|---|---|---|
+| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-UPDATE.zip) |
+| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-UPDATE.zip) |
 
-1. Extract **FULL** to a new folder outside the game directory. Choose the file ending in `-FULL.zip` under [release assets](https://github.com/thehexieoss/soda/releases/tag/v1.1.2). GitHub's automatic source archives require a build.
+Use **FULL** when moving from another fork. Download [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.3/SHA256SUMS.txt) to [verify your ZIP](docs/releases.md). Both platforms use the same executable and shaders. GitHub's automatic source archives require a build.
+
+### Windows x64
+
+1. Extract the Windows **FULL** ZIP to a new folder outside the game directory.
 2. Open `Larp` and run `configure.cmd`. Choose the folder containing `game_scarlett_master.exe`.
 3. Run `series-x.cmd` for the profile used in our benchmark, or `series-s.cmd` for a lighter profile.
 4. For DLSS and Streamline, press **Y** when prompted. The startup script downloads one [official NVIDIA ZIP](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) (276 MB) and verifies the archive and each installed file with SHA-256. Press **N** to skip setup for this launch and use FSR. [Offline installation](docs/releases.md#nvidia-runtime-setup) is also supported.
@@ -26,7 +29,7 @@ The executable stays named `larp.exe` for compatibility with launchers and drive
 
 ## Linux and SteamOS
 
-The Linux preview uses the same x64 `larp.exe` and replacement shaders as Windows. The [Linux scripts](linux/) handle Proton, paths, the Wine prefix and graphics libraries. The v1.1.2 downloads above are Windows packages. For Linux, use a build with a `-linux-proton-FULL.zip` asset or follow the [source build guide](docs/linux.md#building-from-source).
+The [Linux scripts](linux/) handle Proton, paths, the Wine prefix and graphics libraries. Start with **Linux FULL** if you previously used soda files over a LarpCity installation. See the [source build guide](docs/linux.md#building-from-source) for cross-compilation.
 
 Install Proton Experimental through Steam, `umu-launcher`, `winetricks`, `curl`, `cabextract`, Python 3 and a Vulkan driver. Extract the Linux FULL archive into a writable folder and run these commands from `Larp/`.
 
@@ -39,7 +42,7 @@ Append `--console series-s` for Series S. Use `./linux/setup.sh --check` to chec
 
 ## Performance defaults
 
-Builds after v1.1.2 embed the [soda performance profile](apps/larp/soda-defaults.env) in `larp.exe`. Running the executable directly or through Proton applies the same defaults as the Windows startup scripts. Each setting takes effect only where the hardware and driver support it. The published v1.1.2 package still sets these values in `bin\launch.ps1`.
+Starting with v1.1.3, builds embed the [soda performance profile](apps/larp/soda-defaults.env) in `larp.exe`. Running the executable directly or through Proton applies the same defaults as the Windows startup scripts. Each setting takes effect only where the hardware and driver support it. When updating from v1.1.2, replace the startup scripts and executable together.
 
 An existing environment value wins, including `0`. For example, to disable direct object uploads, put `LARP_OBJECT_DIRECT=0` in `Larp\user.env` on Windows or in `~/.config/larp/linux.env` with the LarpCity Linux scripts. Remove the override to restore the default. Changing shader settings can cause a cache rebuild.
 
@@ -75,7 +78,7 @@ These changes are relative to the upstream base at `1414bcaf`. soda combines its
 
 We measured one driving segment per build from the same save. Both used a 60 FPS cap, the standard streaming budget and a 1,024 MiB NVIDIA shader heap. Frame Generation, Ray Reconstruction, extra sharpening, TAA and motion blur were off.
 
-**Scope.** These results describe the tested development build on this route. The v1.1.2 release includes a later adjustment to upload scheduling. Traffic, camera position, drivers and hardware can change the results.
+**Scope.** These results describe the tested development build on this route. The measurements predate v1.1.3 and its Linux support. Traffic, camera position, drivers and hardware can change the results.
 
 <details>
 <summary>How we matched the runs and calculated the numbers</summary>
@@ -134,7 +137,7 @@ LARP_IEEE_MUL=1
 | **Sharpening** | Choose RCAS, CAS or NVIDIA Image Scaling under **DLSS sharpening filter**. Set **Upscaler sharpening** to zero to disable sharpening. |
 | **Frame Generation (FG)** | On supported hardware, select the DLSS frame generator and choose a multiplier in **F10**. Leave FG off when comparing rendered FPS. |
 
-Both Windows archives omit the NVIDIA DLLs. The [PowerShell setup script](tools/install-nvidia.ps1) installs Streamline 2.14.16 in `bin\streamline` and DLSS 310.9.16 in `bin\dlss`. It checks the installed files locally on subsequent starts. Once verified, these files need no further downloads.
+All four archives omit the NVIDIA DLLs. On Linux, see [NVIDIA setup](docs/linux.md#nvidia-runtime). The [PowerShell setup script](tools/install-nvidia.ps1) installs Streamline 2.14.16 in `bin\streamline` and DLSS 310.9.16 in `bin\dlss`. It checks the installed files locally on subsequent starts. Once verified, these files need no further downloads.
 
 To try the parallel presentation path, add `LARP_FG_BACKEND=streamline-parallel` to `user.env`, restart and enable DLSS Frame Generation. For standard Streamline, use `LARP_FG_BACKEND=streamline`. Remove the override to return control to the menu. The backend setting controls **frame generation**. RR uses NGX independently.
 

@@ -1,15 +1,15 @@
 # soda releases
 
-Download from [thehexieoss/soda on GitHub](https://github.com/thehexieoss/soda/releases). The first release is [v1.1.2 for Windows x64](https://github.com/thehexieoss/soda/releases/tag/v1.1.2). Version numbers are independent of LarpCity.
+[soda v1.1.3](https://github.com/thehexieoss/soda/releases/tag/v1.1.3) is the first release with Windows and Linux / Proton packages. Version numbers are independent of LarpCity.
 
-| Asset | Contents |
-|---|---|
-| [soda-v1.1.2-windows-FULL.zip](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip) | Startup scripts, D3D12, FSR, replacement shaders and default configuration. NVIDIA runtimes are an optional first-launch download. |
-| [soda-v1.1.2-windows-UPDATE.zip](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-UPDATE.zip) | Executable, replacement shaders, startup and NVIDIA setup scripts, build information and notices for a compatible installation. Requires the runtimes from FULL. |
-| [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.2/SHA256SUMS.txt) | SHA-256 digests of the two Windows archives. |
-| Source code | GitHub archives the tagged source tree automatically. Follow the [build instructions](../README.md#building-from-source) to compile it. |
+| Platform | First install | Update an existing soda install |
+|---|---|---|
+| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-UPDATE.zip) |
+| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-UPDATE.zip) |
 
-## Linux and SteamOS packages after v1.1.2
+[SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.3/SHA256SUMS.txt) covers all four ZIPs. GitHub also provides source archives for the tag. See [building from source](../README.md#building-from-source) to compile them.
+
+## Linux and SteamOS packages
 
 Use the `-linux-proton-FULL.zip` asset for a first install. Extract it to a writable Linux filesystem and follow [the Proton guide](linux.md). Run `./linux/setup.sh` once and use `./linux/run.sh` for subsequent launches. Check the download with `sha256sum --ignore-missing -c SHA256SUMS.txt` in the same directory as the ZIP. Verify that the expected filename is listed as OK.
 
@@ -23,7 +23,7 @@ Use `-linux-proton-UPDATE.zip` only with a compatible Linux FULL installation. T
 4. Check `Larp\BUILD.txt`, the window title or `Larp\logs\play.log` for the version. The executable is named `larp.exe`.
 
 ```powershell
-$file = 'soda-v1.1.2-windows-FULL.zip'
+$file = 'soda-v1.1.3-windows-FULL.zip'
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
 if ((Get-Content .\SHA256SUMS.txt) -notcontains "$hash  $file") {
     throw 'Checksum mismatch. Download the file again before extracting.'
@@ -59,7 +59,7 @@ For an explicit online install before the first launch, replace `-Archive "…"`
 
 ## Updating or switching forks
 
-For v1.1.2, start with **FULL**. For a compatible soda installation, close the game, back up `Larp\data` and your settings, then extract **UPDATE** beside the existing `Larp` directory. Allow the two `Larp` folders to merge. The executable and replacement shaders belong to the same build.
+Windows users with soda v1.1.2 can use the Windows **UPDATE** ZIP. To update, close the game, back up `Larp\data` and your settings, then extract **UPDATE** beside the existing `Larp` directory. Allow the two `Larp` folders to merge. The executable and replacement shaders belong to the same build.
 
 UPDATE leaves `options.ini`, `controls.ini`, `user.env`, `user.ps1`, `game-dir.txt`, `data` and `cache` untouched. Shader changes can still cause the engine to rebuild cached entries. To roll back, keep the previous installation in its own folder.
 
@@ -69,6 +69,6 @@ When switching from another fork, install FULL separately and configure the game
 
 The package uses a 60 FPS cap and the standard streaming budget. Change the frame cap or budget in `options.ini`. Put individual overrides in `user.env` as `NAME=value`, one per line.
 
-In v1.1.2 the Windows scripts set the performance defaults. Later builds [embed them in the executable](../README.md#performance-defaults) so direct launches and Proton can use them too. On Windows, update the startup scripts and executable together to preserve shell overrides.
+In v1.1.2 the Windows scripts set the performance defaults. Starting with v1.1.3, builds [embed them in the executable](../README.md#performance-defaults) so direct launches and Proton can use them too. On Windows, update the startup scripts and executable together to preserve shell overrides.
 
 See [DLSS and frame generation](../README.md#dlss-ray-reconstruction-and-frame-generation) for presentation options and [the road benchmark](../README.md#road-benchmark) for the exact settings used in the test.
