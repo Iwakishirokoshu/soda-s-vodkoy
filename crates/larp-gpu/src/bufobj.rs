@@ -162,6 +162,9 @@ pub(crate) struct Object {
     open: AtomicU32,
     /// Lock openings, closes and uploads so far (the check's generation).
     events: AtomicU64,
+    // Trace by object lifetime even if both the title and Arc addresses are recycled.
+    pub(crate) trace_id: u64,
+    pub(crate) last_open_frame: AtomicU64,
     /// Registered by the API's creation inside the title's call.
     by_api: bool,
     /// Its memory is the caller's (the creation's memory field), not
@@ -203,6 +206,8 @@ impl Object {
             left: AtomicU8::new(0),
             open: AtomicU32::new(0),
             events: AtomicU64::new(0),
+            trace_id: crate::submit_trace::uploads::object_id(),
+            last_open_frame: AtomicU64::new(0),
             by_api,
             borrowed,
             used: AtomicBool::new(false),
@@ -918,6 +923,9 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// returned true).
 pub(crate) fn lock_opened(object: &Object) {
     object.open.fetch_add(1, Relaxed);
+    if object.trace_id != 0 {
+        object.last_open_frame.store(crate::frame::current(), Relaxed);
+    }
     OPENED.fetch_add(1, std::sync::atomic::Ordering::Release);
     object.events.fetch_add(1, Relaxed);
     add(LOCKS, 1);
@@ -1026,8 +1034,8 @@ pub(crate) fn directory_declared() {
 
 /// An upload of `object` at a submission is an event of its bytes (the
 /// check's generation moves with it).
-pub(crate) fn lock_event(object: &Object) {
-    object.events.fetch_add(1, Relaxed);
+pub(crate) fn lock_event(object: &Object) -> u64 {
+    object.events.fetch_add(1, Relaxed)
 }
 
 /// An object's bytes went up at the submission of a list that used it

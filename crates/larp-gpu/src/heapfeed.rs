@@ -2139,6 +2139,7 @@ fn coalesce_dirty(
 
 /// Announces title writes to the fed heap. Deferred mode captures the ranges
 /// at submission; immediate mode takes the bytes before this call returns.
+#[track_caller]
 pub fn written(address: usize, len: usize, event: Event) {
     if len == 0 || !on() {
         return;
@@ -2202,8 +2203,13 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // 13b: only sample the immediate writeback path seen on the recording workers.
+    let mut sample = if event == Event::WriteBack { crate::submit_trace::uploads::Feed::sample(len) } else { None };
     loop {
         let mut feed = feed();
+        if let Some(p) = sample.as_mut() {
+            p.acquired = crate::queue::system_timestamp();
+        }
         let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -2220,13 +2226,25 @@ pub fn written(address: usize, len: usize, event: Event) {
         if from < to {
             let mut kept = 0;
             for (a, b) in outside(from, to, &feed.cards_own) {
-                let staged = feed.announce(start..heap_end, a, b, event, &mut made, direct::may);
+                let staged = feed.announce(start..heap_end, a, b, event, &mut made, |from, to| {
+                    let allowed = direct::may(from, to);
+                    if allowed && let Some(p) = sample.as_mut() {
+                        p.direct += (to - from) as u64;
+                    }
+                    allowed
+                });
                 match staged {
                     Ok(bytes) => {
+                        if let Some(p) = sample.as_mut() {
+                            p.pieces += 1;
+                        }
                         if let Some(before) = std::mem::replace(&mut owed, bytes) {
                             before.take();
                         }
                         kept += b - a;
+                        if let Some(p) = sample.as_mut() {
+                            p.queued = kept as u64 - p.direct;
+                        }
                         // Only the DEBUG report consumes per-event totals. Reuse its timing gate.
                         if held.is_some() {
                             count(2 * event as usize, 1);
@@ -2260,12 +2278,18 @@ pub fn written(address: usize, len: usize, event: Event) {
             owed.take();
         }
         let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
+        let release = sample.as_ref().map(|_| crate::queue::system_timestamp());
         drop(feed);
+        let released = release.map(|_| crate::queue::system_timestamp());
         if let Some(held) = held {
             count(HELD_NS, held.elapsed().as_nanos() as u64);
         }
         if let Some(taking) = taking {
             taking.take();
+        }
+        if let (Some(p), Some(release), Some(released)) = (sample.take(), release, released) {
+            // Both the title cache hook and the final draw record use WriteBack.
+            p.emit(len, release, released, wanted.is_some(), std::panic::Location::caller().line());
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());

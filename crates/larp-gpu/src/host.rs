@@ -14167,9 +14167,13 @@ impl Host {
                 if !sent_objects.insert(Arc::as_ptr(object) as usize) {
                     continue;
                 }
-                crate::bufobj::lock_event(object);
-                if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
+                let event = crate::bufobj::lock_event(object);
+                let mut probe = crate::submit_trace::uploads::Open::begin();
+                if matches!(crate::shadow::object_written(object, probe.as_mut()), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
+                }
+                if let Some(probe) = probe {
+                    probe.emit(object.trace_id, event, object.len, object.lock_open(), object.last_open_frame.load(std::sync::atomic::Ordering::Relaxed));
                 }
             }
             #[cfg(feature = "diagnostics")]

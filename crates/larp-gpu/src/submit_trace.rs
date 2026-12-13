@@ -5,6 +5,7 @@
 //! The companion .groups.tsv follows those parts independently of the S scope.
 
 pub(crate) mod detail;
+pub(crate) mod uploads;
 
 use crate::queue::system_timestamp as now;
 use crate::host::sendprep::retro;
@@ -38,6 +39,7 @@ pub(crate) fn init() {
             }
         })?;
         let _ = OUT.set(tx);
+        uploads::init();
         crate::cardzones::road::init(path);
         Ok(())
     };

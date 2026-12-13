@@ -4167,7 +4167,10 @@ pub(crate) fn let_go_object(object: &Arc<crate::bufobj::Object>) {
 /// the whole object goes up from title memory to its copy, ordered before
 /// the next submission ([`owned_sends`]); before its first use nothing
 /// does (that use reads title memory).
-pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufobj::Closed {
+pub(crate) fn object_written(
+    object: &Arc<crate::bufobj::Object>,
+    probe: Option<&mut crate::submit_trace::uploads::Open>,
+) -> crate::bufobj::Closed {
     let start = object.start as u64;
     let shadow = {
         let map = buffers();
@@ -4178,7 +4181,7 @@ pub(crate) fn object_written(object: &Arc<crate::bufobj::Object>) -> crate::bufo
     };
     match shadow {
         Some(shadow) => {
-            owned_upload(&shadow, Upload::Written);
+            owned_upload_traced(&shadow, Upload::Written, probe);
             crate::bufobj::Closed::Sent
         }
         None => crate::bufobj::Closed::BeforeUse,
@@ -4495,15 +4498,28 @@ fn first_sends(
 /// bytes, whichever threads make them. Upload memory is made with the lock
 /// let go (`crate::staging`): the submitting thread waits for this lock.
 fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
+    owned_upload_traced(shadow, why, None);
+}
+
+fn owned_upload_traced(shadow: &Arc<Shadow>, why: Upload, mut probe: Option<&mut crate::submit_trace::uploads::Open>) {
+    use crate::submit_trace::uploads::Open;
     if matches!(why, Upload::Written)
         && let Some(object) = &shadow.uploaded
     {
         if object.in_class() {
-            if objdirect::written(shadow) {
+            if objdirect::written(shadow, probe.as_deref_mut()) {
+                if let Some(p) = probe {
+                    p.route = Open::DIRECT;
+                    p.bytes = shadow.len;
+                }
                 return;
             }
             if (BUFOBJ_DIFF_MIN..=BUFOBJ_DIFF_MAX).contains(&shadow.len) {
-                owned_upload_bufobj_written(shadow, object);
+                let sent = owned_upload_bufobj_written(shadow, object);
+                if let Some(p) = probe {
+                    p.route = if sent.is_some() { Open::DIFF } else { Open::FAILED };
+                    p.bytes = sent.unwrap_or(0);
+                }
                 return;
             }
         }
@@ -4515,6 +4531,10 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
         match sends.staging.cut_from(shadow.len, &mut made) {
             Ok(piece) => {
                 owned_upload_held(sends, piece, shadow, why);
+                if let Some(p) = probe {
+                    p.route = Open::FULL;
+                    p.bytes = shadow.len;
+                }
                 // (Made for another length: dropped unlocked.)
                 drop(made);
                 return;
@@ -4525,6 +4545,9 @@ fn owned_upload(shadow: &Arc<Shadow>, why: Upload) {
                 match want.make() {
                     Some(m) => made = Some(m),
                     None => {
+                        if let Some(p) = probe {
+                            p.route = Open::FAILED;
+                        }
                         no_upload(shadow);
                         return;
                     }
@@ -4580,7 +4603,8 @@ fn seed_bufobj_mirror<'a>(
 /// `OWNED_SENDS` push happen under the same `OWNED_SENDS` lock section, so
 /// concurrent uploads remain strictly ordered. Any read or staging failure
 /// clears the mirror so the next upload falls back to a full resync.
-fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) {
+/// Return the bytes queued, including zero for an unchanged mirror, or None on failure.
+fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj::Object>) -> Option<u64> {
     thread_local! {
         static DIFF_SCRATCH: std::cell::RefCell<(Vec<u8>, Vec<(usize, usize)>)> =
             const { std::cell::RefCell::new((Vec::new(), Vec::new())) };
@@ -4589,7 +4613,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
     let mut made: Option<crate::staging::Made> = None;
     loop {
         let mut sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-        let outcome: Result<bool, crate::staging::Want> = DIFF_SCRATCH.with(|cell| {
+        let outcome: Result<u64, crate::staging::Want> = DIFF_SCRATCH.with(|cell| {
             let (scratch, spans) = &mut *cell.borrow_mut();
             let src = shadow.start as *const u8;
             let mut mirror = shadow.bufobj_mirror.lock().unwrap_or_else(|e| e.into_inner());
@@ -4603,7 +4627,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                             scratch.clear();
                             scratch.shrink_to_fit();
                         }
-                        return Ok(false);
+                        return Ok(0);
                     }
                 } else {
                     *mirror = None;
@@ -4668,13 +4692,13 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                 scratch.clear();
                 scratch.shrink_to_fit();
             }
-            Ok(true)
+            Ok(dirty_len as u64)
         });
         match outcome {
-            Ok(_) => {
+            Ok(bytes) => {
                 drop(sends);
                 drop(made);
-                return;
+                return Some(bytes);
             }
             Err(want) => {
                 drop(sends);
@@ -4684,7 +4708,7 @@ fn owned_upload_bufobj_written(shadow: &Arc<Shadow>, object: &Arc<crate::bufobj:
                     None => {
                         clear_bufobj_mirror(shadow);
                         no_upload(shadow);
-                        return;
+                        return None;
                     }
                 }
             }

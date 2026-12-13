@@ -404,6 +404,8 @@ pub(crate) fn early_limit(mut fields: [u64; 26]) {
 pub(super) enum Row {
     EarlyLimit([u64; 26]),
     HeapViews([u64; 26]),
+    Open([u64; 15]),
+    WriteBack([u64; 13]),
     Timeline([u64; 9]),
     Sweep([u64; 5]),
     HeldRejected([u64; 18]),
@@ -419,6 +421,8 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#O\tgroup\tobject\tevent\tlen\topen\tlast_open_frame\troute\tbytes\tfinished\tcopy\treader\tdirectory\tstart\tacquired\tend")?;
+    writeln!(w, "#Y\ttid\tsequence\ttotal_bytes\tlen\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tcaller")?;
     writeln!(w, "#E\tissuer\thead\tprefix\tstop\treason\tstart\tend\tchecked\treviewed\tvalue32\tvalue64\tgpu_clock\tsystem_clock\tmapped\tquery\tother\twrite_end\tbacks\treadbacks\tkeep\thorizon\trr\twrites\tshared\toverlap\talias32")?;
     writeln!(w, "#W\tframe\tlist\ttid\tstart\tscan\tscanned\tselected\tmirrored\tsnapshot\tbatched\tend\tfirst\tchanges_lost\tended_lost\twatches\tjoined\tslots\tbefore\tcopies\trebuilt\trefresh\tplain\tfed\tuploaded\tmask_rejects\texact_checks")?;
     writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
@@ -458,6 +462,8 @@ impl Row {
         match self {
             Self::EarlyLimit(v) => line(w, 'E', &v),
             Self::HeapViews(v) => line(w, 'W', &v),
+            Self::Open(v) => line(w, 'O', &v),
+            Self::WriteBack(v) => line(w, 'Y', &v),
             Self::Timeline(v) => line(w, 'T', &v),
             Self::Sweep(v) => line(w, 'L', &v),
             Self::HeldPlan(v) => line(w, 'V', &v),
@@ -547,6 +553,8 @@ mod tests {
             Row::Timeline([FrameMark::Origin as u64, 51, 45, 28, 0, 100, 102, 110, 115]),
             Row::Sweep([7, 51, 104, 0, 110]),
             Row::EarlyLimit([5; 26]),
+            Row::Open([1; 15]),
+            Row::WriteBack([2; 13]),
             Row::HeldPlan([7; 7]),
             Row::HeldRejected([7; 18]),
             Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),
