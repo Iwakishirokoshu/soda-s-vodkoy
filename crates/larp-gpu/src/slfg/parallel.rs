@@ -469,6 +469,8 @@ pub(crate) fn after_present(
     present_ok: bool,
     completion: (ID3D12Fence, u64),
     call: std::time::Duration,
+    frame: u64,
+    reflex_frame: u64,
 ) {
     let report = diagnostics_enabled();
     if report {
@@ -488,6 +490,10 @@ pub(crate) fn after_present(
     } else {
         -1
     };
+    if crate::host::queue_probe::enabled() {
+        crate::host::queue_probe::fg(reflex_frame, code as i64, u64::from(state.status),
+            u64::from(state.num_frames_actually_presented), state.last_present_inputs_processing_completion_fence_value);
+    }
     if let Some(resources) = pending {
         let value = state.last_present_inputs_processing_completion_fence_value;
         let sdk = if present_ok && code == 0 && state.status == 0 && value != 0
@@ -500,6 +506,10 @@ pub(crate) fn after_present(
         } else {
             None
         };
+        if let Some((fence, value)) = sdk.as_ref() {
+            use crate::host::queue_probe;
+            queue_probe::watch(frame, reflex_frame, queue_probe::SDK, fence, *value);
+        }
         let (fence, value) = sdk.map_or_else(|| {
             if report {
                 FALLBACK_INPUT_FENCES.fetch_add(1, Relaxed);

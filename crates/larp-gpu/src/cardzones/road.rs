@@ -18,10 +18,24 @@ static OUT: OnceLock<SyncSender<Event>> = OnceLock::new();
 static LOST: AtomicU64 = AtomicU64::new(0);
 static UNAVAILABLE: AtomicU64 = AtomicU64::new(0);
 
+/// Endpoint capture leaves normal recording, phase tracking and early-submit
+/// decisions alone. Only helper lists and a sample of title boundaries are timed.
+pub(crate) fn endpoints() -> bool {
+    static ENDPOINTS: OnceLock<bool> = OnceLock::new();
+    *ENDPOINTS.get_or_init(|| {
+        std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("queues"))
+    })
+}
+
+#[inline]
+pub(crate) fn detailed_enabled() -> bool {
+    enabled() && !endpoints()
+}
+
 pub(super) fn requested() -> bool {
     static REQUEST: OnceLock<bool> = OnceLock::new();
     *REQUEST.get_or_init(|| {
-        std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("road"))
+        endpoints() || std::env::var("LARP_CARD_TIMES").is_ok_and(|v| v.trim().eq_ignore_ascii_case("road"))
     })
 }
 
@@ -54,6 +68,9 @@ pub(crate) fn init(mut path: std::ffi::OsString) {
         Ok(())
     };
     match start() {
+        Ok(()) if endpoints() => tracing::info!(
+            ?path, "GPU queue endpoints on, all layer lists and one in seven title frames"
+        ),
         Ok(()) => tracing::info!(
             ?path,
             "GPU road trace on, all phases, full foliage and cascade pipeline detail"

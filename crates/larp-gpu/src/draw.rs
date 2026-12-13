@@ -2005,14 +2005,14 @@ thread_local! {
 }
 
 fn note_draw(list: &HostList, indirect: bool) {
-    if crate::cardzones::road::enabled() {
+    if crate::cardzones::road::detailed_enabled() {
         crate::cardzones::road::command(list, false, indirect);
     }
     COMMAND_COUNTS.with(|counts| counts.draws.fetch_add(1, Ordering::Relaxed));
 }
 
 fn note_dispatch(list: &HostList, indirect: bool) {
-    if crate::cardzones::road::enabled() {
+    if crate::cardzones::road::detailed_enabled() {
         crate::cardzones::road::command(list, true, indirect);
     }
     COMMAND_COUNTS.with(|counts| counts.dispatches.fetch_add(1, Ordering::Relaxed));
@@ -4586,7 +4586,7 @@ impl State {
         if list.pass_state_left() {
             self.set_again(list);
         }
-        if crate::cardzones::road::enabled() {
+        if crate::cardzones::road::detailed_enabled() {
             crate::cardzones::road::bind(list, p, compute);
         } else if compute || crate::cardzones::draws_by_pipeline() {
             crate::cardzones::mark(list, p.pso.as_raw() as u64, || crate::cardzones::pipeline(p));

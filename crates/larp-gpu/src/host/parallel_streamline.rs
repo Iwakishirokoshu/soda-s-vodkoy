@@ -166,6 +166,16 @@ fn wait_queue(queue: &ID3D12CommandQueue, fence: &ID3D12Fence, value: u64, kind:
         if let Err(error) = unsafe { queue.Wait(fence, value) } {
             fail(format_args!("Parallel Streamline: queue wait failed ({error})"));
         }
+        if queue_probe::enabled() {
+            use crate::queues::{GRAPHICS, COMPUTE};
+            let (consumer, producer) = match kind {
+                WaitKind::BackBuffer => (GRAPHICS, queue_probe::PRESENT),
+                WaitKind::CaptureCompute => (GRAPHICS, COMPUTE),
+                WaitKind::PresentGraphics => (queue_probe::PRESENT, GRAPHICS),
+                WaitKind::PresentCompute => (queue_probe::PRESENT, COMPUTE),
+            };
+            queue_probe::wait(consumer, producer, value);
+        }
         if parallel::diagnostics_enabled() {
             QUEUE_WAITS[kind as usize].fetch_add(1, Ordering::Relaxed);
         }
@@ -609,6 +619,11 @@ impl Host {
                     completion = crate::long_frame::graphics(&self.fences[crate::queues::GRAPHICS], graphics);
                 }
                 handoff(self, graphics, compute);
+                if queue_probe::enabled() {
+                    use crate::queues::{GRAPHICS, COMPUTE};
+                    queue_probe::watch(frame, reflex_frame, GRAPHICS, &self.fences[GRAPHICS], graphics);
+                    queue_probe::watch(frame, reflex_frame, COMPUTE, &self.fences[COMPUTE], compute);
+                }
             }
             #[cfg(feature = "diagnostics")]
             crate::passrec::rows_sent(rows, flown);
@@ -628,14 +643,21 @@ impl Host {
                 }
                 crate::reflex::parallel_present_begin(reflex_frame);
                 drop(present_setup);
+                let probe = streamline && queue_probe::enabled();
+                let before = if probe { crate::queue::system_timestamp() } else { 0 };
                 let called = std::time::Instant::now();
                 let result = p.swap_chain.Present(0, present_flags());
                 let elapsed = called.elapsed();
-                let qpc_end = if diagnostics { crate::queue::system_timestamp() } else { 0 };
+                let qpc_end = if diagnostics || probe { crate::queue::system_timestamp() } else { 0 };
                 crate::reflex::parallel_present_end(reflex_frame);
                 presented(result);
                 if streamline {
-                    parallel::after_present(result.is_ok(), complete(index), elapsed);
+                    let completion = complete(index);
+                    if probe {
+                        queue_probe::present(frame, reflex_frame, index, before, qpc_end, result.is_ok());
+                        queue_probe::watch(frame, reflex_frame, queue_probe::PRESENT, &completion.0, completion.1);
+                    }
+                    parallel::after_present(result.is_ok(), completion, elapsed, frame, reflex_frame);
                 }
                 attempt.0 = result.is_ok() && streamline;
                 if flown != 0 {

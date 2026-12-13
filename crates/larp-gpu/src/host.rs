@@ -796,6 +796,7 @@ impl Spans {
 }
 
 mod copy_stream;
+pub(crate) mod queue_probe;
 mod scatter_pack;
 
 /// The copies `copies` in the order they were taken, as the copy
@@ -3505,6 +3506,7 @@ fn create() -> windows::core::Result<Host> {
             set_windows_identity(adapter.as_ref().and_then(|adapter| windows_pipeline_identity(adapter, pix)));
         }
         say_card(adapter.as_ref());
+        queue_probe::init(&device, &copy_queue, &copy_fence, &scatter_queue, &scatter_fence);
         tracing::info!("host device: D3D12 device made");
         Ok(Host {
             device,
@@ -10226,6 +10228,7 @@ impl Host {
                 if let Err(e) = unsafe { self.copy_queue.Wait(&self.fences[queue], value) } {
                     fail(format_args!("the copy queue could not wait for mapped object readers ({e})"));
                 }
+                queue_probe::wait(queue_probe::DMA, queue, value);
             },
         );
         self.copy_send_refs(number, &copies);
@@ -10470,6 +10473,7 @@ impl Host {
         // Order `scatter_queue` behind any earlier `copy_queue` work (reverse WAW)
         // without touching `queues[GRAPHICS]`.
         let covered_copy = self.scatter_behind_copies();
+        let probe = queue_probe::Stamp::start(queue_probe::SCATTER, list);
         // SAFETY: `list` is open on a fresh COMPUTE allocator; all buffers live until submission `number` finishes.
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
@@ -10509,6 +10513,7 @@ impl Host {
                 );
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
+                probe.end(list);
                 phase(Phase::ScatterExecute);
                 list.Close()?;
                 self.scatter_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
@@ -10517,6 +10522,7 @@ impl Host {
                 self.scatter_sent.store(scatter_val, Ordering::Release);
                 self.scatter_covers_copy.store(covered_copy, Ordering::Release);
                 phase(Phase::ScatterSent);
+                probe.sent(scatter_val, [copies.len() as u64, total_bytes, 0, 0, 0, 0, 0, 0], dst_raw as usize, batches.len());
                 exec_us = te0.elapsed().as_micros() as u64;
                 Ok(scatter_val)
             })
@@ -10569,12 +10575,13 @@ impl Host {
         if count == 0 {
             return;
         }
-        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES]| {
+        let mut emit_run = |list: &ID3D12GraphicsCommandList, k: usize, local: &mut [u64; 2 * COPY_CLASSES], probe: &queue_probe::Stamp| {
             runs.emit(k, info, opt, |i, len| {
                 let c = &copies[i];
                 // SAFETY: the list is open and the caller keeps both buffers alive.
                 // Emission joins only contiguous ranges in the same pair of buffers.
                 unsafe { list.CopyBufferRegion(c.to, c.at, c.from, c.offset, len) };
+                probe.resource(c, len);
                 local[2 * c.class as usize] += 1;
                 local[2 * c.class as usize + 1] += len;
             });
@@ -10602,14 +10609,20 @@ impl Host {
                 // enhanced barrier orders overlapping runs on a COPY queue.
                 let sent = unsafe {
                     crate::submitzones::host(|| -> windows::core::Result<()> {
+                        let probe = queue_probe::Stamp::start(queue_probe::DMA, &list);
                         for r_idx in 0..count {
                             if r_idx > 0 {
                                 list7.Barrier(&[group]);
                             }
-                            emit_run(&list, r_idx, &mut local);
+                            emit_run(&list, r_idx, &mut local, &probe);
                         }
+                        probe.end(&list);
                         list.Close()?;
                         self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                        // One signal covers every run since the previous signal.
+                        if queue_probe::enabled() {
+                            probe.sent(self.copy_sent.load(Ordering::Acquire) + 1, local, 0, 0);
+                        }
                         Ok(())
                     })
                 };
@@ -10638,9 +10651,14 @@ impl Host {
             // caller keeps them until this one has).
             let sent = unsafe {
                 crate::submitzones::host(|| -> windows::core::Result<()> {
-                    emit_run(&list, r_idx, &mut local);
+                    let probe = queue_probe::Stamp::start(queue_probe::DMA, &list);
+                    emit_run(&list, r_idx, &mut local, &probe);
+                    probe.end(&list);
                     list.Close()?;
                     self.copy_queue.ExecuteCommandLists(&[Some(list.cast()?)]);
+                    if queue_probe::enabled() {
+                        probe.sent(self.copy_sent.load(Ordering::Acquire) + 1, local, 0, 0);
+                    }
                     Ok(())
                 })
             };
@@ -10670,6 +10688,7 @@ impl Host {
                 fail(format_args!("the copy queue's fence could not be signalled ({e})"));
             }
             self.copy_sent.store(value, Ordering::Release);
+            queue_probe::signal(queue_probe::DMA, value);
             COPY_COUNTS[COPY_SIGNAL_COUNT].fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -10704,6 +10723,7 @@ impl Host {
             fail(format_args!("a host queue could not be told to wait for the copy queue ({e})"));
         }
         COPY_WAITS[1].fetch_add(1, Ordering::Relaxed);
+        queue_probe::wait(queue, queue_probe::DMA, value);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_COPY);
     }
 
@@ -10997,7 +11017,9 @@ impl Host {
                     step_ops.push(op_idx);
                 }
                 Op::Shows { handle, hosted } => {
-                    let _ = find(&mut seen, &mut seen_idx, hosted);
+                    if let Some(i) = find(&mut seen, &mut seen_idx, hosted) {
+                        queue_probe::show(&list, *handle, &seen[i].texture);
+                    }
                     shows.push((*handle, hosted.clone()));
                 }
             }
@@ -11021,6 +11043,7 @@ impl Host {
                         match (&steps[step_i], &ops[step_ops[step_i]]) {
                             (&MipsStep::Upload(into), Op::Upload { buffer, copies, .. }) => {
                                 for &(subresource, footprint) in copies {
+                                    queue_probe::mip(&list, true, buffer, &seen[into].texture, seen[into].hosted.desc(), footprint.Offset, subresource);
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -11036,6 +11059,7 @@ impl Host {
                             }
                             (&MipsStep::Copy { from: f, into }, Op::Copy { subresources, .. }) => {
                                 for &(source, destination) in subresources {
+                                    queue_probe::mip(&list, false, &seen[f].texture, &seen[into].texture, seen[into].hosted.desc(), u64::from(source), destination);
                                     let to = D3D12_TEXTURE_COPY_LOCATION {
                                         pResource: std::mem::transmute_copy(&seen[into].texture),
                                         Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
@@ -12563,6 +12587,7 @@ impl Host {
         }
         waited[queue] = value;
         crate::queues::waited(queue, why);
+        queue_probe::wait(queue, crate::queues::other(queue), value);
         crate::cardzones::behind(queue, crate::cardzones::WAIT_OTHER);
         // For the card's clock: the queue stands at this wait once what
         // was sent to it so far has run, until the other reaches `value`.
@@ -12685,6 +12710,7 @@ impl Host {
         self.with_queue(queue, |q| unsafe { q.Signal(&self.fences[queue], value) })?;
         self.signalled[queue].store(value, Ordering::Release);
         crate::submit_trace::detail::signal(queue, value);
+        queue_probe::signal(queue, value);
         Ok(value)
     }
 
@@ -12935,6 +12961,7 @@ impl Host {
             if let Err(e) = unsafe { self.copy_queue.Wait(&self.scatter_fence, value) } {
                 fail(format_args!("copy queue could not wait for heap scatter ({e})"));
             }
+            queue_probe::wait(queue_probe::DMA, queue_probe::SCATTER, value);
         }
     }
 
@@ -12951,6 +12978,10 @@ impl Host {
             if let Err(e) = self.with_queue(queue, |q| unsafe { q.Wait(&self.scatter_fence, value) }) {
                 fail(format_args!("host queue {queue} could not wait for heap scatter ({e})"));
             }
+            queue_probe::wait(queue, queue_probe::SCATTER, value);
+            if queue_probe::enabled() {
+                crate::cardzones::behind(queue, crate::cardzones::WAIT_SCATTER);
+            }
         }
         covered
     }
@@ -12966,6 +12997,7 @@ impl Host {
             if let Err(e) = unsafe { self.scatter_queue.Wait(&self.copy_fence, sent) } {
                 fail(format_args!("scatter compute queue could not wait for copy queue ({e})"));
             }
+            queue_probe::wait(queue_probe::SCATTER, queue_probe::DMA, sent);
         }
         sent
     }
@@ -12985,6 +13017,7 @@ impl Host {
         if let Err(e) = unsafe { self.copy_queue.Wait(&self.tiles_fence, value) } {
             fail(format_args!("the copy queue could not be told to wait for the tile mappings ({e})"));
         }
+        queue_probe::wait(queue_probe::DMA, queue_probe::TILES, value);
         crate::pieces::copies_waited();
     }
 

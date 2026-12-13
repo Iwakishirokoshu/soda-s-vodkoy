@@ -143,6 +143,11 @@ fn measuring() -> bool {
 pub fn scope_needed() -> bool { on() || crate::rr::horizon::enabled() }
 
 pub fn on() -> bool {
+    larp_tracy::ON || times() || road::detailed_enabled()
+}
+
+#[inline]
+fn collecting() -> bool {
     larp_tracy::ON || measuring()
 }
 
@@ -155,7 +160,7 @@ pub(crate) fn draws_by_pipeline() -> bool {
 /// Marks a list keeps: one timestamp each and one at the close. By
 /// pipeline a list marks far more often than for the profiler's zones.
 fn limit() -> usize {
-    if measuring() { 4095 } else { 255 }
+    if road::enabled() && road::endpoints() { 16 } else if measuring() { 4095 } else { 255 }
 }
 
 /// Marks not taken since the last report because their list was full.
@@ -259,7 +264,7 @@ impl OnList {
 
     /// For a list taken into use again.
     pub(crate) fn reset(&self) {
-        if !on() {
+        if !collecting() {
             return;
         }
         self.key.store(0, Ordering::Relaxed);
@@ -334,6 +339,12 @@ pub(crate) fn mark(list: &HostList, what: u64, name: impl FnOnce() -> Cow<'stati
 /// [`mark`] for work of the layer's own, by its name.
 #[inline(always)]
 pub(crate) fn own(list: &HostList, name: &'static str) {
+    if road::enabled() && road::endpoints() {
+        if name == START && crate::frame::current() % 7 == 0 {
+            marked(&list.list, &list.zones, key(name), None, Cow::Borrowed(name));
+        }
+        return;
+    }
     mark(list, name.as_ptr() as u64, || Cow::Borrowed(name));
 }
 
@@ -379,7 +390,7 @@ fn marked(
 /// At the close of `list`, behind everything recorded into it: the last
 /// timestamp, and all of them into the list's buffer.
 pub(crate) fn close(list: &HostList) {
-    if !on() {
+    if !collecting() {
         return;
     }
     close_on(&list.list, &list.zones);
@@ -399,7 +410,7 @@ fn close_on(list: &ID3D12GraphicsCommandList, zones: &OnList) {
     // read-back first, into the buffer's second half, and a timestamp
     // behind it. The read-back that counts then takes that timestamp too.
     let every = if times() { PROBE_EVERY } else { 32 };
-    let probed = measuring() && PROBES.fetch_add(1, Ordering::Relaxed) % every == 0;
+    let probed = measuring() && !road::endpoints() && PROBES.fetch_add(1, Ordering::Relaxed) % every == 0;
     // SAFETY: an open list, its own heap and read-back buffer.
     unsafe {
         list.EndQuery(&stamps.heap, D3D12_QUERY_TYPE_TIMESTAMP, count);
@@ -468,7 +479,7 @@ static SPARE: Mutex<Vec<Layer>> = Mutex::new(Vec::new());
 /// goes to the graphics queue at once, ahead of the submission's lists;
 /// else it runs among them. [`layer_close`] takes its last.
 pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'static str) {
-    if !on() || !(measuring() || larp_tracy::connected()) {
+    if !collecting() || !(measuring() || larp_tracy::connected()) {
         return;
     }
     let spare = SPARE.lock().unwrap_or_else(|e| e.into_inner()).pop();
@@ -495,7 +506,7 @@ pub(crate) fn layer(list: &ID3D12GraphicsCommandList, ahead: bool, name: &'stati
 /// Before `list`, a list of the layer's own that [`layer`] began, is
 /// closed: [`close`] for it.
 pub(crate) fn layer_close(list: &ID3D12GraphicsCommandList) {
-    if !on() {
+    if !collecting() {
         return;
     }
     let at = list.as_raw() as usize;
@@ -613,6 +624,7 @@ impl OwnerLanded {
 /// A wait a host queue was told to make before it runs what is sent to it
 /// from then on ([`behind`]): for the copy queue's fence.
 pub(crate) const WAIT_COPY: u8 = 1;
+pub(crate) const WAIT_SCATTER: u8 = 8;
 /// For the other host queue's fence.
 pub(crate) const WAIT_OTHER: u8 = 2;
 /// The compute queue's, for the relay's fetch of card copies.
@@ -636,6 +648,7 @@ fn behind_name(behind: u8) -> &'static str {
     match behind {
         0 => "no wait put on the queue",
         WAIT_COPY => "behind a wait for the copy queue",
+        WAIT_SCATTER => "behind a wait for the scatter queue",
         WAIT_OTHER => "behind a wait for the other queue",
         WAIT_FETCH => "behind a wait for the relay's fetch",
         _ => "behind waits of several kinds",
@@ -708,7 +721,7 @@ pub(crate) fn sent_at() -> Sending {
 /// the layer's own that run before its title list of place `run` (in the
 /// order they run) are recorded: those not placed yet are placed there.
 pub(crate) fn layers_before(run: usize, queue: usize) {
-    if !on() {
+    if !collecting() {
         return;
     }
     LAYERS.with(|layers| {
@@ -721,7 +734,7 @@ pub(crate) fn layers_before(run: usize, queue: usize) {
 /// Places `list` (recorded with `ahead = false`) onto the front of the
 /// submission's batch, ahead of title list 0 and its sync/prelude lists.
 pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
-    if !on() {
+    if !collecting() {
         return;
     }
     let at = list.as_raw() as usize;
@@ -735,7 +748,7 @@ pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
 /// Upgrades any currently prepended layers to an immediate ahead-of-submission
 /// batch (used when coalesced sends must flush ahead of `card_before`).
 pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
-    if !on() {
+    if !collecting() {
         return;
     }
     let sent = if measuring() { Sending::now(host, queue) } else { Sending::default() };
@@ -752,7 +765,7 @@ pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {
 /// (the sends ahead first). For its flight, which lands them
 /// ([`layers_landed`]).
 pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
-    if !on() {
+    if !collecting() {
         return Vec::new();
     }
     layers_before(runs, queue);
@@ -765,7 +778,7 @@ pub(crate) fn layers_sent(runs: usize, queue: usize) -> Vec<Layer> {
 /// lists of the layer's own it recorded are not read, as its title lists
 /// are not.
 pub(crate) fn layers_unread() {
-    if !on() {
+    if !collecting() {
         return;
     }
     SENT.take();
@@ -828,7 +841,7 @@ fn row(queue: usize) -> Option<&'static larp_tracy::CardRow> {
 /// ran them: the list's zones, to the profiler. `sent`: how the list's
 /// submission was sent ([`sent_at`]).
 pub(crate) fn landed(queue: usize, list: &HostList, sent: Sending, run: usize) {
-    if !on() {
+    if !collecting() {
         return;
     }
     landed_on(queue, &list.zones, sent, road::List::Title { list, run });
