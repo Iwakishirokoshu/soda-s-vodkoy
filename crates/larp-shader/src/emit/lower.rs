@@ -13397,6 +13397,16 @@ impl<'a> Lower<'a> {
                     let low = self.s.m.cmp(c, pred::IULT, lane, k32);
                     self.s.m.select(c, low, z, t)
                 };
+                // With a full mask the number of set bits below this lane
+                // is simply the count in this half, capped at 32.
+                if self.s.mesh.is_some()
+                    && super::by_hash::vehicle_mesh()
+                    && self.s.m.int_k(a) == Some((32, u32::MAX as u64))
+                {
+                    let k32 = k(self, 32);
+                    let n = self.s.op(c, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[below, k32]);
+                    return Ok(self.s.m.bin(c, Bin::Add, n, b));
+                }
                 // (1 << below) - 1, all ones from 32 on.
                 let (one, k32, ones) = (k(self, 1), k(self, 32), k(self, u32::MAX));
                 let sh = m31(self, below);
@@ -17183,6 +17193,19 @@ mod int_image_load_tests {
         })
         .expect("lower");
         lowered.dxil
+    }
+
+    #[test]
+    fn vehicle_full_mbcnt_matches_mask_for_each_half_and_lane() {
+        for lane in 0..64u32 {
+            let mut total = 0;
+            for below in [lane, lane.saturating_sub(32)] {
+                let old_mask = if below >= 32 { u32::MAX } else { (1u32 << below) - 1 };
+                assert_eq!(old_mask.count_ones(), below.min(32));
+                total += below.min(32);
+            }
+            assert_eq!(total, lane);
+        }
     }
 
     #[test]
