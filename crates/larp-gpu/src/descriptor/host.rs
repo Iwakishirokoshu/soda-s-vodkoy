@@ -2058,6 +2058,52 @@ impl HostHeap {
         Some(view)
     }
 
+    /// An inline placed SRV names an address and a shape. Its record can
+    /// stay identical across a change of the underlying buffer. Only repair
+    /// a structured SRV still showing the old copy, using the exact new
+    /// copy picked for refresh. Err means a reader may still be using the
+    /// descriptor. Retain the old allocation and retry on a later pass.
+    #[cold]
+    pub(crate) fn rebind_placed_srv(
+        &self, index: u32, handle: u64, view: &View, old: &crate::shadow::Shadow, new: &crate::shadow::Shadow,
+    ) -> Result<(), crate::host::DescriptorBusy> {
+        let View::Placed(false, resource, words) = view else { return Ok(()) };
+        if resource[0] != 1 || words[1] != 1 || words[0] != 0 || words[7] == 0 {
+            return Ok(());
+        }
+        let base = u64::from(words[10]) | u64::from(words[11]) << 32;
+        let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+        let Some(offset) = new.offset_in(base) else { return Ok(()) };
+        let desc = srv_desc(words[..10].try_into().unwrap());
+        // SAFETY: this is a buffer SRV. Restrict the repair to the raw
+        // representation, where the binding is the copy itself, never a
+        // typed alias on a different element grid.
+        let b = unsafe { desc.Anonymous.Buffer };
+        if raw_window(offset, b.FirstElement, b.NumElements, b.StructureByteStride).is_none() {
+            return Ok(());
+        }
+        self.apart(index, || {
+            // A newer title write or a remake of the slot wins.
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag != VIEW_TAG || self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != key
+                || view_at(i, generation).as_ref() != Some(view)
+                || self.shows(index, &old.buffer) != Some(true)
+            {
+                return Ok(());
+            }
+            let rebound = crate::host::try_publish_descriptor(|| {
+                let (_, shift) = buffer_srv_on(new, base, width, desc, self.cpu(index))?;
+                self.set_shift(index, shift);
+                Some(())
+            })?;
+            if rebound.is_some() {
+                self.keep_shown(index, &new.buffer);
+            }
+            Ok(())
+        })
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).

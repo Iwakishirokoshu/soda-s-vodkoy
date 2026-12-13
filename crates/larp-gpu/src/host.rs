@@ -420,6 +420,23 @@ fn try_enter_idle_retire_gate() -> Option<IdleRetireGateGuard> {
     }
 }
 
+/// A shader-visible descriptor may be changed between submissions, never
+/// under an executing reader. Exclude both live and registering submissions
+/// just for the write. A busy submitter wins, the heap pass will try again.
+pub(crate) fn try_publish_descriptor<T>(publish: impl FnOnce() -> T) -> Result<T, DescriptorBusy> {
+    let _gate = try_enter_idle_retire_gate().ok_or(DescriptorBusy)?;
+    Ok(publish())
+}
+
+#[derive(Debug)]
+pub(crate) struct DescriptorBusy;
+
+#[cfg(test)]
+pub(crate) fn registering_for_test<T>(f: impl FnOnce() -> T) -> T {
+    let _registration = enter_submit_guard();
+    f()
+}
+
 struct SubmitWindow {
     active: Vec<u64>,
     retired_contiguous: u64,
@@ -19380,6 +19397,18 @@ mod execute_own_retirement_tests {
             std::thread::yield_now();
         }
         true
+    }
+
+    #[test]
+    fn descriptor_publish_excludes_registration_and_unfinished_submissions() {
+        let _state = StateGuard::enter(10, 10);
+        let submission = enter_submit_guard();
+        assert!(try_publish_descriptor(|| panic!("submitter registering")).is_err());
+        let number = submission.advance_started();
+        assert!(try_publish_descriptor(|| panic!("reader in flight")).is_err());
+        FINISHED.store(number, Ordering::SeqCst);
+        try_publish_descriptor(|| assert_eq!(retire_gate_depth(), 1)).unwrap();
+        assert_eq!(retire_gate_depth(), 0);
     }
 
     #[test]

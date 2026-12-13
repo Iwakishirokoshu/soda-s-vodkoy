@@ -2219,6 +2219,9 @@ struct Picks {
     #[cfg(feature = "diagnostics")]
     cursor: u32,
     slots: crate::host::FastMap<u32, Picked>,
+    /// Slots whose descriptor still names the previous copy while a
+    /// submission may read it. Keep the old allocation alive until retry.
+    rebind: crate::host::FastMap<u32, std::sync::Arc<crate::shadow::Shadow>>,
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
@@ -5360,6 +5363,11 @@ impl State {
         let mut slots = host.buffer_changes();
         let (all, mut why) =
             picks.select_slots(&mut slots, changes, entries, || host.buffer_slots(), &mut trace);
+        // A hint only. The publication gate checks again under the slot
+        // lock. Registry changes and explicit writes still select the slot.
+        if !picks.rebind.is_empty() && crate::host::started() <= crate::host::finished() {
+            slots.extend(picks.rebind.keys().copied());
+        }
         slots.sort_unstable();
         slots.dedup();
         if all {
@@ -5455,10 +5463,26 @@ impl State {
             // five maps for nothing. About a third of the slots a pass looks
             // at in a city drive (1,640 a pass, 520 of them the same).
             // Nothing the look reads is in `picks`, so it may come first.
-            if let Some(now) = &now
-                && picks.slots.get(&index).is_some_and(|was| was.same(now))
-            {
-                continue;
+            let pending = if picks.rebind.is_empty() { None } else { picks.rebind.remove(&index) };
+            if let (Some(now), Some(was)) = (&now, picks.slots.get(&index)) {
+                let same = was.same(now);
+                // Only a changed backing at the same address (or a deferred
+                // retry) can require a rebind without a title record write.
+                if (!same || pending.is_some())
+                    && let (Some((old, start, end)), Some((new, from, to))) = (&was.copy, &now.copy)
+                    && (start, end) == (from, to)
+                    && let (Some(view @ View::Placed(false, ..)), Some(handle)) = (&view, handle)
+                {
+                    let old = pending.as_ref().unwrap_or(old);
+                    if !std::sync::Arc::ptr_eq(old, new)
+                        && host.rebind_placed_srv(index, handle, view, old, new).is_err()
+                    {
+                        picks.rebind.insert(index, old.clone());
+                    }
+                }
+                if same {
+                    continue;
+                }
             }
             let _before = picks.take(index);
             #[cfg(feature = "diagnostics")]

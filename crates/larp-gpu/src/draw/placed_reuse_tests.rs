@@ -146,7 +146,7 @@ fn placed_srv_reuse_at_same_address() {
     let b = Buffer::new(base, LEN);
     let (second, full, holds_a) = pass("same address, new allocation", Some(&first));
     assert!(!second.window() && !Arc::ptr_eq(&second, &first));
-    assert_eq!(holds_a, Some(!full));
+    assert!(full && holds_a == Some(false));
     write();
     let (rewritten, shows, old) = pass("explicit same-key write", Some(&first));
     assert!(shows && Arc::ptr_eq(&rewritten, &second) && old == Some(false));
@@ -157,18 +157,55 @@ fn placed_srv_reuse_at_same_address() {
     let (loose, partial, holds_b) = pass("partial overlap", Some(&second));
     assert!(loose.window());
     assert_eq!(loose.span(), (guest.0 as u64, WINDOW as u64));
-    assert_eq!(holds_b, Some(!partial));
+    assert!(partial && holds_b == Some(false));
     h.remake(SLOT, handle, descriptor::host::By::Draw);
     let (forced, shows, old) = pass("forced remake", Some(&second));
     assert!(shows && Arc::ptr_eq(&forced, &loose) && old == Some(false));
 
     drop(crossing);
-    let _c = Buffer::new(base, LEN);
+    let c = Buffer::new(base, LEN);
     let (third, restored, holds_window) = pass("full coverage restored", Some(&loose));
     assert!(!third.window() && !Arc::ptr_eq(&third, &second));
-    assert_eq!(holds_window, Some(!restored));
+    assert!(restored && holds_window == Some(false));
     write();
     assert!(pass("final explicit write", Some(&loose)).1);
-    // Characterize the unfixed path separately from both positive controls.
-    assert_eq!((full, partial, restored), (false, false, false));
+    // Active registration is enough to prevent publication. Re-evaluate the
+    // pending slot on the next pass even without a new registry change.
+    drop(c);
+    let next = Buffer::new(base, LEN);
+    let fourth = crate::host::registering_for_test(|| {
+        let (copy, shown, prev) = pass("registration active", Some(&third));
+        assert!(!shown && prev == Some(true));
+        let (again, shown, prev) = pass("registration still active", Some(&third));
+        assert!(!shown && prev == Some(true) && Arc::ptr_eq(&copy, &again));
+        copy
+    });
+    let (retried, shown, prev) = pass("retry after registration", Some(&third));
+    assert!(shown && prev == Some(false) && Arc::ptr_eq(&fourth, &retried));
+
+    // Replacing a pending target must never publish an intermediate copy.
+    drop(next);
+    let interim = Buffer::new(base, LEN);
+    let (skipped, shown, prev) =
+        crate::host::registering_for_test(|| pass("old target", Some(&fourth)));
+    assert!(!shown && prev == Some(true));
+    drop(interim);
+    let _last = Buffer::new(base, LEN);
+    let (latest, shown, prev) = pass("newest target", Some(&fourth));
+    assert!(shown && prev == Some(false) && !Arc::ptr_eq(&latest, &skipped));
+    assert_eq!(h.shows(SLOT, &skipped.buffer), Some(false));
+
+    // A competing record write can name the very same host resource.
+    // Checking only the resource pointer would clobber the newer SRV.
+    let previous_view = descriptor::view(handle).unwrap();
+    let mut other = desc;
+    other[6] = 65;
+    other[7] = 648;
+    descriptor::create_placed_srv(std::ptr::null(), &resource, &other, handle);
+    h.mirror(SLOT, handle, true).unwrap();
+    assert_ne!(key(), original);
+    assert_eq!(h.shows(SLOT, &latest.buffer), Some(true));
+    h.rebind_placed_srv(SLOT, handle, &previous_view, &latest, &skipped)
+        .unwrap();
+    assert_eq!(h.shows(SLOT, &latest.buffer), Some(true));
 }
