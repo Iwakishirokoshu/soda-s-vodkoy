@@ -27,6 +27,8 @@ use crate::list::DriverCall;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+#[cfg(test)]
+mod placed_reuse_tests;
 mod watch;
 
 /// A root argument as the title set it.
