@@ -148,13 +148,6 @@ impl Plan {
     }
 }
 
-#[cfg(not(feature = "diagnostics"))]
-pub(crate) fn after_heap_pass() {
-    if super::batch_staging() {
-        request();
-    }
-}
-
 /// Never wait for the slot or a writer. Copy only metadata, without touching scratch.
 pub(crate) fn request() {
     if !enabled() || !super::queued() || !ahead::running() {
