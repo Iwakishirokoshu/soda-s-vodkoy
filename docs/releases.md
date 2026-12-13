@@ -61,6 +61,8 @@ When switching from another fork, install FULL separately and configure the game
 
 ## Defaults
 
-The package uses a 60 FPS cap and the standard streaming budget. It enables direct uploads and command preparation optimizations on supported hardware. Change the frame cap or budget in `options.ini`. Put individual overrides in `user.env` as `NAME=value`, one per line. The launcher applies them after its defaults.
+The package uses a 60 FPS cap and the standard streaming budget. Change the frame cap or budget in `options.ini`. Put individual overrides in `user.env` as `NAME=value`, one per line.
+
+In v1.1.2 the Windows scripts set the performance defaults. Later builds [embed them in the executable](../README.md#performance-defaults) so direct launches and Proton can use them too. On Windows, update the startup scripts and executable together to preserve shell overrides.
 
 See [DLSS and frame generation](../README.md#dlss-ray-reconstruction-and-frame-generation) for presentation options and [the road benchmark](../README.md#road-benchmark) for the exact settings used in the test.

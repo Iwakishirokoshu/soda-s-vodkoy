@@ -24,6 +24,14 @@ On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** 
 
 The executable stays named `larp.exe` for compatibility with launchers and driver profiles. Keep `bin`, `data` and `cache` together. Back up `data` before migrating saves. See the [release guide](docs/releases.md) for updates and verification.
 
+## Performance defaults
+
+Builds after v1.1.2 embed the [soda performance profile](apps/larp/soda-defaults.env) in `larp.exe`. Running the executable directly or through Proton applies the same defaults as the Windows startup scripts. Each setting takes effect only where the hardware and driver support it. The published v1.1.2 package still sets these values in `bin\launch.ps1`.
+
+An existing environment value wins, including `0`. For example, to disable direct object uploads, put `LARP_OBJECT_DIRECT=0` in `Larp\user.env` on Windows or in `~/.config/larp/linux.env` with the LarpCity Linux scripts. Remove the override to restore the default. Changing shader settings can cause a cache rebuild.
+
+Run `larp.exe config` to check the profile for the current environment. For a scripted launch, check the `launch` line in `play.log` after the script has applied your overrides. The profile leaves resolution, upscaling, FG, RR and streaming budgets to the runtime and your settings.
+
 ## How soda differs from LarpCity
 
 These changes are relative to the upstream base at `1414bcaf`. soda combines its own changes with selected upstream pull requests and work from other forks. The performance comparison below uses the published LarpCity v1.3.1 build.

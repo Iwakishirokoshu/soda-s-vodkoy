@@ -164,8 +164,7 @@ enum Command {
         #[arg(last = true)]
         title_args: Vec<String>,
     },
-    /// Show the paths the environment gives (`LARP_GAME_DIR`,
-    /// `LARP_CACHE_DIR`, `LARP_DATA_DIR`) and check them.
+    /// Check game, cache and data paths and show the effective soda performance settings.
     Config,
     /// Bundle the latest logs and settings into a ZIP. Review it for personal information before sharing.
     ZipLogs,
@@ -218,7 +217,21 @@ fn parse_budget_mb(value: &str) -> Result<u64, String> {
     }
 }
 
+/// Compiled into larp.exe so direct, PowerShell and Proton launches share one profile.
+fn soda_defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
+    include_str!("../soda-defaults.env")
+        .lines()
+        .map(|line| line.split_once('=').expect("invalid embedded soda setting"))
+}
+
 fn main() -> Result<()> {
+    // Install once before any cached feature checks or shader and pipeline keys.
+    for (name, value) in soda_defaults() {
+        if std::env::var_os(name).is_none() {
+            // SAFETY: single-threaded startup, before logging or any workers start.
+            unsafe { std::env::set_var(name, value) };
+        }
+    }
     agility::choose();
     larp_core::logging::init();
     larp_tracy::thread_name("larp-main");
@@ -489,6 +502,11 @@ fn show_config() -> Result<()> {
     println!("game_dir    : {game}");
     println!("cache_dir   : {}", cfg.cache_dir.display());
     println!("data_dir    : {}", cfg.data_dir.display());
+    for (name, _) in soda_defaults() {
+        if let Some(value) = std::env::var_os(name) {
+            println!("{name}={}", value.to_string_lossy());
+        }
+    }
     let title_paths = cfg
         .game_dir
         .as_deref()

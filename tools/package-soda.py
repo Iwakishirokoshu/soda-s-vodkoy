@@ -22,12 +22,6 @@ bin/fsr/amd_fidelityfx_framegeneration_dx12.dll bin/fsr/amd_fidelityfx_loader_dx
 bin/fsr/amd_fidelityfx_upscaler_dx12.dll
 bin/msvcp140.dll bin/vcruntime140.dll bin/vcruntime140_1.dll
 """.split()
-SWITCHES = """
-DEFER_LISTS DEFER_BATCH_COMPLETION_WAIT COALESCE_SENDS EARLY_SUBMIT HELD_SPLIT
-HEAP_DIRECT OBJECT_DIRECT OBJECT_DIRECT_POOL BATCH_STAGING HEAP_PLAN_AHEAD
-HEAP_QUEUE_INSTANCES RT_FAST_BUILD_TLAS RT_FAST_BUILD_DYNAMIC_BLAS
-HOST_FLOAT FP16_FULL W32_BARRIER_OPT IEEE_MUL
-""".split()
 
 
 def digest(data):
@@ -39,15 +33,23 @@ def git(*args):
 
 
 def launcher(original):
-    marker = b"$logs = Join-Path $here 'logs'"
-    if original.count(marker) != 1:
-        raise ValueError("Unexpected launch script")
-    defaults = "".join(f"$env:LARP_{key} = '1'\r\n" for key in SWITCHES)
-    defaults += "$env:LARP_PIPELINE_WAIT_MS = '8'\r\n"
+    # Keep shell overrides only for the settings embedded in larp.exe. The
+    # upstream script still isolates path, diagnostics and graphics options.
+    profile = Path("apps/larp/soda-defaults.env").read_text(encoding="ascii").splitlines()
+    if not profile or not all(re.fullmatch(r"LARP_[A-Z0-9_]+=[0-9]+", line) for line in profile):
+        raise ValueError("Invalid soda performance profile")
+    keys = " ".join(line.split("=")[0] for line in profile)
+    cleanup = b"Get-ChildItem env:LARP_* | ForEach-Object"
+    if original.count(cleanup) != 1:
+        raise ValueError("Unexpected environment cleanup in launcher")
+    inherit = (f"$sodaKeys = '{keys}' -split ' '\r\n"
+               "Get-ChildItem env:LARP_* | Where-Object { $_.Name -notin $sodaKeys } | ForEach-Object")
     start = b"$p = Start-Process -FilePath (Join-Path $bin 'larp.exe')"
     if original.count(start) != 1:
         raise ValueError("Unexpected launch entry point")
-    return (original.replace(marker, defaults.encode() + marker)
+    return (original.replace(cleanup, inherit.encode("ascii"))
+            .replace(b"# Only these switches: none taken over from the shell this is started in.",
+                     b"# Preserve overrides for the built-in soda performance profile.")
             .replace(start, b"& (Join-Path $bin 'install-nvidia.ps1')\r\n" + start)
             .replace(b"Set-Location $here", b"Set-Location -LiteralPath $here")
             .replace(b"LarpCity build line", b"soda build line")
