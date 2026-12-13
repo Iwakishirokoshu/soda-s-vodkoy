@@ -755,32 +755,39 @@ impl Memo {
         self.find_inner::<false>(address, len, asker)
     }
 
+    /// The fed heap has one permanent copy. Borrow it until a caller
+    /// actually needs to keep an owning reference.
+    #[inline]
+    #[track_caller]
+    fn fed(address: u64, len: u64, asker: Asker) -> Option<&'static std::sync::Arc<crate::shadow::Shadow>> {
+        let fed = crate::heapfeed::copy_holding(address, len)?;
+        #[cfg(not(feature = "diagnostics"))]
+        let _ = asker;
+        #[cfg(feature = "diagnostics")]
+        {
+            use crate::descriptor::host::drawstat;
+            drawstat::add(drawstat::RESOLVED_FED, 1);
+            let stamp = crate::descriptor::stage::seq();
+            let fresh = crate::shadow::find(address, len);
+            resolved_check::compare(
+                asker.words(),
+                "the fed heap",
+                address,
+                len,
+                stamp,
+                None,
+                Some((fed, address, len)),
+                fresh.as_ref().map(|f| (f, address, len)),
+            );
+        }
+        Some(fed)
+    }
+
     #[track_caller]
     fn find_inner<const ARGUMENTS: bool>(&mut self, address: u64, len: u64, asker: Asker) -> Option<std::sync::Arc<crate::shadow::Shadow>> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
-        #[cfg(not(feature = "diagnostics"))]
-        let _ = asker;
-        // Bytes of the fed heap: its one copy, which every title buffer in
-        // the heap answers with and no change replaces
-        // (`crate::descriptor::host::fed_bytes`): no lookup, nothing kept.
-        if let Some(fed) = crate::heapfeed::copy_holding(address, len) {
-            #[cfg(feature = "diagnostics")]
-            {
-                drawstat::add(drawstat::RESOLVED_FED, 1);
-                let stamp = crate::descriptor::stage::seq();
-                let fresh = crate::shadow::find(address, len);
-                resolved_check::compare(
-                    asker.words(),
-                    "the fed heap",
-                    address,
-                    len,
-                    stamp,
-                    None,
-                    Some((fed, address, len)),
-                    fresh.as_ref().map(|f| (f, address, len)),
-                );
-            }
+        if let Some(fed) = Self::fed(address, len, asker) {
             return Some(fed.clone());
         }
         // Before the find: a change it does not see moves the count after.
@@ -1853,15 +1860,16 @@ fn table_constants(
     // closed (announced before, and the list's submission goes behind their
     // copies). The ask for its refresh moves no bytes: the submission reads
     // it as the list's read of that memory.
-    if crate::heapfeed::holds(address, u64::from(size))
-        && let Some(shadow) = memo.find(address, u64::from(size), Asker::Constants)
+    if let Some(shadow) = Memo::fed(address, u64::from(size), Asker::Constants)
         && shadow.fed()
     {
         if let Some(units) = host.heap_view(address, size) {
             shadow.refresh(list, address, u64::from(size), Ask::sized(Who::TableCbv, u64::from(size)));
-            crate::host::CONSTANTS_IN_PLACE.fetch_add(1, Ordering::Relaxed);
             #[cfg(feature = "diagnostics")]
-            drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            {
+                crate::host::note_constant_in_place();
+                drawstat::add(drawstat::CONSTANTS_OFF_256, u64::from(!address.is_multiple_of(256)));
+            }
             return Some(Constants::InHeap(units));
         }
         // No heap view: on 256 bytes with the view's room, bound in the card
@@ -1952,6 +1960,46 @@ fn table_constants(
     #[cfg(feature = "diagnostics")]
     drawstat::add(drawstat::CONSTANTS_FILLED, 1);
     Some(Constants::At(buffer.to_owned(), offset, false))
+}
+
+#[cfg(all(test, not(feature = "diagnostics")))]
+#[test]
+#[ignore = "requires D3D12 and installs the process-wide fed heap, run alone"]
+fn fed_constants_borrow_the_copy_and_hold_it_once_per_list() {
+    use crate::descriptor::host::HostHeap;
+    use crate::host::pix_test_support::mock_host_list;
+    use std::sync::Arc;
+
+    const SIZE: usize = 1 << 16;
+    static BYTES: [u8; SIZE * 2] = [0; SIZE * 2];
+    let start = (BYTES.as_ptr() as usize).next_multiple_of(SIZE);
+    let copy = crate::shadow::Shadow::heap_copy_for_test(start, true);
+    let start = start as u64;
+    assert!(Memo::fed(start, 16, Asker::Constants).is_none());
+    assert!(crate::heapfeed::fill(&copy));
+    let heap = HostHeap::new(false, 64).expect("view heap");
+    let no_view = HostHeap::new(true, 1).expect("heap without a raw view");
+    let mut memo = Memo::default();
+    let before = Arc::strong_count(&copy);
+    let end = start + SIZE as u64;
+    assert!(Memo::fed(end - 16, 17, Asker::Constants).is_none());
+    let borrowed = Memo::fed(end - 16, 16, Asker::Constants).unwrap();
+    assert!(Arc::ptr_eq(borrowed, &copy));
+    assert_eq!(Arc::strong_count(&copy), before);
+    for _ in 0..2 {
+        let (list, log) = mock_host_list();
+        for offset in [16, 16, SIZE as u64 - 16] {
+            let at = table_constants(&list, &heap, &mut memo, start + offset, 16);
+            assert!(matches!(at, Some(Constants::InHeap(n)) if u64::from(n) * 16 == offset));
+            assert_eq!(Arc::strong_count(&copy), before + 1);
+        }
+        let at = table_constants(&list, &no_view, &mut memo, start + 256, 16);
+        assert!(matches!(at, Some(Constants::At(_, 256, true))));
+        assert_eq!(memo.filled, 0);
+        drop(list);
+        assert_eq!(Arc::strong_count(&copy), before);
+        log.assert_no_failures();
+    }
 }
 
 /// Diagnostics: the hash of the program of `pipeline` translated as `t`.
