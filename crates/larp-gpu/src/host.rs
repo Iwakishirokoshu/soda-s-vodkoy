@@ -18255,6 +18255,8 @@ impl Meter {
         crate::overlay::perf::second(busy, copy_mb);
         crate::hostmem::second();
         crate::heapfeed::line(frames);
+        #[cfg(not(feature = "diagnostics"))]
+        crate::rt::index_line();
         crate::shadow::object_direct_line(frames);
         copy_line(frames);
         presents_ahead_line();
