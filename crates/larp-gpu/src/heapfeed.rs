@@ -342,6 +342,8 @@ struct CoalescedBlock {
     first: usize,
     count: usize,
     has_overlap: bool,
+    // Set only by the background planner, in existing padding.
+    upload_end: u32,
 }
 
 /// Returns whether `[from, to)` intersects any sorted, disjoint range in `skip`.
@@ -422,7 +424,7 @@ fn coalesce_spans_into(
             false
         };
         if !merged {
-            out.push(CoalescedBlock { start: w.at, end: w_end, first: idx, count: 1, has_overlap: false });
+            out.push(CoalescedBlock { start: w.at, end: w_end, first: idx, count: 1, has_overlap: false, upload_end: 0 });
         }
     }
     // Split any oversized overlap chain into strictly disjoint `<= max_span`
@@ -444,6 +446,7 @@ fn coalesce_spans_into(
                         first: b.first,
                         count: b.count,
                         has_overlap: b.has_overlap,
+                        upload_end: 0,
                     });
                     cur = next;
                 }
@@ -1029,23 +1032,25 @@ impl Feed {
     /// Flushes `pending_small` into `self.queued` as coalesced sequential
     /// upload-staging writes. Returns `Err(want)` if upload staging needs a new
     /// buffer; remaining blocks stay in `pending_small` to resume on retry.
-    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<(), Want> {
+    /// On success, returns the length of the prepared, independent suffix
+    /// within this flush. Only a drain under the same FEED lock can use it.
+    fn flush_pending(&mut self, made: &mut Option<Made>) -> Result<usize, Want> {
         if self.pending_small.is_empty() {
-            return Ok(());
+            return Ok(0);
         }
         let Some(heap) = &self.heap else {
             self.plan_id = 0;
             self.pending_small.clear();
             self.reset_pending_bounds();
             self.scratch.clear();
-            return Ok(());
+            return Ok(0);
         };
         let heap_start = heap.start;
         let max_gap = if self.may_fill() { COALESCE_GAP } else { 0 };
         self.flush_snapshots(made, heap_start, max_gap, batch_staging())
     }
 
-    fn flush_snapshots(&mut self, made: &mut Option<Made>, heap_start: usize, max_gap: u64, batch: bool) -> Result<(), Want> {
+    fn flush_snapshots(&mut self, made: &mut Option<Made>, heap_start: usize, max_gap: u64, batch: bool) -> Result<usize, Want> {
         let flush_start = crate::submit_trace::stamp();
         let planned = planning::take(self, heap_start, max_gap);
         let mut writes = std::mem::take(&mut self.pending_small);
@@ -1061,6 +1066,8 @@ impl Feed {
                 &mut blocks,
             );
         }
+        let layout_bytes = if planned && batch { blocks.last().map_or(0, |b| b.upload_end) } else { 0 };
+        let mut prepared = 0;
         let mut index = 0;
         let mut cuts = 0;
         while index < blocks.len() {
@@ -1071,7 +1078,7 @@ impl Feed {
                 Err(want) => {
                     // Keep remaining un-flushed writes in `pending_small` so
                     // retrying after `want.make()` emits them in exact order.
-                    crate::submit_trace::detail::staging(flush_start, index, cuts);
+                    crate::submit_trace::detail::staging(flush_start, index, cuts, 0);
                     retain_unflushed_writes(&mut writes, block.first);
                     self.pending_small = writes;
                     self.recompute_pending_bounds();
@@ -1082,7 +1089,11 @@ impl Feed {
             };
             cuts += 1;
             let tail = &blocks[index + 1..];
-            let extra = if batch && !tail.is_empty() && made.is_none() {
+            let whole = layout_bytes != 0 && index == 0 && made.is_none()
+                && self.staging.extend_planned(&head, first_len, layout_bytes, tail.len());
+            let extra = if whole {
+                tail.len()
+            } else if batch && !tail.is_empty() && made.is_none() {
                 self.staging.extend_cut(&head, first_len, tail.iter().map(|b| b.end - b.start))
             } else {
                 0
@@ -1099,8 +1110,9 @@ impl Feed {
             let last = index + extra;
             for block in &blocks[index..=last] {
                 let block_len = (block.end - block.start) as usize;
-                // SAFETY: cut_from reserved the head, extend_cut reserved every
-                // subsequent block at precisely these aligned offsets in it.
+                // SAFETY: cut_from reserved the head. Both extensions reserve
+                // exactly the same sum of Staging::piece over these blocks.
+                // The worker never relayouts a block after the ticket is taken.
                 let data = unsafe { base.add(delta as usize) };
                 let group = &mut writes[block.first..block.first + block.count];
                 if !block.has_overlap {
@@ -1138,6 +1150,11 @@ impl Feed {
             }
             // Publish under the same feed lock, before the next cut can ask
             // for a retry. The last (or only) block takes the source by move.
+            if whole {
+                debug_assert_eq!(delta, u64::from(layout_bytes));
+                prepared = self.publish_planned(&blocks, source, offset, arena);
+                break;
+            }
             let mut at = offset;
             for block in &blocks[index..last] {
                 let len = block.end - block.start;
@@ -1148,7 +1165,7 @@ impl Feed {
             self.push_queued(source, at, arena, tail.start, tail.end - tail.start, 0);
             index = last + 1;
         }
-        crate::submit_trace::detail::staging(flush_start, blocks.len(), cuts);
+        crate::submit_trace::detail::staging(flush_start, blocks.len(), cuts, prepared);
         writes.clear();
         if writes.capacity() > 65536 {
             writes.shrink_to(65536);
@@ -1168,7 +1185,34 @@ impl Feed {
             self.block_buf.clear();
             self.block_buf.shrink_to(65536);
         }
-        Ok(())
+        Ok(prepared)
+    }
+
+    fn publish_planned(&mut self, blocks: &[CoalescedBlock], source: UploadSource, offset: u64, arena: Option<usize>) -> usize {
+        // The boundary still needs the ordinary pad trim and merge rules.
+        let first = blocks[0];
+        let before = self.queued.len();
+        self.queued.reserve(blocks.len());
+        self.push_queued(source.clone(), offset, arena, first.start, first.end - first.start, 0);
+        // Pending snapshots use one FEED, never shards. Inside the validated
+        // run destinations are strictly separated and all padding is zero.
+        let seq = SEQ.fetch_add((blocks.len() - 1) as u64, Ordering::Relaxed);
+        for (i, pair) in blocks.windows(2).enumerate() {
+            let b = &pair[1];
+            debug_assert!(b.start > pair[0].end);
+            self.queued.push(Queued {
+                seq: seq.wrapping_add(i as u64),
+                buffer: source.clone(),
+                offset: offset + u64::from(pair[0].upload_end),
+                arena,
+                at: b.start,
+                len: b.end - b.start,
+                pad: 0,
+                pieces: 1,
+            });
+        }
+        // A merge with an earlier copy invalidates the worker's range proof.
+        if self.queued.len() == before + blocks.len() { blocks.len() } else { 0 }
     }
 
     /// Appends a queued copy, coalescing with the previous entry when both
@@ -1944,13 +1988,14 @@ fn copy_parts(at: u64, len: u64, start: usize, own: &[(usize, usize)]) -> Outsid
 
 /// The drain already charged each original cut to its staging arena. Split
 /// only after all shard writers have finished using the mapped memory.
-fn trim_sent_copies(queued: Vec<Queued>, start: usize, own: &[(usize, usize)]) -> Vec<Queued> {
+/// The flag reports any trimming, even if the final count is unchanged.
+fn trim_sent_copies(queued: Vec<Queued>, start: usize, own: &[(usize, usize)]) -> (Vec<Queued>, bool) {
     let clear = |q: &Queued| {
         let from = start + q.at as usize;
         disjoint(from, from + q.len as usize, own)
     };
     if own.is_empty() || queued.iter().all(clear) {
-        return queued;
+        return (queued, false);
     }
     let mut kept = Vec::with_capacity(queued.len());
     for q in queued {
@@ -1973,7 +2018,7 @@ fn trim_sent_copies(queued: Vec<Queued>, start: usize, own: &[(usize, usize)]) -
             });
         }
     }
-    kept
+    (kept, true)
 }
 
 /// Maximum destination gap (bytes) bridged when coalescing deferred fed-heap
@@ -3309,13 +3354,14 @@ fn take_queued_pieces<T>(
 /// Flushes the snapshot coalescer before taking the staging queue. Allocation
 /// can retry without holding FEED, and a failed allocation leaves all
 /// unflushed snapshots in capture order for the next submission.
-fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>) {
+fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>, usize) {
     let mut made = None;
     loop {
         let mut guard = feed();
         let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
-        let Err(want) = guard.flush_pending(&mut made) else {
-            return (guard, made);
+        let want = match guard.flush_pending(&mut made) {
+            Ok(prepared) => return (guard, made, prepared),
+            Err(want) => want,
         };
         drop(guard);
         if let Some(held) = held {
@@ -3332,14 +3378,14 @@ fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>) {
         guard.plan_id = 0;
         let Feed { pending_small, scratch, .. } = &mut *guard;
         compact_pending_writes(pending_small, scratch);
-        return (guard, None);
+        return (guard, None, 0);
     }
 }
 
 /// Drains queued and deferred fed-heap copies for submission `number` so
 /// `Host::submit` can batch them with disjoint `small_send` copies in one
 /// `copy_send` call.
-pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
+pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource, usize)> {
     thread_local! {
         static DIRTY_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
         static BLOCKS_SCRATCH: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
@@ -3353,7 +3399,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     let mut own_inline_len = 0usize;
     let mut own_spilled: Vec<(usize, usize)> = Vec::new();
     let deferred = deferred_writes();
-    let (mut guard, made) = feed_for_send();
+    let (mut guard, made, mut prepared) = feed_for_send();
     let generation;
     let (mut queued, heap_start, buffer) = {
         let next = if deferred { Vec::new() } else { Vec::with_capacity(QUEUE_ROOM) };
@@ -3382,7 +3428,12 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
         writers_done(generation);
     }
     let cards_own: &[(usize, usize)] = if own_spilled.is_empty() { &own_inline[..own_inline_len] } else { &own_spilled };
-    queued = trim_sent_copies(queued, heap_start, cards_own);
+    // Post-drain edits can invalidate the suffix even at unchanged length.
+    let trimmed;
+    (queued, trimmed) = trim_sent_copies(queued, heap_start, cards_own);
+    if trimmed || generation.is_some() || !dirty.is_empty() {
+        prepared = 0;
+    }
     if !dirty.is_empty() {
         let max_gap = if fill_allowed(cards_own, false) { coalesce_gap().unwrap_or(0) } else { 0 };
         let mut blocks = BLOCKS_SCRATCH.with(|s| std::mem::take(&mut *s.borrow_mut()));
@@ -3457,7 +3508,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
     if crate::cardzones::times() {
         lie(&queued);
     }
-    Some((queued, buffer))
+    Some((queued, buffer, prepared))
 }
 
 /// Ahead of host submission `number`'s lists: every copy queued so far goes
@@ -3465,7 +3516,7 @@ pub(crate) fn take_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)
 /// pieces taken by `number`. The submission's queue goes behind them where
 /// its lists are sent (`Host::behind_copies`).
 pub(crate) fn send(host: &crate::host::Host, number: u64) {
-    let Some((queued, buffer)) = take_for_send(number) else { return };
+    let Some((queued, buffer, _)) = take_for_send(number) else { return };
     // Borrow both destination (`&buffer`) and source (`&q.buffer`) via `CopyRef`
     // so `copy_send_refs` performs zero per-copy COM AddRef/Release traffic.
     let copies: Vec<CopyRef<'_>> = queued

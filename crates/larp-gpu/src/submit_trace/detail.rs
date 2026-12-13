@@ -135,6 +135,8 @@ pub(super) struct Group {
     phases: [u64; Phase::CopiesDone as usize + 1],
     copies: usize,
     scatter: usize,
+    prepared_scatter: usize,
+    prepared_staged: usize,
     blocks: usize,
     cuts: usize,
     flush_ticks: u64,
@@ -203,18 +205,19 @@ pub(crate) fn phase(p: Phase) {
         });
     }
 }
-pub(crate) fn copy_batch(copies: usize, scatter: usize) {
+pub(crate) fn copy_batch(copies: usize, scatter: usize, prepared: usize) {
     if OUT.get().is_some() {
         CURRENT.with_borrow_mut(|g| {
             if let Some(g) = g && g.release != 0 {
                 g.copies = copies;
                 g.scatter = scatter;
+                g.prepared_scatter = prepared;
                 g.phases[Phase::Dispatch as usize] = now();
             }
         });
     }
 }
-pub(crate) fn staging(start: u64, blocks: usize, cuts: usize) {
+pub(crate) fn staging(start: u64, blocks: usize, cuts: usize, prepared: usize) {
     if start == 0 {
         return;
     }
@@ -222,6 +225,7 @@ pub(crate) fn staging(start: u64, blocks: usize, cuts: usize) {
         if let Some(g) = g {
             g.blocks += blocks;
             g.cuts += cuts;
+            g.prepared_staged += prepared;
             let end = now();
             g.flush_ticks += end.saturating_sub(start);
             if g.flush_count == 0 {
@@ -425,7 +429,7 @@ pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#C\tgroup\tqueue\tseq\tsent\tidle_start\tprev0\tprev1")?;
     writeln!(w, "#T\tkind\ttid\treflex\ttoken\trelated\tstart\twait_start\twait_end\tend")?;
     writeln!(w, "#L\trelease\ttid\tstart\twork\tend")?;
-    writeln!(w, "#A\tgroup\task\trefresh\tflush\tsnapshots\tsnapped\theap_take\theap_taken\tpack\tsplit\tdispatch\tscatter\tscatter_pack\tscatter_packed\tscatter_execute\tscatter_sent\tcopies_done\tcopies\tscatter_copies\tflush_first\tflush_last\tflush_count")?;
+    writeln!(w, "#A\tgroup\task\trefresh\tflush\tsnapshots\tsnapped\theap_take\theap_taken\tpack\tsplit\tdispatch\tscatter\tscatter_pack\tscatter_packed\tscatter_execute\tscatter_sent\tcopies_done\tcopies\tscatter_copies\tflush_first\tflush_last\tflush_count\tprepared_scatter\tprepared_staged")?;
     w.flush()
 }
 
@@ -460,11 +464,12 @@ impl Row {
                 let [open, readers, upload, mapped, textures, send, ..] = g.phases;
                 if g.release != 0 {
                     const N: usize = Phase::CopiesDone as usize + 1 - Phase::Ask as usize;
-                    let mut a = [0; N + 6];
+                    let mut a = [0; N + 8];
                     a[0] = g.id;
                     a[1..1 + N].copy_from_slice(&g.phases[Phase::Ask as usize..]);
                     a[1 + N..].copy_from_slice(&[
                         g.copies as u64, g.scatter as u64, g.flush_first, g.flush_last, g.flush_count,
+                        g.prepared_scatter as u64, g.prepared_staged as u64,
                     ]);
                     line(w, 'A', &a)?;
                 }
@@ -574,6 +579,8 @@ mod tests {
             id: 64,
             copies: 200,
             scatter: 155,
+            prepared_scatter: 155,
+            prepared_staged: 191,
             flush_first: 110,
             flush_last: 129,
             flush_count: 2,
@@ -605,7 +612,8 @@ mod tests {
         for (key, value) in [
             ("refresh", 80), ("snapshots", 91), ("heap_take", 101), ("dispatch", 150),
             ("scatter", 151), ("scatter_sent", 0), ("copies_done", 180), ("copies", 200),
-            ("scatter_copies", 155), ("flush_first", 110), ("flush_last", 129), ("flush_count", 2),
+            ("scatter_copies", 155), ("flush_first", 110), ("flush_last", 129), ("flush_count", 2), ("prepared_scatter", 155),
+            ("prepared_staged", 191),
         ] {
             assert_eq!(get("A", key), value);
         }

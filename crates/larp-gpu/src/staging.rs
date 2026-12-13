@@ -192,14 +192,7 @@ impl Staging {
     /// The caller still queues (and later takes) one piece per logical block.
     /// A new arena or standalone buffer always goes through cut_from again.
     pub(crate) fn extend_cut(&mut self, head: &Piece, first_len: u64, tail: impl Iterator<Item = u64>) -> usize {
-        let Some(i) = head.arena else { return 0 };
-        if self.current != Some(i) {
-            return 0;
-        }
-        let a = self.arenas[i].as_mut().unwrap();
-        if a.used != head.offset + Self::piece(first_len) || a.buffer != head.buffer {
-            return 0;
-        }
+        let Some(a) = self.fresh_cut(head, first_len) else { return 0 };
         let mut end = a.used;
         let mut extra = 0;
         for len in tail {
@@ -214,6 +207,28 @@ impl Staging {
         a.used = end;
         a.usage.waiting += extra as u32;
         extra
+    }
+
+    fn fresh_cut(&mut self, head: &Piece, first_len: u64) -> Option<&mut Arena> {
+        let i = head.arena?;
+        if self.current != Some(i) {
+            return None;
+        }
+        let a = self.arenas[i].as_mut()?;
+        (a.used == head.offset + Self::piece(first_len) && a.buffer == head.buffer).then_some(a)
+    }
+
+    /// The worker already summed the aligned pieces, including the head.
+    /// On a miss leave even the usage count intact for ordinary extend_cut.
+    pub(crate) fn extend_planned(&mut self, head: &Piece, first_len: u64, total: u32, extra: usize) -> bool {
+        let Some(a) = self.fresh_cut(head, first_len) else { return false };
+        let end = head.offset + u64::from(total);
+        if end > ARENA || end < a.used || extra as u64 > (end - a.used) / 16 {
+            return false;
+        }
+        a.used = end;
+        a.usage.waiting += extra as u32;
+        true
     }
 
     fn has_room(&self, piece: u64) -> bool {
@@ -383,6 +398,24 @@ pub(crate) mod fake {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn planned_extension_is_all_or_nothing_and_accounts_for_every_reader() {
+        let mut staging = Staging::new("batch", |_, _| {});
+        let (made, _) = fake::arena();
+        let head = staging.cut_with(17, made).ok().unwrap();
+        assert!(!staging.extend_planned(&head, 17, ARENA as u32 + 16, 2));
+        assert!(!staging.extend_planned(&head, 17, 48, 2));
+        assert!(staging.extend_planned(&head, 17, 96, 2));
+        assert!(!staging.extend_planned(&head, 17, 112, 3));
+        assert_eq!(staging.arenas[0].as_ref().unwrap().used, 96);
+        for n in [8, 3, 5] {
+            staging.taken(head.arena, n);
+        }
+        let usage = &staging.arenas[0].as_ref().unwrap().usage;
+        assert!(!usage.reusable(7));
+        assert!(usage.reusable(8));
+    }
 
     #[test]
     fn extended_cuts_stop_at_standalone_allocations_and_keep_every_reader() {

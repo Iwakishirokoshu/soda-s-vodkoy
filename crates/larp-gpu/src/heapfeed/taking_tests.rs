@@ -70,7 +70,8 @@ fn batch_matches_scalar_bytes_alignment_overlap_and_trim() {
         assert_eq!([q[0].offset, q[1].offset, q[2].offset], [0, 16, 48]);
         assert!(q.windows(2).all(|p| p[0].seq < p[1].seq));
         assert_eq!(upload.references.load(SeqCst), if batch { 2 } else { 4 });
-        let kept = trim_sent_copies(q, start, &[(start + 35, start + 38)]);
+        let (kept, trimmed) = trim_sent_copies(q, start, &[(start + 35, start + 38)]);
+        assert!(trimmed);
         drop(feed);
         assert_eq!(kept.len(), 4);
         assert_eq!(upload.references.load(SeqCst), if batch { 1 } else { 4 });
@@ -555,7 +556,8 @@ fn padded_copy_and_gap_survive_draining_and_a_change_of_ownership() {
     let queued = feed.drain(&unfinished, Vec::new(), 0);
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].pieces, 3);
-    let kept = trim_sent_copies(queued, at, &[(at + 24, at + 72)]);
+    let (kept, trimmed) = trim_sent_copies(queued, at, &[(at + 24, at + 72)]);
+    assert!(trimmed);
     assert_eq!(kept.len(), 2);
     assert_eq!(sent(&upload, &kept[0]), (0..24).collect::<Vec<_>>());
     assert_eq!(sent(&upload, &kept[1]), (72..96).collect::<Vec<_>>());

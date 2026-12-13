@@ -5498,6 +5498,10 @@ impl State {
         }
         pass.finish();
         trace.record(frame, id);
+        // Heap views have been recorded. This is only a hint: the submitter
+        // still checks the final ownership and writes before using the plan.
+        #[cfg(not(feature = "diagnostics"))]
+        crate::heapfeed::planning::after_heap_pass();
         static LOGGED: AtomicU64 = AtomicU64::new(0);
         // The first pass and every growth of the set by half.
         let seen = LOGGED.load(Ordering::Relaxed);

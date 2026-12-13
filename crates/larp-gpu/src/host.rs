@@ -5132,7 +5132,7 @@ const MAX_SCATTER_ENTRIES: usize = (u32::MAX as usize) / std::mem::size_of::<Sca
 /// preconditions (fed-heap class, matching destination buffer, non-zero
 /// 4-byte-aligned offsets/length, and 32-bit addressable range).
 #[inline]
-fn is_scatter_copy_eligible(is_heap: bool, same_dst: bool, at: u64, offset: u64, len: u64) -> bool {
+pub(crate) fn is_scatter_copy_eligible(is_heap: bool, same_dst: bool, at: u64, offset: u64, len: u64) -> bool {
     is_heap
         && same_dst
         && len != 0
@@ -5211,8 +5211,32 @@ fn checked_scatter_range(start_idx: usize, end_idx: usize) -> Option<(u32, u32)>
 /// shader (`4 KiB`). Larger copies carry the bulk of PCIe bandwidth in very few
 /// `CopyBufferRegion` calls and stay on `copy_queue` hardware DMA so they
 /// overlap with 3D rendering on GPU-bound native Windows setups.
-const SCATTER_MAX_BYTES: u64 = 4096;
-const MIN_SCATTER_COPIES: usize = 64;
+pub(crate) const SCATTER_MAX_BYTES: u64 = 4096;
+pub(crate) const MIN_SCATTER_COPIES: usize = 64;
+
+/// Only the suffix is covered by the worker's proof. An earlier DMA copy
+/// may sit anywhere, including in a gap. If any earlier copy is small or
+/// aliases the suffix the ordinary full-queue classifier must decide.
+fn prepared_scatter_len<T>(heap: &[T], count: usize, range: impl Fn(&T) -> (u64, u64)) -> usize {
+    if count < MIN_SCATTER_COPIES || count > heap.len() {
+        return 0;
+    }
+    let (prior, run) = heap.split_at(heap.len() - count);
+    for copy in prior {
+        let (at, len) = range(copy);
+        if len <= SCATTER_MAX_BYTES {
+            return 0;
+        }
+        let i = run.partition_point(|c| {
+            let (start, bytes) = range(c);
+            start + bytes <= at
+        });
+        if run.get(i).is_some_and(|c| range(c).0 < at.saturating_add(len)) {
+            return 0;
+        }
+    }
+    count
+}
 
 /// Moves independent small heap copies out of the DMA batch, preserving the
 /// order on each queue. Every nonempty selected range must be disjoint from
@@ -5604,6 +5628,32 @@ mod scatter_range_tests {
         // The in-flight entry (`until == 20`) must still be preserved in both pools.
         assert!(bufs.entries.iter().any(|e| e.item == 99 && e.until == 20));
         assert!(cmds.entries.iter().any(|e| e.item == 99 && e.until == 20));
+    }
+
+    #[test]
+    fn prepared_scatter_matches_split_and_checks_all_prior_ranges() {
+        use super::{MIN_SCATTER_COPIES, prepared_scatter_len, split_heap_scatter};
+        let n = MIN_SCATTER_COPIES;
+        let run: Vec<_> = (1..=n as u64).map(|i| (i * 16384, 32)).collect();
+        for (prefix, expected) in [
+            (vec![], n),
+            (vec![(16384 + 32, 8192), (0, 16384)], n),
+            (vec![(0, 16385)], 0),
+            (vec![(0, 8192), (16384 + 31, 8192)], 0),
+            (vec![(0, 32)], 0),
+            (vec![(n as u64 * 16384, 8192)], 0),
+        ] {
+            let mut heap = prefix.clone();
+            heap.extend_from_slice(&run);
+            let prepared = prepared_scatter_len(&heap, n, |c| *c);
+            assert_eq!(prepared, expected);
+            if prepared != 0 {
+                assert_eq!(split_heap_scatter(&mut heap, 0, |c| *c), run);
+                assert_eq!(heap, prefix);
+            }
+        }
+        assert_eq!(prepared_scatter_len(&run, n + 1, |c| *c), 0);
+        assert_eq!(prepared_scatter_len(&run, n - 1, |c| *c), 0);
     }
 
     #[test]
@@ -9983,14 +10033,18 @@ impl Host {
         };
         phase(Phase::HeapTaken);
         let up_copies: usize = up.iter().map(|send| send.spans.copy_count()).sum();
-        let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _)| q.len());
+        let total = pieces.len() + up_copies + heap.as_ref().map_or(0, |(q, _, _)| q.len());
         if total > 0 {
             if !pieces.is_empty() {
                 crate::sparse::send(self);
                 self.copies_behind_tiles();
             }
             phase(Phase::Pack);
-            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total);
+            let prepared = heap.as_ref().map_or(0, |(queued, _, n)| {
+                prepared_scatter_len(queued, *n, |q| (q.at, q.len))
+            });
+            let mut copies: Vec<CopyRef<'_>> = Vec::with_capacity(total - prepared);
+            let mut scatter_refs = Vec::with_capacity(prepared);
             for c in &pieces {
                 copies.push(CopyRef {
                     class: c.class,
@@ -10015,19 +10069,23 @@ impl Host {
                 });
             }
             let heap_start = copies.len();
-            if let Some((ref queued, ref buffer)) = heap {
-                copies.extend(queued.iter().map(|q| CopyRef {
+            if let Some((queued, buffer, _)) = &heap {
+                let mut refs = queued.iter().map(|q| CopyRef {
                     class: CopyClass::Heap,
                     to: buffer,
                     from: &q.buffer,
                     offset: q.offset,
                     at: q.at,
                     len: q.len,
-                }));
+                });
+                copies.extend(refs.by_ref().take(queued.len() - prepared));
+                scatter_refs.extend(refs);
             }
             phase(Phase::Split);
-            let scatter_refs = split_heap_scatter(&mut copies, heap_start, |copy| (copy.at, copy.len));
-            copy_batch(total, scatter_refs.len());
+            if prepared == 0 {
+                scatter_refs = split_heap_scatter(&mut copies, heap_start, |copy| (copy.at, copy.len));
+            }
+            copy_batch(total, scatter_refs.len(), prepared);
             // Start copy_queue work (non-heap + large >4 KiB heap DMA) before
             // CPU scatter packing/recording so the hardware copy engine overlaps
             // concurrently and reduces behind_copies wait. If scatter fails
@@ -10057,7 +10115,7 @@ impl Host {
                 }
                 retired_shadows.push(send.copy);
             }
-            if let Some((queued, _buffer)) = heap {
+            if let Some((queued, _buffer, _)) = heap {
                 for q in queued {
                     if q.arena.is_none() {
                         retired_bytes = retired_bytes.saturating_add(q.len as usize);
