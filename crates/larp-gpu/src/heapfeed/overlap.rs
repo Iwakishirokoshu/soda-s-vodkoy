@@ -1,24 +1,40 @@
 //! LARP_HEAP_DIRECT_OVERLAP=1. One whole, large direct write may keep
 //! exclusive ownership of its stripes while releasing FEED. Small independent
-//! direct writes and bounded 92-byte CPU snapshots can pass it. The caller
-//! still copies synchronously.
+//! writes and bounded CPU snapshots can pass it. Material updates keep their
+//! original direct or queued route. The caller still copies synchronously.
 use super::{Event, Owed, direct};
+use crate::submit_trace::uploads::{self, CopyWait};
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 const MIN_LARGE: usize = 8 << 20;
 const MAX_SMALL: usize = 64 << 10;
 pub(super) const SNAPSHOT_BYTES: usize = 92;
+const MAX_MATERIAL: usize = 512;
 
 /// Only Direct can start a reservation. Snapshot stays on the queued route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum Access {
     Direct,
     Snapshot,
+    MaterialDirect,
+    MaterialSnapshot,
     NoRoom,
     Queued,
     Protected,
     Other,
+}
+
+// Stable reason codes in the K rows of the upload trace.
+#[repr(u64)]
+enum Reason {
+    Stripe = 1,
+    NoRoom = 2,
+    Queued = 3,
+    Protected = 4,
+    Other = 5,
+    Size = 6,
+    Barrier = 7,
 }
 
 // Lock order FEED -> COPY. Once FEED has been released, the copier only
@@ -33,6 +49,8 @@ pub(super) struct Counts {
     pub blocked: u64,
     pub barriers: u64,
     pub passed92: u64,
+    pub material_direct: u64,
+    pub material_queued: u64,
     pub no_room: u64,
     pub stripe: u64,
     pub queued: u64,
@@ -44,6 +62,8 @@ pub(super) struct Slot {
     pub enabled: bool,
     pending: Option<Range<usize>>,
     pub counts: Counts,
+    // Only one owner can be joined per FEED acquisition. Publish after unlock.
+    pub wait: Option<CopyWait>,
     #[cfg(test)]
     joining: Option<std::sync::mpsc::Sender<()>>,
 }
@@ -53,9 +73,11 @@ impl Slot {
         Self {
             enabled: false,
             pending: None,
+            wait: None,
             counts: Counts {
                 large: 0, passed: 0, blocked: 0, barriers: 0,
-                passed92: 0, no_room: 0, stripe: 0, queued: 0, protected: 0, other: 0,
+                passed92: 0, material_direct: 0, material_queued: 0,
+                no_room: 0, stripe: 0, queued: 0, protected: 0, other: 0,
             },
             #[cfg(test)]
             joining: None,
@@ -77,21 +99,34 @@ impl Slot {
     }
 
     #[inline]
+    #[track_caller]
     pub fn barrier(&mut self) {
         if self.busy() {
             self.counts.barriers += 1;
-            self.join();
+            if let Some(wait) = self.join(0..0, Reason::Barrier) {
+                // No written() caller. Use the first non-event id for barriers.
+                wait.emit(super::EVENTS as u64, std::panic::Location::caller().line(), 0);
+            }
         }
     }
 
     #[cold]
-    fn join(&mut self) {
+    fn join(&mut self, span: Range<usize>, reason: Reason) -> Option<CopyWait> {
         #[cfg(test)]
         if let Some(tx) = self.joining.take() {
             tx.send(()).unwrap();
         }
-        drop(COPY.lock().unwrap_or_else(|e| e.into_inner()));
-        self.pending = None;
+        let owner = self.pending.take().expect("busy COPY has an owner");
+        let trace = cfg!(test) || uploads::enabled();
+        let start = if trace { crate::queue::system_timestamp() } else { 0 };
+        let held = COPY.lock().unwrap_or_else(|e| e.into_inner());
+        let end = if trace { crate::queue::system_timestamp() } else { 0 };
+        drop(held);
+        trace.then(|| CopyWait {
+            from: span.start as u64, to: span.end as u64,
+            owner_from: owner.start as u64, owner_to: owner.end as u64,
+            reason: reason as u64, start, end, cut: direct::current_cut(),
+        })
     }
 
     // Called with FEED held, after the usual eligibility and ownership checks.
@@ -100,7 +135,7 @@ impl Slot {
     pub fn enter(&mut self, span: Range<usize>, access: Access) -> Option<Permit> {
         if self.busy() {
             let separate = direct::separate_stripes(self.pending.as_ref().unwrap(), &span);
-            match access {
+            let reason = match access {
                 Access::Direct if separate && span.len() <= MAX_SMALL => {
                     self.counts.passed += 1;
                     return None;
@@ -109,14 +144,32 @@ impl Slot {
                     self.counts.passed92 += 1;
                     return None;
                 }
-                Access::Snapshot | Access::Direct if !separate => self.counts.stripe += 1,
-                Access::NoRoom => self.counts.no_room += 1,
-                Access::Queued => self.counts.queued += 1,
-                Access::Protected => self.counts.protected += 1,
-                _ => self.counts.other += 1,
+                Access::MaterialDirect if separate && span.len() <= MAX_MATERIAL => {
+                    self.counts.material_direct += 1;
+                    return None;
+                }
+                Access::MaterialSnapshot if separate && span.len() <= MAX_MATERIAL => {
+                    self.counts.material_queued += 1;
+                    return None;
+                }
+                Access::Snapshot | Access::Direct | Access::MaterialDirect | Access::MaterialSnapshot
+                    if !separate => Reason::Stripe,
+                Access::NoRoom => Reason::NoRoom,
+                Access::Queued => Reason::Queued,
+                Access::Protected => Reason::Protected,
+                Access::Other => Reason::Other,
+                _ => Reason::Size,
+            };
+            match reason {
+                Reason::Stripe => self.counts.stripe += 1,
+                Reason::NoRoom => self.counts.no_room += 1,
+                Reason::Queued => self.counts.queued += 1,
+                Reason::Protected => self.counts.protected += 1,
+                Reason::Other | Reason::Size => self.counts.other += 1,
+                Reason::Barrier => unreachable!(),
             }
             self.counts.blocked += 1;
-            self.join();
+            self.wait = self.join(span, reason);
             return None;
         }
         if self.enabled && access == Access::Direct && span.len() >= MIN_LARGE {
@@ -136,15 +189,29 @@ impl Slot {
 
 #[inline]
 pub(super) fn access(event: Event, whole: bool, direct: bool, drained: bool, started: u64, cut: u64) -> Access {
-    if event != Event::WriteBack {
+    if !matches!(event, Event::WriteBack | Event::Material) {
         Access::Other
     } else if !whole || drained || started != cut {
         Access::Protected
-    } else if direct {
-        Access::Direct
-    } else {
+    } else if !direct {
         Access::Queued
+    } else if event == Event::Material {
+        Access::MaterialDirect
+    } else {
+        Access::Direct
     }
+}
+
+/// A queued update can pass only if it can be appended to CPU scratch
+/// without flushing or resizing. Never upgrade it to a mapped write.
+#[inline]
+pub(super) fn snapshot(event: Event, len: usize, room: bool) -> Access {
+    let candidate = match event {
+        Event::WriteBack if len == SNAPSHOT_BYTES => Access::Snapshot,
+        Event::Material if (1..=MAX_MATERIAL).contains(&len) => Access::MaterialSnapshot,
+        _ => return Access::Queued,
+    };
+    if room { candidate } else { Access::NoRoom }
 }
 
 // The heap and its mapping are installed once and held by FED for the run.
@@ -188,6 +255,29 @@ mod tests {
     }
 
     #[test]
+    fn only_bounded_whole_materials_can_pass_on_their_original_route() {
+        let m = Event::Material;
+        assert_eq!(access(m, true, true, false, 17, 17), Access::MaterialDirect);
+        assert_eq!(access(m, true, false, false, 17, 17), Access::Queued);
+        for direct in [true, false] {
+            assert_eq!(access(m, false, direct, false, 17, 17), Access::Protected);
+            assert_eq!(access(m, true, direct, true, 17, 17), Access::Protected);
+            assert_eq!(access(m, true, direct, false, 18, 17), Access::Protected);
+        }
+        for len in [1, 16, 92, 512] {
+            assert_eq!(snapshot(m, len, true), Access::MaterialSnapshot);
+            assert_eq!(snapshot(m, len, false), Access::NoRoom);
+            assert_eq!(snapshot(Event::InstanceLists, len, true), Access::Queued);
+        }
+        for len in [0, 513, MIN_LARGE] {
+            assert_eq!(snapshot(m, len, true), Access::Queued);
+        }
+        assert_eq!(snapshot(Event::WriteBack, 512, true), Access::Queued);
+        assert_eq!(snapshot(Event::WriteBack, 92, true), Access::Snapshot);
+        assert_eq!(snapshot(Event::WriteBack, 92, false), Access::NoRoom);
+    }
+
+    #[test]
     fn adjacent_bytes_are_independent_only_at_a_stripe_boundary() {
         let base = 2 * MAX_SMALL;
         let a = base..base + MIN_LARGE;
@@ -218,6 +308,7 @@ mod tests {
         slot.enabled = true;
         assert!(slot.enter(0..MIN_LARGE - 1, Access::Direct).is_none());
         assert!(slot.enter(span.clone(), Access::Queued).is_none());
+        assert!(slot.enter(span.clone(), Access::MaterialDirect).is_none());
         let next = MIN_LARGE + MAX_SMALL;
         // The second thread owns the whole slot (as a writer or a submitter
         // would under FEED) while the first one finishes without borrowing it.
@@ -233,6 +324,10 @@ mod tests {
             (Some(span.end..span.end + SNAPSHOT_BYTES), Access::Snapshot),
             (Some(next..next + SNAPSHOT_BYTES - 1), Access::Snapshot),
             (Some(next..next + SNAPSHOT_BYTES + 1), Access::Snapshot),
+            (Some(span.end..span.end + 16), Access::MaterialDirect),
+            (Some(span.end..span.end + 16), Access::MaterialSnapshot),
+            (Some(next..next + 513), Access::MaterialDirect),
+            (Some(next..next + 513), Access::MaterialSnapshot),
             (None, Access::Other), // cut, drain or ownership
         ];
         let count = cases.len() as u64;
@@ -248,9 +343,20 @@ mod tests {
                 let worker = scope.spawn(move || {
                     assert!(slot.enter(next..next + MAX_SMALL, Access::Direct).is_none());
                     assert!(slot.enter(next..next + SNAPSHOT_BYTES, Access::Snapshot).is_none());
+                    assert!(slot.enter(next..next + 512, Access::MaterialDirect).is_none());
+                    assert!(slot.enter(next..next + 512, Access::MaterialSnapshot).is_none());
                     assert!(slot.busy());
+                    assert!(slot.wait.is_none());
                     if let Some(span) = range {
-                        assert!(slot.enter(span, access).is_none());
+                        assert!(slot.enter(span.clone(), access).is_none());
+                        let wait = slot.wait.take().unwrap();
+                        assert!(wait.start != 0 && wait.end >= wait.start);
+                        assert_eq!((wait.from, wait.to), (span.start as u64, span.end as u64));
+                        assert_eq!((wait.owner_from, wait.owner_to), (1, MIN_LARGE as u64 + 1));
+                        if matches!(access, Access::MaterialDirect | Access::MaterialSnapshot) {
+                            let reason = if span.len() == 513 { Reason::Size } else { Reason::Stripe };
+                            assert_eq!(wait.reason, reason as u64);
+                        }
                     } else {
                         slot.barrier();
                     }
@@ -271,11 +377,13 @@ mod tests {
         assert_eq!(slot.counts.passed, count);
         assert_eq!(slot.counts.passed92, count);
         assert_eq!(slot.counts.blocked, count - 1);
-        assert_eq!(slot.counts.stripe, 2);
+        assert_eq!(slot.counts.material_direct, count);
+        assert_eq!(slot.counts.material_queued, count);
+        assert_eq!(slot.counts.stripe, 4);
         assert_eq!(slot.counts.no_room, 1);
         assert_eq!(slot.counts.queued, 1);
         assert_eq!(slot.counts.protected, 1);
-        assert_eq!(slot.counts.other, 5);
+        assert_eq!(slot.counts.other, 7);
         assert_eq!(slot.counts.barriers, 1);
     }
 }

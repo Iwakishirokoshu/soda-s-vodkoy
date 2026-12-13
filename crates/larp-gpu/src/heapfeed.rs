@@ -652,6 +652,7 @@ fn feed_for_write() -> std::sync::MutexGuard<'static, Feed> {
     FEED.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+#[track_caller]
 fn feed() -> std::sync::MutexGuard<'static, Feed> {
     let mut guard = feed_for_write();
     guard.overlap.barrier();
@@ -1506,8 +1507,8 @@ impl Feed {
             );
             // Only relax waiting for COPY. Keep the original eligibility and
             // queue path, including the pending stripe and QUEUED publication.
-            if access == Access::Queued && to - from == overlap::SNAPSHOT_BYTES && self.buffers_small(to - from) {
-                access = if self.snapshot_room(to - from) { Access::Snapshot } else { Access::NoRoom };
+            if access == Access::Queued && self.buffers_small(to - from) {
+                access = overlap::snapshot(event, to - from, self.snapshot_room(to - from));
             }
             if let Some(permit) = self.overlap.enter(from - start..to - start, access) {
                 let dst = (self.direct + (from - start)) as *mut u8;
@@ -2409,6 +2410,7 @@ pub fn written(address: usize, len: usize, event: Event) {
             cut: direct::current_cut(),
             drained: feed.drained.as_ref().map_or(0, |(number, _)| *number),
         });
+        let waited = if request != 0 { feed.overlap.wait.take() } else { None };
         let release = sample.as_ref().map(|_| crate::queue::system_timestamp());
         if let (Some(true), Some(t)) = (observe, release) {
             feed.last_large_release = t;
@@ -2426,6 +2428,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         }
         if let Some(taking) = taking {
             taking.take();
+        }
+        if let Some(wait) = waited {
+            wait.emit(event as u64, std::panic::Location::caller().line(), request);
         }
         if let (Some(p), Some(release), Some(released)) = (sample, release, released) {
             // Both the title cache hook and the final draw record use WriteBack.
@@ -3441,7 +3446,9 @@ pub(crate) fn line(frames: f64) {
         drop(feed);
         tracing::info!(target: "larp_gpu::host", large = c.large, passed = c.passed, blocked = c.blocked,
             barriers = c.barriers, passed92 = c.passed92, no_room = c.no_room, stripe = c.stripe,
-            queued = c.queued, protected = c.protected, other = c.other, "heapfeed: large direct totals since start");
+            queued = c.queued, protected = c.protected, other = c.other,
+            material_direct = c.material_direct, material_queued = c.material_queued,
+            "heapfeed: large direct totals since start");
     }
     if queue_instances() {
         let probe = FEED.try_lock().ok().and_then(|feed| feed.instance_probe);

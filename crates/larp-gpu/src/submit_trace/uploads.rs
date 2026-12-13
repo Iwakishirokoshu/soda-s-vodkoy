@@ -97,6 +97,36 @@ pub(crate) struct Feed {
     pub completed: u64,
 }
 
+/// Unsampled COPY contention. Request is the entry into the FEED path,
+/// or zero for a barrier. Only start..end measures the actual lock call.
+pub(crate) struct CopyWait {
+    pub from: u64,
+    pub to: u64,
+    pub owner_from: u64,
+    pub owner_to: u64,
+    pub reason: u64,
+    pub start: u64,
+    pub end: u64,
+    pub cut: u64,
+}
+
+impl CopyWait {
+    fn fields(&self, thread: u64, event: u64, caller: u32, request: u64) -> [u64; 13] {
+        [
+            thread, event, caller as u64, self.reason, self.from, self.to,
+            self.owner_from, self.owner_to, request, self.start, self.end,
+            self.end.saturating_sub(self.start), self.cut,
+        ]
+    }
+
+    pub(crate) fn emit(self, event: u64, caller: u32, request: u64) {
+        if let Some(out) = OUT.get() {
+            let row = detail::Row::CopyWait(self.fields(tid() as u64, event, caller, request));
+            publish(out, Event::Detail(row));
+        }
+    }
+}
+
 /// Heap-relative request, clipped to the mapping, before subtracting GPU
 /// ownership. Treat partial, split and retried attempts conservatively.
 pub(crate) struct Interval {
@@ -179,6 +209,16 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn copy_wait_excludes_time_before_lock() {
+        let wait = CopyWait {
+            from: 4, to: 20, owner_from: 123, owner_to: 456, reason: 2,
+            start: 3100, end: 3117, cut: 55,
+        };
+        assert_eq!(wait.fields(13, 5, 800, 2000),
+                   [13, 5, 800, 2, 4, 20, 123, 456, 2000, 3100, 3117, 17, 55]);
+    }
+
     #[test]
     fn trace_large_and_all_potential_waiters_without_inventing_y_samples() {
         let mut p = None;
