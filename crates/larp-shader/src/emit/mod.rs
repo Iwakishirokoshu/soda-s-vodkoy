@@ -106,6 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod dof;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -429,7 +430,8 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    dof::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.

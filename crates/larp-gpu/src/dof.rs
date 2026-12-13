@@ -1,6 +1,6 @@
-//! The title's depth of field, as its programs name it ([`PROGRAMS`]).
-//! Nothing here changes what is drawn: the list is what a switch for the
-//! effect (issue #446, `LARP_DOF`) would act on, and there is none yet.
+//! The title's depth of field programs. With `depth_of_field = off`,
+//! only the circle of confusion is cleared. Temporal resolves and composites
+//! still run and write their outputs. The setting is fixed before PSO warmup.
 //!
 //! What the containers the title creates its pipelines with say
 //! (`pipeline::created`: the `PS_<name>_<hash>_Wrapped` each holds, and its
@@ -20,23 +20,8 @@
 //! The temporal resolve has variants for a frame with the effect
 //! ([`Role::AwareResolve`]): they are not passes of it and are never to be
 //! dropped.
-//!
-//! What is not known, and why there is no switch:
-//! - which form a frame runs (the title creates every permutation and binds
-//!   what it needs), and which of the passes a frame without blur runs;
-//! - what the composite's target holds when its dispatch is dropped. It is
-//!   an output the next pass reads: without the composite it keeps an
-//!   earlier frame's content or none. `LARP_SKIP_PIPELINES` drops exactly
-//!   so, which makes it the check and not the switch;
-//! - whether `CS_SkipComposite` run in `CS_Composite`'s place (its bindings
-//!   fit) gives the unblurred picture: `t80` is read by both and its
-//!   content at the composite is not established.
-//!
-//! The check, in game, at a place with visible blur: a diagnostics build
-//! with `LARP_RECORD=8bdf6815,0e0a8a26,fc1d3a0b,456f02b5` says which
-//! composites run and keeps what each reads and writes (`t80` among it);
-//! `LARP_SKIP_PIPELINES=8bdf68156179f2a0` (or the pixel composites) then
-//! shows what the dropped pass leaves behind.
+
+pub use larp_shader::emit::dof::configure;
 
 /// What a program of the effect does.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

@@ -58,6 +58,8 @@ pub enum Target {
     /// Opt-in NVAPI CPU-Visible VRAM (CVV) for NVIDIA GPUs with Resizable BAR /
     /// expanded BAR1 (> 256 MiB) when D3D12 `GPU_UPLOAD` is unavailable: 0 off, 1 on.
     NvapiCvv,
+    /// Keep the title's depth of field. Selected before shader warmup.
+    DepthOfField,
     /// The title's first-person view (`larp_hle::firstperson`): 0 off,
     /// 1 on.
     FirstPerson,
@@ -90,6 +92,7 @@ impl Target {
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
             Target::NvapiCvv => Some("off"),
+            Target::DepthOfField => Some("on"),
             Target::Language => Some("auto"),
             Target::FirstPerson => Some("off"),
         }
@@ -113,6 +116,7 @@ impl Target {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::DepthOfField
             | Target::FirstPerson
             | Target::Language => false,
         }
@@ -539,6 +543,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("0", 0.0), c("1", 1.0), c("2", 2.0)],
         when: When::Reset,
         env: None,
+    },
+    Setting {
+        key: "depth_of_field",
+        page: Page::Picture,
+        label: "Depth of field",
+        about: "Disable lens blur to keep objects at all distances in focus. Takes effect on next start.",
+        target: Target::DepthOfField,
+        choices: SWITCH,
+        when: When::Start("depth of field is selected before shader translation"),
+        env: Some("LARP_DEPTH_OF_FIELD"),
     },
     Setting {
         key: "motion_blur",

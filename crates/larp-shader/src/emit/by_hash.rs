@@ -569,14 +569,20 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
     let h = hash(&c);
     let program = super::translated_program(&c).ok();
     let r = rules(&c);
-    rules_digest(
+    let digest = rules_digest(
         h,
         program.as_ref(),
         r,
         super::host_uses_wave32(),
         #[cfg(test)]
         None,
-    )
+    );
+    // Only the verified CoC programs need a separate in-focus translation.
+    if super::dof::stripped(h) {
+        blake3::derive_key("larp depth_of_field off v1", &digest)
+    } else {
+        digest
+    }
 }
 
 fn rules_digest(

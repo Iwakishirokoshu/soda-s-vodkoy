@@ -314,6 +314,8 @@
         "setting.map_msaa.label": "Map multisampling",
         "setting.mirror_quality.about": "Quality of mirror reflections.",
         "setting.mirror_quality.label": "Mirror quality",
+        "setting.depth_of_field.about": "Disable lens blur to keep objects at all distances in focus. Takes effect on next start.",
+        "setting.depth_of_field.label": "Depth of field",
         "setting.motion_blur.about": "The title's motion blur.",
         "setting.motion_blur.label": "Motion blur",
         "setting.motion_blur_limit.about": "Longest blur, the limit of the motion blur's length (the title's default is 16).",
