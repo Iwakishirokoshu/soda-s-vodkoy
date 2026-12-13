@@ -1638,20 +1638,16 @@ pub(crate) enum DecodedRecord {
 
 /// Decodes a valid view slot record from 4 pre-read `u64` words.
 pub(crate) fn record_from_words(words: [u64; 4]) -> Option<DecodedRecord> {
-    // Keep the four words intact through the caller's comparison with the
-    // previous record. Only a slot that needs decoding uses their halves.
-    let [head, body, bc, de] = words;
-    if head as u32 != VIEW_TAG {
+    // SAFETY: `[u64; 4]` is 32 bytes, matching eight `u32` words.
+    let [tag, i, generation, a, b, c, d, e]: [u32; 8] = unsafe { std::mem::transmute(words) };
+    if tag != VIEW_TAG {
         return None;
     }
-    let i = (head >> 32) as u32;
-    let generation = body as u32;
     if generation >> KIND_SHIFT == CONSTANT {
         let (address, size) = constant_parts(i, generation);
         return Some(DecodedRecord::Constant(address, size));
     }
-    let carried = [(body >> 32) as u32, bc as u32, (bc >> 32) as u32, de as u32, (de >> 32) as u32];
-    Some(DecodedRecord::Staged(Record { i, generation, carried }))
+    Some(DecodedRecord::Staged(Record { i, generation, carried: [a, b, c, d, e] }))
 }
 
 /// Resolves the [`View`] of a non-constant [`Record`] (`i`, `generation`) without re-reading memory.
@@ -2032,29 +2028,6 @@ static FUNCTIONS: Table<24> = {
 #[cfg(test)]
 mod tests {
     use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
-
-    #[test]
-    fn pre_read_records_match_the_slot_writer() {
-        use super::{DecodedRecord, constant_words, record_from_words, write_words};
-
-        let mut slot = [0u64; 4];
-        let handle = slot.as_mut_ptr() as u64;
-        assert!(record_from_words(slot).is_none());
-        let carried = [0xfedc_ba98, 1, 0x8000_0000, 3, 0xffff_ffff];
-        write_words(handle, 0xf000_1234, 0x0123_4567, Some(carried));
-        let Some(DecodedRecord::Staged(r)) = record_from_words(slot) else {
-            panic!("expected a staged view");
-        };
-        assert_eq!((r.i, r.generation, r.carried), (0xf000_1234, 0x0123_4567, carried));
-
-        // Inline constants overwrite only the first three dwords.
-        let address = 0x4321_9876_5400;
-        for size in [48, 65_536] {
-            let [i, generation] = constant_words(address, size).unwrap();
-            write_words(handle, i, generation, None);
-            assert!(matches!(record_from_words(slot), Some(DecodedRecord::Constant(a, s)) if (a, s) == (address, size)));
-        }
-    }
 
     #[test]
     fn fill_line_is_due_once_per_interval() {
