@@ -1,7 +1,8 @@
 //! LARP_HEAP_DIRECT_OVERLAP=1. One whole, large direct write may keep
 //! exclusive ownership of its stripes while releasing FEED. Small independent
 //! writes and bounded CPU snapshots can pass it. Material updates keep their
-//! original direct or queued route. The caller still copies synchronously.
+//! original direct or queued route. Only forced-queued instance lists can pass,
+//! and only as CPU snapshots. The caller still copies synchronously.
 use super::{Event, Owed, direct};
 use crate::submit_trace::uploads::{self, CopyWait};
 use std::ops::Range;
@@ -11,6 +12,7 @@ const MIN_LARGE: usize = 8 << 20;
 const MAX_SMALL: usize = 64 << 10;
 pub(super) const SNAPSHOT_BYTES: usize = 92;
 const MAX_MATERIAL: usize = 512;
+const MAX_INSTANCE_LIST: usize = 512;
 
 /// Only Direct can start a reservation. Snapshot stays on the queued route.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -19,6 +21,7 @@ pub(super) enum Access {
     Snapshot,
     MaterialDirect,
     MaterialSnapshot,
+    InstanceSnapshot,
     NoRoom,
     Queued,
     Protected,
@@ -51,6 +54,7 @@ pub(super) struct Counts {
     pub passed92: u64,
     pub material_direct: u64,
     pub material_queued: u64,
+    pub instances_queued: u64,
     pub no_room: u64,
     pub stripe: u64,
     pub queued: u64,
@@ -76,7 +80,7 @@ impl Slot {
             wait: None,
             counts: Counts {
                 large: 0, passed: 0, blocked: 0, barriers: 0,
-                passed92: 0, material_direct: 0, material_queued: 0,
+                passed92: 0, material_direct: 0, material_queued: 0, instances_queued: 0,
                 no_room: 0, stripe: 0, queued: 0, protected: 0, other: 0,
             },
             #[cfg(test)]
@@ -152,8 +156,12 @@ impl Slot {
                     self.counts.material_queued += 1;
                     return None;
                 }
+                Access::InstanceSnapshot if separate && span.len() <= MAX_INSTANCE_LIST => {
+                    self.counts.instances_queued += 1;
+                    return None;
+                }
                 Access::Snapshot | Access::Direct | Access::MaterialDirect | Access::MaterialSnapshot
-                    if !separate => Reason::Stripe,
+                | Access::InstanceSnapshot if !separate => Reason::Stripe,
                 Access::NoRoom => Reason::NoRoom,
                 Access::Queued => Reason::Queued,
                 Access::Protected => Reason::Protected,
@@ -188,12 +196,19 @@ impl Slot {
 }
 
 #[inline]
-pub(super) fn access(event: Event, whole: bool, direct: bool, drained: bool, started: u64, cut: u64) -> Access {
-    if !matches!(event, Event::WriteBack | Event::Material) {
-        Access::Other
-    } else if !whole || drained || started != cut {
+pub(super) fn access(
+    event: Event, whole: bool, direct: bool, drained: bool, started: u64, cut: u64, force_instances: bool,
+) -> Access {
+    // Even when direct::may succeeds, the foliage guard forces these bytes
+    // through queue(). Without that guard keep the original COPY wait.
+    match event {
+        Event::WriteBack | Event::Material => {}
+        Event::InstanceLists if force_instances => {}
+        _ => return Access::Other,
+    }
+    if !whole || drained || started != cut {
         Access::Protected
-    } else if !direct {
+    } else if !direct || event == Event::InstanceLists {
         Access::Queued
     } else if event == Event::Material {
         Access::MaterialDirect
@@ -209,6 +224,7 @@ pub(super) fn snapshot(event: Event, len: usize, room: bool) -> Access {
     let candidate = match event {
         Event::WriteBack if len == SNAPSHOT_BYTES => Access::Snapshot,
         Event::Material if (1..=MAX_MATERIAL).contains(&len) => Access::MaterialSnapshot,
+        Event::InstanceLists if (1..=MAX_INSTANCE_LIST).contains(&len) => Access::InstanceSnapshot,
         _ => return Access::Queued,
     };
     if room { candidate } else { Access::NoRoom }
@@ -243,31 +259,30 @@ mod tests {
     #[test]
     fn only_whole_writebacks_between_submissions() {
         let w = Event::WriteBack;
-        assert_eq!(access(w, true, true, false, 17, 17), Access::Direct);
-        assert_eq!(access(w, true, false, false, 17, 17), Access::Queued);
+        assert_eq!(access(w, true, true, false, 17, 17, false), Access::Direct);
+        assert_eq!(access(w, true, false, false, 17, 17, false), Access::Queued);
         for direct in [true, false] {
-            assert_eq!(access(w, false, direct, false, 17, 17), Access::Protected);
-            assert_eq!(access(w, true, direct, true, 17, 17), Access::Protected);
-            assert_eq!(access(w, true, direct, false, 18, 17), Access::Protected);
-            assert_eq!(access(Event::InstanceLists, true, direct, false, 17, 17), Access::Other);
-            assert_eq!(access(Event::Layer, true, direct, false, 17, 17), Access::Other);
+            assert_eq!(access(w, false, direct, false, 17, 17, false), Access::Protected);
+            assert_eq!(access(w, true, direct, true, 17, 17, false), Access::Protected);
+            assert_eq!(access(w, true, direct, false, 18, 17, false), Access::Protected);
+            assert_eq!(access(Event::InstanceLists, true, direct, false, 17, 17, false), Access::Other);
+            assert_eq!(access(Event::Layer, true, direct, false, 17, 17, false), Access::Other);
         }
     }
 
     #[test]
     fn only_bounded_whole_materials_can_pass_on_their_original_route() {
         let m = Event::Material;
-        assert_eq!(access(m, true, true, false, 17, 17), Access::MaterialDirect);
-        assert_eq!(access(m, true, false, false, 17, 17), Access::Queued);
+        assert_eq!(access(m, true, true, false, 17, 17, false), Access::MaterialDirect);
+        assert_eq!(access(m, true, false, false, 17, 17, false), Access::Queued);
         for direct in [true, false] {
-            assert_eq!(access(m, false, direct, false, 17, 17), Access::Protected);
-            assert_eq!(access(m, true, direct, true, 17, 17), Access::Protected);
-            assert_eq!(access(m, true, direct, false, 18, 17), Access::Protected);
+            assert_eq!(access(m, false, direct, false, 17, 17, false), Access::Protected);
+            assert_eq!(access(m, true, direct, true, 17, 17, false), Access::Protected);
+            assert_eq!(access(m, true, direct, false, 18, 17, false), Access::Protected);
         }
         for len in [1, 16, 92, 512] {
             assert_eq!(snapshot(m, len, true), Access::MaterialSnapshot);
             assert_eq!(snapshot(m, len, false), Access::NoRoom);
-            assert_eq!(snapshot(Event::InstanceLists, len, true), Access::Queued);
         }
         for len in [0, 513, MIN_LARGE] {
             assert_eq!(snapshot(m, len, true), Access::Queued);
@@ -275,6 +290,25 @@ mod tests {
         assert_eq!(snapshot(Event::WriteBack, 512, true), Access::Queued);
         assert_eq!(snapshot(Event::WriteBack, 92, true), Access::Snapshot);
         assert_eq!(snapshot(Event::WriteBack, 92, false), Access::NoRoom);
+    }
+
+    #[test]
+    fn instance_lists_only_pass_as_bounded_forced_snapshots() {
+        let event = Event::InstanceLists;
+        for direct in [true, false] {
+            assert_eq!(access(event, true, direct, false, 17, 17, false), Access::Other);
+            assert_eq!(access(event, true, direct, false, 17, 17, true), Access::Queued);
+            assert_eq!(access(event, false, direct, false, 17, 17, true), Access::Protected);
+            assert_eq!(access(event, true, direct, true, 17, 17, true), Access::Protected);
+            assert_eq!(access(event, true, direct, false, 18, 17, true), Access::Protected);
+        }
+        for len in [4, 92, 416, 512] {
+            assert_eq!(snapshot(event, len, true), Access::InstanceSnapshot);
+            assert_eq!(snapshot(event, len, false), Access::NoRoom);
+        }
+        for len in [0, 513, MIN_LARGE] {
+            assert_eq!(snapshot(event, len, true), Access::Queued);
+        }
     }
 
     #[test]
@@ -328,6 +362,8 @@ mod tests {
             (Some(span.end..span.end + 16), Access::MaterialSnapshot),
             (Some(next..next + 513), Access::MaterialDirect),
             (Some(next..next + 513), Access::MaterialSnapshot),
+            (Some(span.end..span.end + 4), Access::InstanceSnapshot),
+            (Some(next..next + 513), Access::InstanceSnapshot),
             (None, Access::Other), // cut, drain or ownership
         ];
         let count = cases.len() as u64;
@@ -345,6 +381,8 @@ mod tests {
                     assert!(slot.enter(next..next + SNAPSHOT_BYTES, Access::Snapshot).is_none());
                     assert!(slot.enter(next..next + 512, Access::MaterialDirect).is_none());
                     assert!(slot.enter(next..next + 512, Access::MaterialSnapshot).is_none());
+                    assert!(slot.enter(next..next + 4, Access::InstanceSnapshot).is_none());
+                    assert!(slot.enter(next..next + 512, Access::InstanceSnapshot).is_none());
                     assert!(slot.busy());
                     assert!(slot.wait.is_none());
                     if let Some(span) = range {
@@ -353,7 +391,7 @@ mod tests {
                         assert!(wait.start != 0 && wait.end >= wait.start);
                         assert_eq!((wait.from, wait.to), (span.start as u64, span.end as u64));
                         assert_eq!((wait.owner_from, wait.owner_to), (1, MIN_LARGE as u64 + 1));
-                        if matches!(access, Access::MaterialDirect | Access::MaterialSnapshot) {
+                        if matches!(access, Access::MaterialDirect | Access::MaterialSnapshot | Access::InstanceSnapshot) {
                             let reason = if span.len() == 513 { Reason::Size } else { Reason::Stripe };
                             assert_eq!(wait.reason, reason as u64);
                         }
@@ -379,11 +417,12 @@ mod tests {
         assert_eq!(slot.counts.blocked, count - 1);
         assert_eq!(slot.counts.material_direct, count);
         assert_eq!(slot.counts.material_queued, count);
-        assert_eq!(slot.counts.stripe, 4);
+        assert_eq!(slot.counts.instances_queued, 2 * count);
+        assert_eq!(slot.counts.stripe, 5);
         assert_eq!(slot.counts.no_room, 1);
         assert_eq!(slot.counts.queued, 1);
         assert_eq!(slot.counts.protected, 1);
-        assert_eq!(slot.counts.other, 7);
+        assert_eq!(slot.counts.other, 8);
         assert_eq!(slot.counts.barriers, 1);
     }
 }

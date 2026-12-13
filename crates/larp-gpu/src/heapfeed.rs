@@ -1503,7 +1503,7 @@ impl Feed {
         if self.overlap.consider(to - from) {
             use overlap::Access;
             let mut access = overlap::access(
-                event, whole, eligible, self.drained.is_some(), crate::host::started(), direct::current_cut(),
+                event, whole, eligible, self.drained.is_some(), crate::host::started(), direct::current_cut(), instances,
             );
             // Only relax waiting for COPY. Keep the original eligibility and
             // queue path, including the pending stripe and QUEUED publication.
@@ -3448,6 +3448,7 @@ pub(crate) fn line(frames: f64) {
             barriers = c.barriers, passed92 = c.passed92, no_room = c.no_room, stripe = c.stripe,
             queued = c.queued, protected = c.protected, other = c.other,
             material_direct = c.material_direct, material_queued = c.material_queued,
+            instances_queued = c.instances_queued,
             "heapfeed: large direct totals since start");
     }
     if queue_instances() {
@@ -3746,8 +3747,13 @@ mod coalesce_tests {
     use super::*;
 
     #[test]
-    fn queued_92_snapshot_reuses_both_vectors_and_preserves_order() {
-        let n = overlap::SNAPSHOT_BYTES;
+    fn queued_snapshot_reuses_both_vectors_and_preserves_order() {
+        for n in [overlap::SNAPSHOT_BYTES, 4, 416, 512] {
+            check_snapshot(n);
+        }
+    }
+
+    fn check_snapshot(n: usize) {
         let mut f = Feed::new();
         assert!(!f.snapshot_room(n));
         f.scratch = Vec::with_capacity(n + 1);
@@ -3762,7 +3768,7 @@ mod coalesce_tests {
         f.recompute_pending_bounds();
         assert!(f.snapshot_room(n));
         let before = (f.scratch.as_ptr(), f.pending_small.as_ptr());
-        let mut src = [0x79u8; overlap::SNAPSHOT_BYTES + 16];
+        let mut src = vec![0x79u8; n + 16];
         let base = src.as_ptr() as usize;
         f.append_small(base, base + 16, base + 16 + n);
         src.fill(0);
@@ -3779,8 +3785,13 @@ mod coalesce_tests {
     }
 
     #[test]
-    fn queued_92_snapshot_never_forces_a_flush_even_with_spare_capacity() {
-        let n = overlap::SNAPSHOT_BYTES;
+    fn queued_snapshot_never_forces_a_flush_even_with_spare_capacity() {
+        for n in [overlap::SNAPSHOT_BYTES, 4, 416, 512] {
+            check_snapshot_limits(n);
+        }
+    }
+
+    fn check_snapshot_limits(n: usize) {
         let mut f = Feed::new();
         f.scratch = Vec::with_capacity(SCRATCH_CAP + n);
         f.pending_small = Vec::with_capacity(MAX_PENDING_WRITES + 1);
