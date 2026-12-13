@@ -3250,10 +3250,10 @@ pub(crate) fn line(frames: f64) {
     lie_line(frames);
     direct::line(frames);
     // Missing a sample on contention loses no counts. Log outside the lock.
-    if queue_instances() {
+    if tracing::enabled!(target: "larp_gpu::host", tracing::Level::DEBUG) && queue_instances() {
         let probe = FEED.try_lock().ok().and_then(|feed| feed.instance_probe);
         let Some(p) = probe else { return };
-        tracing::info!(target: "larp_gpu::host", ranges = p.ranges, bytes = p.bytes,
+        tracing::debug!(target: "larp_gpu::host", ranges = p.ranges, bytes = p.bytes,
             redirected = p.redirected, redirected_bytes = p.redirected_bytes,
             "heapfeed: instance lists queued since start");
     }
