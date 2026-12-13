@@ -12,14 +12,15 @@ On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** 
 
 | Download | When to use it |
 |---|---|
-| [**FULL** · Windows x64](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip) | First install or switching from another fork. Includes the launcher, runtime DLLs, Streamline and compiled replacement shaders. |
+| [**FULL** · Windows x64](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-FULL.zip) | First install or switching from another fork. Includes startup scripts, D3D12, FSR and compiled replacement shaders. The first launch offers to install the NVIDIA runtimes. |
 | [**UPDATE** · Windows x64](https://github.com/thehexieoss/soda/releases/download/v1.1.2/soda-v1.1.2-windows-UPDATE.zip) | Refresh an existing compatible soda installation. Keeps your settings, saves and cache. |
 | [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.2/SHA256SUMS.txt) | Verify the downloaded ZIP using `Get-FileHash` in PowerShell. |
 
 1. Extract **FULL** to a new folder outside the game directory. Choose the file ending in `-FULL.zip` under [release assets](https://github.com/thehexieoss/soda/releases/tag/v1.1.2). GitHub's automatic source archives require a build.
 2. Open `Larp` and run `configure.cmd`. Choose the folder containing `game_scarlett_master.exe`.
-3. Run `series-x.cmd` for the profile used in our benchmark, or `series-s.cmd` for a lighter profile. Allow the initial shader and pipeline warm-up to finish.
-4. Press **F10** for graphics and controls. Start with **DLSS Performance** at 4K. Adjust the frame cap and streaming budget in `options.ini`.
+3. Run `series-x.cmd` for the profile used in our benchmark, or `series-s.cmd` for a lighter profile.
+4. For DLSS and Streamline, press **Y** when prompted. The startup script downloads one [official NVIDIA ZIP](https://github.com/NVIDIA-RTX/Streamline/releases/tag/v2.14.16) (276 MB) and verifies the archive and each installed file with SHA-256. Press **N** to skip setup for this launch and use FSR. [Offline installation](docs/releases.md#nvidia-runtime-setup) is also supported.
+5. Allow the initial shader and pipeline warm-up to finish. Press **F10** for graphics and controls. Start with **DLSS Performance** at 4K. Adjust the frame cap and streaming budget in `options.ini`.
 
 The executable stays named `larp.exe` for compatibility with launchers and driver profiles. Keep `bin`, `data` and `cache` together. Back up `data` before migrating saves. See the [release guide](docs/releases.md) for updates and verification.
 
@@ -112,7 +113,9 @@ LARP_IEEE_MUL=1
 | **Sharpening** | Choose RCAS, CAS or NVIDIA Image Scaling under **DLSS sharpening filter**. Set **Upscaler sharpening** to zero to disable sharpening. |
 | **Frame Generation (FG)** | On supported hardware, select the DLSS frame generator and choose a multiplier in **F10**. Leave FG off when comparing rendered FPS. |
 
-The Windows FULL package includes Streamline 2.14.16 in `bin\streamline`. To try the parallel presentation path, add `LARP_FG_BACKEND=streamline-parallel` to `user.env`, restart and enable DLSS Frame Generation. For standard Streamline, use `LARP_FG_BACKEND=streamline`. Remove the override to return control to the menu. The backend setting controls **frame generation**. RR uses NGX independently.
+Both Windows archives omit the NVIDIA DLLs. The [PowerShell setup script](tools/install-nvidia.ps1) installs Streamline 2.14.16 in `bin\streamline` and DLSS 310.9.16 in `bin\dlss`. It checks the installed files locally on subsequent starts. Once verified, these files need no further downloads.
+
+To try the parallel presentation path, add `LARP_FG_BACKEND=streamline-parallel` to `user.env`, restart and enable DLSS Frame Generation. For standard Streamline, use `LARP_FG_BACKEND=streamline`. Remove the override to return control to the menu. The backend setting controls **frame generation**. RR uses NGX independently.
 
 ## Compatibility and troubleshooting
 
@@ -135,7 +138,7 @@ With the default Cargo target directory, this produces `target\release\larp.exe`
 
 ### Running a source build in place
 
-Copy the `D3D12` and `dlss` directories from the Windows FULL package's `Larp\bin` into `target\release`. Copy `streamline` or `fsr` too if you use those backends. Run the following in a fresh PowerShell session from the repository root, replacing the example path with your own.
+Copy `D3D12` and `fsr` from the Windows FULL package’s `Larp\bin` into `target\release`. If you want NVIDIA features, run the [NVIDIA setup](docs/releases.md#nvidia-runtime-setup) in the extracted package first, then copy `dlss` and `streamline` from the same directory into `target\release`. Run the following in a fresh PowerShell session from the repository root, replacing the example path with your own.
 
 ```powershell
 $env:LARP_SHADER_REPLACE = (Resolve-Path .\target\shader-replace).Path
