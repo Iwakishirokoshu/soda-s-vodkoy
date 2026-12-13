@@ -2061,7 +2061,6 @@ impl HostHeap {
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;

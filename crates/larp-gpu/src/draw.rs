@@ -5396,6 +5396,10 @@ impl State {
         }
         trace.slots = slots.len();
         trace.selected = stamp();
+        let probe = trace.start != 0 && crate::shadow::refresh_probe::pending();
+        if probe {
+            crate::shadow::refresh_probe::begin();
+        }
         // Whether the device was there before the pass: a view that removes
         // it is named below.
         static GONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -5501,6 +5505,7 @@ impl State {
                 picks.put(index, now);
             }
         }
+        let sweep = probe.then(crate::shadow::refresh_probe::finish).flatten();
         // Per host copy, the span its picked views cover ([`Picks`]' own).
         let views = picks.views;
         trace.mirrored = stamp();
@@ -5548,6 +5553,26 @@ impl State {
         #[cfg(feature = "diagnostics")]
         for (shadow, from, len) in deferred_holds {
             shadow.owned_use(list, from, len, Ask::sized(Who::HeapViews, len));
+        }
+        // No descriptor, registry or logging calls under either the list
+        // or the picks lock. HeapPass still serializes the sweeps.
+        if trace.refresh == 1
+            && let Some(sweep) = sweep
+            && let Some((shadow, from, to)) = flat.iter().find(|(s, ..)| !s.only_held())
+        {
+            let matching = {
+                let kept = HEAP_PICKS.lock().unwrap_or_else(|e| e.into_inner());
+                kept.as_ref()
+                    .and_then(|heaps| heaps.get(&(std::ptr::from_ref(host) as usize)))
+                    .into_iter()
+                    .flat_map(|p| p.slots.iter())
+                    .filter_map(|(&index, slot)| {
+                        let (s, lo, hi) = slot.copy.as_ref()?;
+                        std::sync::Arc::ptr_eq(s, shadow).then_some((index, (*lo, *hi), slot.watch, slot.entry))
+                    })
+                    .collect()
+            };
+            sweep.report(frame, id, heap, host, (shadow, *from, *to), matching);
         }
         pass.finish();
         trace.record(frame, id);

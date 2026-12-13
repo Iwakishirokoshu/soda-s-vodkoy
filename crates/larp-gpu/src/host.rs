@@ -16774,6 +16774,9 @@ impl HostList {
                         }
                     });
                     batch.add(shadow, *address, *len, *ask);
+                    if crate::shadow::refresh_probe::claim(shadow, self) {
+                        batch.entry(shadow).probe = true;
+                    }
                     continue;
                 }
                 Step::Exact(shadow, address, len, ask) => {
@@ -16873,6 +16876,7 @@ struct Batch {
 
 /// What a batch has gathered for one copy.
 struct Gathered {
+    probe: bool,
     shadow: std::sync::Arc<crate::shadow::Shadow>,
     /// The span that covers its plain refreshes (`Step::Refresh`; `from >
     /// to`: none).
@@ -16897,6 +16901,7 @@ impl Batch {
             None => {
                 self.index.insert(key, self.refreshes.len());
                 self.refreshes.push(Gathered {
+                    probe: false,
                     shadow: shadow.clone(),
                     from: usize::MAX,
                     to: 0,
@@ -16971,6 +16976,9 @@ impl Batch {
             let started = std::time::Instant::now();
             let copied = shadow.update(*from, to - from);
             let us = started.elapsed().as_micros() as u64;
+            if gathered.probe {
+                crate::shadow::refresh_probe::flushed(*from, *to, copied, us);
+            }
             #[cfg(feature = "diagnostics")]
             if why {
                 crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);

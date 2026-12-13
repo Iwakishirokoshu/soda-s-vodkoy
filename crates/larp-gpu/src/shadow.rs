@@ -54,6 +54,7 @@ use crate::watch::PAGE;
 
 /// `LARP_OBJECT_DIRECT=1` (opt-in, default off): buffer objects written in place.
 pub(crate) mod objdirect;
+pub(crate) mod refresh_probe;
 
 /// `LARP_OBJECT_DIRECT`'s line with the frame line, when in use.
 pub(crate) fn object_direct_line(frames: f64) {
@@ -2105,7 +2106,6 @@ impl Shadow {
     }
 
     /// The copy's own number (see the field).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -2140,7 +2140,6 @@ impl Shadow {
     }
 
     /// Whether the copy is a window of memory in no known buffer.
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn window(&self) -> bool {
         self.window
     }
@@ -5564,6 +5563,7 @@ fn mirrored(start: u64, len: u64) -> Option<Shadow> {
 /// window outside buffers ([`loose`]).
 #[track_caller]
 fn missed<M: std::ops::Deref<Target = Buffers>>(map: M, address: u64, end: u64, len: u64) -> Option<Arc<Shadow>> {
+    refresh_probe::missed(&map, address, end);
     // The miss count (`crate::bufobj`): an ask in the two heaps that
     // finds no registered object, and whether it begins inside a
     // registered buffer and ends beyond it.
