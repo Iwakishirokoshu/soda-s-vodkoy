@@ -226,6 +226,11 @@ pub(super) fn cut_locked(number: u64) {
     CUT.fetch_max(number, Relaxed);
 }
 
+/// Read under the same FEED lock, for the upload trace only.
+pub(super) fn trace_cut() -> u64 {
+    CUT.load(Relaxed)
+}
+
 /// The meter's line (`heapfeed::line`), when in use.
 pub(super) fn line(frames: f64) {
     let c: [u64; 6] = std::array::from_fn(|i| COUNTS[i].swap(0, Relaxed));

@@ -586,6 +586,9 @@ struct Feed {
     // Set and cleared only under FEED. After the held run took its copies,
     // a new writeback must go with the next batch until CUT catches up.
     drained: Option<(u64, QueueProbe)>,
+    // Upload trace only, protected by FEED. Retain across small writes so all
+    // contenders (including an overtaken waiter) can observe the last release.
+    last_large_release: u64,
     queued: Vec<Queued>,
     /// Deferred title-memory byte ranges `[from, to)` announced via [`written`]
     /// since the last submission; sorted, coalesced (bridging small non-`cards_own`
@@ -997,6 +1000,7 @@ impl Feed {
             direct: 0,
             instance_probe: None,
             drained: None,
+            last_large_release: 0,
             queued: Vec::new(),
             dirty: Vec::new(),
             pending_small: Vec::new(),
@@ -1420,6 +1424,28 @@ impl Feed {
         }
         self.push_queued(buffer, offset, arena, (from - start) as u64, queued, pad_bytes);
         Some(Owed { src: from, dst: data, len })
+    }
+
+    /// Keep a disjoint write whole, without constructing a list of fragments.
+    /// On overlap, snapshot the parts before mutating the feed as before.
+    #[inline]
+    fn for_write_parts<E>(
+        &mut self,
+        from: usize,
+        to: usize,
+        mut visit: impl FnMut(&mut Self, usize, usize) -> Result<(), E>,
+    ) -> Result<(), E> {
+        if from >= to {
+            return Ok(());
+        }
+        let own = &self.cards_own;
+        if own.is_empty() || to <= own[0].0 || from >= own[own.len() - 1].1 || disjoint(from, to, own) {
+            return visit(self, from, to);
+        }
+        for (a, b) in outside(from, to, own) {
+            visit(self, a, b)?;
+        }
+        Ok(())
     }
 
     /// Decide and publish under FEED. Keep the usual eligibility check so
@@ -2236,13 +2262,12 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
-    // 13b: only sample the immediate writeback path seen on the recording workers.
-    let mut sample = if event == Event::WriteBack { crate::submit_trace::uploads::Feed::sample(len) } else { None };
+    // A retry enters with Made and gets a new wait interval, never a second Y sample.
+    use crate::submit_trace::uploads::{Feed as Probe, Interval};
     loop {
+        let (mut sample, request) = Probe::begin(len, event == Event::WriteBack && made.is_none());
         let mut feed = feed();
-        if let Some(p) = sample.as_mut() {
-            p.acquired = crate::queue::system_timestamp();
-        }
+        let observe = Probe::acquired(&mut sample, request, end - at, feed.last_large_release);
         let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let Some(heap) = &feed.heap else {
             drop(feed);
@@ -2258,7 +2283,7 @@ pub fn written(address: usize, len: usize, event: Event) {
         let mut owed: Option<Owed> = None;
         if from < to {
             let mut kept = 0;
-            for (a, b) in outside(from, to, &feed.cards_own) {
+            wanted = feed.for_write_parts(from, to, |feed, a, b| {
                 match feed.announce(start..heap_end, a, b, event, &mut made, direct::may) {
                     Ok(route) => {
                         if let Some(p) = sample.as_mut() {
@@ -2288,13 +2313,11 @@ pub fn written(address: usize, len: usize, event: Event) {
                         if let Feed { follow, model: Some(model), .. } = &mut *feed {
                             follow.stated(a, b, event, model, start);
                         }
+                        Ok(())
                     }
-                    Err(want) => {
-                        wanted = Some((want, a));
-                        break;
-                    }
+                    Err(want) => Err((want, a)),
                 }
-            }
+            }).err();
             // The card's own bytes passed over in this section.
             let passed = wanted.as_ref().map_or(to, |w| w.1) - from;
             if kept < passed {
@@ -2311,7 +2334,19 @@ pub fn written(address: usize, len: usize, event: Event) {
             owed.take();
         }
         let taking = owed.map(|owed| UNFINISHED.begin(&mut feed, owed));
+        let interval = observe.map(|large| Interval {
+            event: event as u64,
+            large,
+            from: from.clamp(start, heap_end).saturating_sub(start) as u64,
+            to: to.clamp(start, heap_end).saturating_sub(start) as u64,
+            started: crate::host::started(),
+            cut: direct::trace_cut(),
+            drained: feed.drained.as_ref().map_or(0, |(number, _)| *number),
+        });
         let release = sample.as_ref().map(|_| crate::queue::system_timestamp());
+        if let (Some(true), Some(t)) = (observe, release) {
+            feed.last_large_release = t;
+        }
         drop(feed);
         let released = release.map(|_| crate::queue::system_timestamp());
         if let Some(held) = held {
@@ -2320,9 +2355,9 @@ pub fn written(address: usize, len: usize, event: Event) {
         if let Some(taking) = taking {
             taking.take();
         }
-        if let (Some(p), Some(release), Some(released)) = (sample.take(), release, released) {
+        if let (Some(p), Some(release), Some(released)) = (sample, release, released) {
             // Both the title cache hook and the final draw record use WriteBack.
-            p.emit(len, release, released, wanted.is_some(), std::panic::Location::caller().line());
+            p.emit(len, release, released, wanted.is_some(), std::panic::Location::caller().line(), interval);
         }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
@@ -3656,6 +3691,40 @@ mod coalesce_tests {
         }
         let p = feed.instance_probe.unwrap();
         assert_eq!((p.ranges, p.bytes, p.redirected, p.redirected_bytes), (2, 8, 1, 4));
+    }
+
+    #[test]
+    fn immediate_write_parts_match_subtraction_and_resume_at_first_unaccepted_byte() {
+        let mut f = Feed::new();
+        // Empty map, both touching edges, interior gaps, full coverage and
+        // enough fragments to spill out of the inline array.
+        for n in 0..=7 {
+            f.cards_own = (0..n).map(|k| (4 * k + 2, 4 * k + 4)).collect();
+            for from in 0..=31 {
+                for to in from..=31 {
+                    let expected: Vec<_> = outside(from, to, &f.cards_own).into_iter().collect();
+                    for fail in 0..=expected.len() {
+                        let mut accepted = Vec::new();
+                        let result = f.for_write_parts(from, to, |_, a, b| {
+                            if accepted.len() == fail {
+                                return Err(a);
+                            }
+                            accepted.push((a, b));
+                            Ok(())
+                        });
+                        assert_eq!(result.err(), expected.get(fail).map(|p| p.0));
+                        assert_eq!(accepted, expected[..fail]);
+                        if let Err(at) = result {
+                            f.for_write_parts(at, to, |_, a, b| {
+                                accepted.push((a, b));
+                                Ok::<_, ()>(())
+                            }).unwrap();
+                        }
+                        assert_eq!(accepted, expected);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

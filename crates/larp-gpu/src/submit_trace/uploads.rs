@@ -1,4 +1,4 @@
-//! Temporary CNF 13a/b probe. Retire LARP_UPLOAD_TRACE after measuring the
+//! Temporary CNF 13a/b and 13g probe. Retire LARP_UPLOAD_TRACE after measuring the
 //! open snapshot and write-back paths. All rows use the existing async writer.
 //! No mapped-memory reads, hashing, or waiting on the log consumer.
 use super::{Event, OUT, detail, now, publish, tid};
@@ -96,27 +96,73 @@ pub(crate) struct Feed {
     pub pieces: u64,
 }
 
+/// Heap-relative request, clipped to the mapping, before subtracting GPU
+/// ownership. Treat partial, split and retried attempts conservatively.
+pub(crate) struct Interval {
+    pub event: u64,
+    pub large: bool,
+    pub from: u64,
+    pub to: u64,
+    pub started: u64,
+    pub cut: u64,
+    pub drained: u64,
+}
+
 impl Feed {
+    // Keep Y at one sample per 64 original WriteBack calls. I needs the
+    // request time even on unsampled attempts, including staging retries.
     #[inline]
-    pub(crate) fn sample(len: usize) -> Option<Self> {
+    pub(crate) fn begin(len: usize, sample_writeback: bool) -> (Option<Self>, u64) {
         if !enabled() {
-            return None;
+            return (None, 0);
         }
-        SAMPLE.with(|cell| {
+        if !sample_writeback {
+            return (None, now());
+        }
+        let sample = SAMPLE.with(|cell| {
             let mut s = cell.get();
             let sample = s.next(len);
             cell.set(s);
-            sample.then(|| Self { sequence: s.sequence, total: s.bytes, start: now(), ..Self::default() })
-        })
+            sample.then(|| Self { sequence: s.sequence, total: s.bytes, ..Self::default() })
+        });
+        (sample, now())
+    }
+
+    /// Called just inside FEED. Record large requests and every immediate
+    /// writer whose wait may intersect one. A tie is possible at QPC precision.
+    #[inline]
+    pub(crate) fn acquired(sample: &mut Option<Self>, request: u64, remaining: usize, last_release: u64) -> Option<bool> {
+        if request == 0 {
+            return None;
+        }
+        let large = remaining >= 1 << 20;
+        let observe = large || request <= last_release;
+        if observe || sample.is_some() {
+            let acquired = now();
+            let p = sample.get_or_insert_with(Self::default);
+            p.start = request;
+            p.acquired = acquired;
+        }
+        observe.then_some(large)
     }
 
     // One timing per sampled announcement, even on a staging retry. Stop at
     // the first unlock and explicitly mark incomplete attempts.
-    pub(crate) fn emit(self, len: usize, release: u64, released: u64, retry: bool, caller: u32) {
-        if let Some(out) = OUT.get() {
+    pub(crate) fn emit(self, len: usize, release: u64, released: u64, retry: bool, caller: u32, interval: Option<Interval>) {
+        let Some(out) = OUT.get() else { return };
+        let thread = tid() as u64;
+        if self.sequence != 0 {
             let row = detail::Row::WriteBack([
-                tid() as u64, self.sequence, self.total, len as u64, self.start, self.acquired,
+                thread, self.sequence, self.total, len as u64, self.start, self.acquired,
                 release, released, self.direct, self.queued, self.pieces, retry as u64, caller as u64,
+            ]);
+            publish(out, Event::Detail(row));
+        }
+        if let Some(i) = interval {
+            let row = detail::Row::Interval([
+                thread, i.event, caller as u64, i.large as u64, i.from, i.to,
+                self.start, self.acquired, release, released, self.direct, self.queued,
+                self.pieces, retry as u64, i.started, i.cut, i.drained,
             ]);
             publish(out, Event::Detail(row));
         }
@@ -126,6 +172,24 @@ impl Feed {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn trace_large_and_all_potential_waiters_without_inventing_y_samples() {
+        let mut p = None;
+        assert_eq!(Feed::acquired(&mut p, 0, 1 << 20, 100), None);
+        assert_eq!(Feed::acquired(&mut p, 101, (1 << 20) - 1, 100), None);
+        assert!(p.is_none());
+        for (request, len, large) in [(101, 1 << 20, true), (99, 4, false), (100, 8, false)] {
+            let mut p = None;
+            assert_eq!(Feed::acquired(&mut p, request, len, 100), Some(large));
+            let p = p.unwrap();
+            assert_eq!((p.sequence, p.start), (0, request));
+        }
+        let mut p = Some(Feed { sequence: 23, total: 1024, ..Feed::default() });
+        assert_eq!(Feed::acquired(&mut p, 101, 128, 100), None);
+        let p = p.unwrap();
+        assert_eq!((p.sequence, p.total, p.start), (23, 1024, 101));
+    }
+
     #[test]
     fn one_writeback_sample_per_block_with_exact_cumulative_counts() {
         let mut s = Sampler { state: 1387, ..Sampler::default() };
