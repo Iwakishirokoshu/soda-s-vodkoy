@@ -184,6 +184,20 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// Five vehicle mesh programs checked on 32-lane hosts. Use the complete
+/// container key, since other uses of the same code can have different layouts.
+pub(super) fn vehicle_mesh() -> bool {
+    super::host_uses_wave32()
+        && matches!(
+            current_hash(),
+            0x0a2e_a81c_a59d_6510
+                | 0x18bb_b989_c875_c8fb
+                | 0xfd08_d25a_8c75_5b78
+                | 0x29f7_805f_fefc_2e63
+                | 0x867e_5203_05f7_03b2
+        )
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {

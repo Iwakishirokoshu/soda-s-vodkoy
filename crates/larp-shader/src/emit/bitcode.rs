@@ -961,6 +961,35 @@ impl Module {
         (rpo, preds, idom)
     }
 
+    // Restrict the extra motion to a raw SRV with properties {11, 0}.
+    // The fold still checks that every operand is loop invariant and only
+    // considers instructions from the unconditional original entry block.
+    fn mesh_raw_srv_load(&self, id: u32) -> bool {
+        let Op::Call(f, args) = &self.insts[id as usize].op else {
+            return false;
+        };
+        let &[opcode, V::Inst(handle), _, _, _, _] = args.as_slice() else {
+            return false;
+        };
+        if self.funcs[*f as usize].name != "dx.op.rawBufferLoad.f32" || self.int_value(opcode) != Some(139) {
+            return false;
+        }
+        let Op::Call(ann, p) = &self.insts[handle as usize].op else {
+            return false;
+        };
+        let &[annotate, _, V::Const(props)] = p.as_slice() else {
+            return false;
+        };
+        if self.funcs[*ann as usize].name != "dx.op.annotateHandle" || self.int_value(annotate) != Some(216) {
+            return false;
+        }
+        let Const::Aggregate(fields) = &self.consts[props as usize].1 else {
+            return false;
+        };
+        matches!(fields.as_slice(), &[kind, flags]
+            if self.int_value(V::Const(kind)) == Some(11) && self.int_value(V::Const(flags)) == Some(0))
+    }
+
     /// Waves of 32 (`Shader::try_fold_mesh_wave32`): folds a `32 * passes`-thread mesh shader
     /// (`passes in 2..=4`) into a single 32-lane warp (`[32, 1, 1]`) executing `passes`
     /// iterations (`flat = lane + iter * 32`), hoisting `setMeshOutputCounts`, `lane`, and
@@ -1132,12 +1161,13 @@ impl Module {
 
         let mut hoisted: HashSet<u32> = HashSet::new();
         let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
+        let vehicle = super::by_hash::vehicle_mesh();
         for inst_id in old_body {
             if inst_id == counts_inst || tid_insts.contains(&inst_id) {
                 continue;
             }
-            let pure = self.class(&effects, inst_id) == opt::Effect::Pure;
-            let mut deps_ok = pure;
+            let mut deps_ok = self.class(&effects, inst_id) == opt::Effect::Pure
+                || (vehicle && self.mesh_raw_srv_load(inst_id));
             if deps_ok {
                 for_each_operand(&self.insts[inst_id as usize].op, |v| {
                     if let V::Inst(dep) = v
@@ -1913,6 +1943,60 @@ impl Writer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vehicle_mesh_hoists_only_unconditional_invariant_raw_srv_reads() {
+        use crate::emit::{by_hash, lower::TEST_HOST_WAVE32, shader::Shader};
+        struct Reset(Option<bool>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOST_WAVE32.set(self.0);
+            }
+        }
+        let _guard = Reset(TEST_HOST_WAVE32.replace(Some(true)));
+        let target = 0x0a2e_a81c_a59d_6510;
+        for hash in [target, 0x72da_0ba1_efae_c1e0] {
+            let _key = by_hash::enter_hash(hash);
+            let mut s = Shader::new(false);
+            let b = s.entry;
+            let n = s.m.i32(128);
+            s.op(b, "setMeshOutputCounts", Attr::NoUnwind, s.t.void, 168, &[n, n]);
+            let tid = s.op(b, "flattenedThreadIdInGroup.i32", Attr::ReadNone, s.t.i32, 96, &[]);
+            let srv = s.root_srv_handle(0);
+            let uav = s.root_uav_handle(1);
+            let zero = s.m.i32(0);
+            let four = s.m.i32(4);
+            let mask = s.m.i8(1);
+            let undef = s.m.undef(s.t.i32);
+            let cond = s.m.cmp(b, pred::IULT, tid, four);
+            let branch = s.m.new_block();
+            let exit = s.m.new_block();
+            let mut read = |block, h, offset| {
+                let args = [h, offset, undef, mask, four];
+                let V::Inst(i) = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args)
+                else {
+                    unreachable!()
+                };
+                i
+            };
+            let uniform = read(b, srv, zero);
+            let varying = read(b, srv, tid);
+            let writable = read(b, uav, zero);
+            let conditional = read(branch, srv, four);
+            s.m.terminate(b, Term::CondBr(cond, branch, exit));
+            s.m.terminate(branch, Term::Br(exit));
+            s.m.terminate(exit, Term::Ret);
+            assert!(s.m.fold_mesh_wave32(4, s.t.i32));
+            let entry = &s.m.blocks[b].body;
+            assert_eq!(entry.contains(&uniform), hash == target);
+            for id in [varying, writable, conditional] {
+                assert!(!entry.contains(&id));
+            }
+        }
+        let _key = by_hash::enter_hash(target);
+        TEST_HOST_WAVE32.set(Some(false));
+        assert!(!by_hash::vehicle_mesh());
+    }
 
     #[test]
     fn writer_record_bytes_and_finish_match_reference() {
