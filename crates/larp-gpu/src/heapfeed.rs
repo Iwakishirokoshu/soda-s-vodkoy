@@ -1287,6 +1287,47 @@ impl Feed {
         }
     }
 
+    #[inline]
+    fn buffers_small(&self, len: usize) -> bool {
+        self.heap.is_some() && coalesce_on() && len <= SMALL_MAX
+    }
+
+    /// The caller holds FEED from this check through queue(). Both the
+    /// snapshot and its metadata must fit without flushing or growing a Vec.
+    #[inline]
+    fn snapshot_room(&self, len: usize) -> bool {
+        let n = self.pending_small.len();
+        let used = self.scratch.len();
+        !pending_over_cap(n, used, len)
+            && n < self.pending_small.capacity()
+            && len <= self.scratch.capacity() - used
+    }
+
+    #[inline]
+    fn append_small(&mut self, start: usize, from: usize, to: usize) {
+        let byte_len = to - from;
+        let scratch_off = self.scratch.len();
+        take_append(from, &mut self.scratch, byte_len);
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
+        }
+        let at = (from - start) as u64;
+        self.pending_min_at = self.pending_min_at.min(at);
+        self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
+        self.pending_small.push(SmallWrite {
+            at,
+            scratch_off: scratch_off as u32,
+            len: byte_len as u32,
+        });
+        if self.direct != 0 {
+            direct::queued(from - start, to - start);
+        }
+        if self.pending_small.len() == 1 {
+            QUEUED.store(true, Ordering::Release);
+        }
+    }
+
     /// Upload memory for title bytes `[from, to)` of the heap, and their
     /// copy queued; the bytes are owed (`None`: taken already, with the
     /// check), to be taken before the lock is let go or under
@@ -1298,30 +1339,11 @@ impl Feed {
     fn queue(&mut self, start: usize, end: usize, from: usize, to: usize, made: &mut Option<Made>) -> Result<Option<Owed>, Want> {
         let byte_len = to - from;
         debug_assert!(byte_len > 0);
-        if self.heap.is_some() && coalesce_on() && byte_len <= SMALL_MAX {
+        if self.buffers_small(byte_len) {
             if pending_over_cap(self.pending_small.len(), self.scratch.len(), byte_len) {
                 self.flush_pending(made)?;
             }
-            let scratch_off = self.scratch.len();
-            take_append(from, &mut self.scratch, byte_len);
-            #[cfg(feature = "diagnostics")]
-            if let Some(model) = &mut self.model {
-                model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
-            }
-            let at = (from - start) as u64;
-            self.pending_min_at = self.pending_min_at.min(at);
-            self.pending_max_end = self.pending_max_end.max(at + byte_len as u64);
-            self.pending_small.push(SmallWrite {
-                at,
-                scratch_off: scratch_off as u32,
-                len: byte_len as u32,
-            });
-            if self.direct != 0 {
-                direct::queued(from - start, to - start);
-            }
-            if self.pending_small.len() == 1 {
-                QUEUED.store(true, Ordering::Release);
-            }
+            self.append_small(start, from, to);
             return Ok(None);
         }
         // Preserve strict chronological ordering only when the direct large
@@ -1478,10 +1500,16 @@ impl Feed {
         let instances = event == Event::InstanceLists && self.instance_probe.is_some();
         let post_drain = event == Event::WriteBack && self.drained.is_some();
         if self.overlap.consider(to - from) {
-            let independent = overlap::allowed(
+            use overlap::Access;
+            let mut access = overlap::access(
                 event, whole, eligible, self.drained.is_some(), crate::host::started(), direct::current_cut(),
             );
-            if let Some(permit) = self.overlap.enter(from - start..to - start, independent) {
+            // Only relax waiting for COPY. Keep the original eligibility and
+            // queue path, including the pending stripe and QUEUED publication.
+            if access == Access::Queued && to - from == overlap::SNAPSHOT_BYTES && self.buffers_small(to - from) {
+                access = if self.snapshot_room(to - from) { Access::Snapshot } else { Access::NoRoom };
+            }
+            if let Some(permit) = self.overlap.enter(from - start..to - start, access) {
                 let dst = (self.direct + (from - start)) as *mut u8;
                 // Reserve next-cut marks now. The cut and all overlapping
                 // announcements must acquire the permit before using them.
@@ -3412,7 +3440,8 @@ pub(crate) fn line(frames: f64) {
         let c = feed.overlap.counts;
         drop(feed);
         tracing::info!(target: "larp_gpu::host", large = c.large, passed = c.passed, blocked = c.blocked,
-            barriers = c.barriers, "heapfeed: large direct totals since start");
+            barriers = c.barriers, passed92 = c.passed92, no_room = c.no_room, stripe = c.stripe,
+            queued = c.queued, protected = c.protected, other = c.other, "heapfeed: large direct totals since start");
     }
     if queue_instances() {
         let probe = FEED.try_lock().ok().and_then(|feed| feed.instance_probe);
@@ -3708,6 +3737,56 @@ pub(crate) fn send(host: &crate::host::Host, number: u64, held_graphics: bool) {
 #[cfg(test)]
 mod coalesce_tests {
     use super::*;
+
+    #[test]
+    fn queued_92_snapshot_reuses_both_vectors_and_preserves_order() {
+        let n = overlap::SNAPSHOT_BYTES;
+        let mut f = Feed::new();
+        assert!(!f.snapshot_room(n));
+        f.scratch = Vec::with_capacity(n + 1);
+        assert!(!f.snapshot_room(n)); // no metadata slot
+        f.pending_small = Vec::with_capacity(2);
+        // Fill to one byte short, then leave exactly enough space.
+        f.scratch.resize(f.scratch.capacity() - n + 1, 0x11);
+        assert!(!f.snapshot_room(n));
+        f.scratch.pop();
+        let used = f.scratch.len();
+        f.pending_small.push(SmallWrite { at: 0, len: used as u32, scratch_off: 0 });
+        f.recompute_pending_bounds();
+        assert!(f.snapshot_room(n));
+        let before = (f.scratch.as_ptr(), f.pending_small.as_ptr());
+        let mut src = [0x79u8; overlap::SNAPSHOT_BYTES + 16];
+        let base = src.as_ptr() as usize;
+        f.append_small(base, base + 16, base + 16 + n);
+        src.fill(0);
+        assert_eq!((f.scratch.as_ptr(), f.pending_small.as_ptr()), before);
+        assert_eq!(f.pending_small.len(), 2);
+        assert_eq!((f.pending_small[0].at, f.pending_small[0].scratch_off), (0, 0));
+        let w = &f.pending_small[1];
+        assert_eq!((w.at, w.scratch_off, w.len), (16, used as u32, n as u32));
+        assert!(f.scratch[..used].iter().all(|&b| b == 0x11));
+        assert!(f.scratch[used..].iter().all(|&b| b == 0x79));
+        assert_eq!((f.pending_min_at, f.pending_max_end), (0, (16 + n) as u64));
+        assert!(f.queued.is_empty());
+        assert!(!f.snapshot_room(n));
+    }
+
+    #[test]
+    fn queued_92_snapshot_never_forces_a_flush_even_with_spare_capacity() {
+        let n = overlap::SNAPSHOT_BYTES;
+        let mut f = Feed::new();
+        f.scratch = Vec::with_capacity(SCRATCH_CAP + n);
+        f.pending_small = Vec::with_capacity(MAX_PENDING_WRITES + 1);
+        f.scratch.resize(SCRATCH_CAP - n, 0);
+        assert!(f.snapshot_room(n));
+        f.scratch.push(1);
+        assert!(!f.snapshot_room(n));
+        f.scratch.clear();
+        f.pending_small.resize(MAX_PENDING_WRITES, SmallWrite { at: 0, len: 1, scratch_off: 0 });
+        assert!(!f.snapshot_room(n));
+        f.pending_small.pop();
+        assert!(f.snapshot_room(n));
+    }
 
     #[test]
     fn instance_probe_redirects_only_instance_lists_and_counts_successful_ranges() {

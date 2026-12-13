@@ -1,12 +1,25 @@
 //! LARP_HEAP_DIRECT_OVERLAP=1. One whole, large direct write may keep
-//! exclusive ownership of its stripes while releasing FEED. Only a small,
-//! independent direct write can pass it. The caller still copies synchronously.
+//! exclusive ownership of its stripes while releasing FEED. Small independent
+//! direct writes and bounded 92-byte CPU snapshots can pass it. The caller
+//! still copies synchronously.
 use super::{Event, Owed, direct};
 use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 const MIN_LARGE: usize = 8 << 20;
 const MAX_SMALL: usize = 64 << 10;
+pub(super) const SNAPSHOT_BYTES: usize = 92;
+
+/// Only Direct can start a reservation. Snapshot stays on the queued route.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Access {
+    Direct,
+    Snapshot,
+    NoRoom,
+    Queued,
+    Protected,
+    Other,
+}
 
 // Lock order FEED -> COPY. Once FEED has been released, the copier only
 // touches its reserved bytes and releases COPY. No reacquisition of FEED,
@@ -19,6 +32,12 @@ pub(super) struct Counts {
     pub passed: u64,
     pub blocked: u64,
     pub barriers: u64,
+    pub passed92: u64,
+    pub no_room: u64,
+    pub stripe: u64,
+    pub queued: u64,
+    pub protected: u64,
+    pub other: u64,
 }
 
 pub(super) struct Slot {
@@ -34,7 +53,10 @@ impl Slot {
         Self {
             enabled: false,
             pending: None,
-            counts: Counts { large: 0, passed: 0, blocked: 0, barriers: 0 },
+            counts: Counts {
+                large: 0, passed: 0, blocked: 0, barriers: 0,
+                passed92: 0, no_room: 0, stripe: 0, queued: 0, protected: 0, other: 0,
+            },
             #[cfg(test)]
             joining: None,
         }
@@ -75,19 +97,29 @@ impl Slot {
     // Called with FEED held, after the usual eligibility and ownership checks.
     // The span is heap-relative. A cut cannot advance under our feet.
     #[inline]
-    pub fn enter(&mut self, span: Range<usize>, independent: bool) -> Option<Permit> {
+    pub fn enter(&mut self, span: Range<usize>, access: Access) -> Option<Permit> {
         if self.busy() {
-            if independent && span.len() <= MAX_SMALL
-                && direct::separate_stripes(self.pending.as_ref().unwrap(), &span)
-            {
-                self.counts.passed += 1;
-                return None;
+            let separate = direct::separate_stripes(self.pending.as_ref().unwrap(), &span);
+            match access {
+                Access::Direct if separate && span.len() <= MAX_SMALL => {
+                    self.counts.passed += 1;
+                    return None;
+                }
+                Access::Snapshot if separate && span.len() == SNAPSHOT_BYTES => {
+                    self.counts.passed92 += 1;
+                    return None;
+                }
+                Access::Snapshot | Access::Direct if !separate => self.counts.stripe += 1,
+                Access::NoRoom => self.counts.no_room += 1,
+                Access::Queued => self.counts.queued += 1,
+                Access::Protected => self.counts.protected += 1,
+                _ => self.counts.other += 1,
             }
             self.counts.blocked += 1;
             self.join();
             return None;
         }
-        if self.enabled && independent && span.len() >= MIN_LARGE {
+        if self.enabled && access == Access::Direct && span.len() >= MIN_LARGE {
             let guard = COPY.lock().unwrap_or_else(|e| e.into_inner());
             self.pending = Some(span);
             self.counts.large += 1;
@@ -103,8 +135,16 @@ impl Slot {
 }
 
 #[inline]
-pub(super) fn allowed(event: Event, whole: bool, direct: bool, drained: bool, started: u64, cut: u64) -> bool {
-    event == Event::WriteBack && whole && direct && !drained && started == cut
+pub(super) fn access(event: Event, whole: bool, direct: bool, drained: bool, started: u64, cut: u64) -> Access {
+    if event != Event::WriteBack {
+        Access::Other
+    } else if !whole || drained || started != cut {
+        Access::Protected
+    } else if direct {
+        Access::Direct
+    } else {
+        Access::Queued
+    }
 }
 
 // The heap and its mapping are installed once and held by FED for the run.
@@ -134,15 +174,17 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn only_whole_direct_writebacks_between_submissions() {
+    fn only_whole_writebacks_between_submissions() {
         let w = Event::WriteBack;
-        assert!(allowed(w, true, true, false, 17, 17));
-        assert!(!allowed(w, false, true, false, 17, 17));
-        assert!(!allowed(w, true, false, false, 17, 17));
-        assert!(!allowed(w, true, true, true, 17, 17));
-        assert!(!allowed(w, true, true, false, 18, 17));
-        assert!(!allowed(Event::InstanceLists, true, true, false, 17, 17));
-        assert!(!allowed(Event::Layer, true, true, false, 17, 17));
+        assert_eq!(access(w, true, true, false, 17, 17), Access::Direct);
+        assert_eq!(access(w, true, false, false, 17, 17), Access::Queued);
+        for direct in [true, false] {
+            assert_eq!(access(w, false, direct, false, 17, 17), Access::Protected);
+            assert_eq!(access(w, true, direct, true, 17, 17), Access::Protected);
+            assert_eq!(access(w, true, direct, false, 18, 17), Access::Protected);
+            assert_eq!(access(Event::InstanceLists, true, direct, false, 17, 17), Access::Other);
+            assert_eq!(access(Event::Layer, true, direct, false, 17, 17), Access::Other);
+        }
     }
 
     #[test]
@@ -172,22 +214,31 @@ mod tests {
         let mut slot = Slot::new();
         let span = 1..MIN_LARGE + 1; // both end stripes are only partially written
         assert!(!slot.consider(MIN_LARGE));
-        assert!(slot.enter(span.clone(), true).is_none());
+        assert!(slot.enter(span.clone(), Access::Direct).is_none());
         slot.enabled = true;
-        assert!(slot.enter(0..MIN_LARGE - 1, true).is_none());
-        assert!(slot.enter(span.clone(), false).is_none());
+        assert!(slot.enter(0..MIN_LARGE - 1, Access::Direct).is_none());
+        assert!(slot.enter(span.clone(), Access::Queued).is_none());
         let next = MIN_LARGE + MAX_SMALL;
         // The second thread owns the whole slot (as a writer or a submitter
         // would under FEED) while the first one finishes without borrowing it.
-        for (range, eligible) in [
-            (Some(0..1), true),                         // same stripe
-            (Some(next..next + MAX_SMALL + 1), true),  // too large to pass
-            (Some(next..next + MIN_LARGE), true),      // second large request
-            (Some(next..next + 1), false),             // staging or protected
-            (None, false),                             // cut, drain or ownership
-        ] {
+        let small = next..next + SNAPSHOT_BYTES;
+        let cases = [
+            (Some(0..1), Access::Direct),
+            (Some(next..next + MAX_SMALL + 1), Access::Direct),
+            (Some(next..next + MIN_LARGE), Access::Direct),
+            (Some(small.clone()), Access::Queued),
+            (Some(small.clone()), Access::NoRoom),
+            (Some(small.clone()), Access::Protected),
+            (Some(small.clone()), Access::Other),
+            (Some(span.end..span.end + SNAPSHOT_BYTES), Access::Snapshot),
+            (Some(next..next + SNAPSHOT_BYTES - 1), Access::Snapshot),
+            (Some(next..next + SNAPSHOT_BYTES + 1), Access::Snapshot),
+            (None, Access::Other), // cut, drain or ownership
+        ];
+        let count = cases.len() as u64;
+        for (range, access) in cases {
             dst.fill(0);
-            let permit = slot.enter(span.clone(), true).unwrap();
+            let permit = slot.enter(span.clone(), Access::Direct).unwrap();
             let bytes = Owed { src: src.as_ptr() as usize, dst: dst.as_mut_ptr(), len: dst.len() };
             let copy = CopyOut { permit, bytes };
             let (tx, rx) = channel();
@@ -195,10 +246,11 @@ mod tests {
             std::thread::scope(|scope| {
                 let slot = &mut slot;
                 let worker = scope.spawn(move || {
-                    assert!(slot.enter(next..next + MAX_SMALL, true).is_none());
+                    assert!(slot.enter(next..next + MAX_SMALL, Access::Direct).is_none());
+                    assert!(slot.enter(next..next + SNAPSHOT_BYTES, Access::Snapshot).is_none());
                     assert!(slot.busy());
                     if let Some(span) = range {
-                        assert!(slot.enter(span, eligible).is_none());
+                        assert!(slot.enter(span, access).is_none());
                     } else {
                         slot.barrier();
                     }
@@ -215,9 +267,15 @@ mod tests {
             });
             assert!(dst == src);
         }
-        assert_eq!(slot.counts.large, 5);
-        assert_eq!(slot.counts.passed, 5);
-        assert_eq!(slot.counts.blocked, 4);
+        assert_eq!(slot.counts.large, count);
+        assert_eq!(slot.counts.passed, count);
+        assert_eq!(slot.counts.passed92, count);
+        assert_eq!(slot.counts.blocked, count - 1);
+        assert_eq!(slot.counts.stripe, 2);
+        assert_eq!(slot.counts.no_room, 1);
+        assert_eq!(slot.counts.queued, 1);
+        assert_eq!(slot.counts.protected, 1);
+        assert_eq!(slot.counts.other, 5);
         assert_eq!(slot.counts.barriers, 1);
     }
 }
