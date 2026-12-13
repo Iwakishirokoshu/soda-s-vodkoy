@@ -390,7 +390,19 @@ impl HeapViews {
     }
 }
 
+// E joins S.id to the first blocker, even when S.early_code reports success.
+// The remaining columns are per-title-slot masks, not physical list indices.
+pub(crate) fn early_limit(mut fields: [u64; 26]) {
+    if let Some(out) = OUT.get() {
+        fields[0] = issuer();
+        if fields[0] != 0 {
+            publish(out, Event::Detail(Row::EarlyLimit(fields)));
+        }
+    }
+}
+
 pub(super) enum Row {
+    EarlyLimit([u64; 26]),
     HeapViews([u64; 26]),
     Timeline([u64; 9]),
     Sweep([u64; 5]),
@@ -407,6 +419,7 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#E\tissuer\thead\tprefix\tstop\treason\tstart\tend\tchecked\treviewed\tvalue32\tvalue64\tgpu_clock\tsystem_clock\tmapped\tquery\tother\twrite_end\tbacks\treadbacks\tkeep\thorizon\trr\twrites\tshared\toverlap\talias32")?;
     writeln!(w, "#W\tframe\tlist\ttid\tstart\tscan\tscanned\tselected\tmirrored\tsnapshot\tbatched\tend\tfirst\tchanges_lost\tended_lost\twatches\tjoined\tslots\tbefore\tcopies\trebuilt\trefresh\tplain\tfed\tuploaded\tmask_rejects\texact_checks")?;
     writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
     writeln!(w, "#D\trelease\tlists\tweight\tweighted\tends\tgpu\tsetup\twrite_end\tvalue\ttimestamp\tmapped\tquery\tbacks\treadbacks\tkeep\thorizon\trr\thudless")?;
@@ -443,6 +456,7 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::EarlyLimit(v) => line(w, 'E', &v),
             Self::HeapViews(v) => line(w, 'W', &v),
             Self::Timeline(v) => line(w, 'T', &v),
             Self::Sweep(v) => line(w, 'L', &v),
@@ -532,6 +546,7 @@ mod tests {
         for row in [
             Row::Timeline([FrameMark::Origin as u64, 51, 45, 28, 0, 100, 102, 110, 115]),
             Row::Sweep([7, 51, 104, 0, 110]),
+            Row::EarlyLimit([5; 26]),
             Row::HeldPlan([7; 7]),
             Row::HeldRejected([7; 18]),
             Row::HeapPlan([8, 77, 800, 1, 1, 2, 3, 4, 5]),

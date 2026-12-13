@@ -7,6 +7,8 @@ use crate::queues::GRAPHICS;
 use crate::submit_trace;
 use std::sync::MutexGuard;
 
+mod review;
+
 /// Stable numeric codes in the submission trace (0 not tried, 1 sent).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 #[repr(u64)]
@@ -105,7 +107,11 @@ fn independent(s: &Summary) -> Result<(), Refusal> {
     Ok(())
 }
 
-fn eligible(ready: &[This], pending: &PendingWrites) -> Result<usize, Refusal> {
+fn eligible(
+    ready: &[This],
+    pending: &PendingWrites,
+    review: &mut Option<review::Boundary>,
+) -> Result<usize, Refusal> {
     let head = ready.iter().position(|l| l.is_null()).ok_or(Refusal::AlreadyReady)?;
     if head == 0 {
         return Err(Refusal::HeadBusy);
@@ -129,6 +135,7 @@ fn eligible(ready: &[This], pending: &PendingWrites) -> Result<usize, Refusal> {
     };
     pending.check(&written)?;
     let mut length = 0;
+    let mut stop = head;
     let mut reason = Refusal::Empty;
     let mut work = false;
     for (index, &list) in ready[..head].iter().enumerate() {
@@ -144,16 +151,19 @@ fn eligible(ready: &[This], pending: &PendingWrites) -> Result<usize, Refusal> {
                 || d.rr_snapshot.is_some()
                 || !d.held.is_empty()
         }) {
+            stop = index;
             reason = Refusal::SideEffect;
             break;
         }
         let info = super::summary(hosts(), Some((&written, &by_copy)));
         if let Err(why) = independent(&info) {
+            stop = index;
             reason = why;
             break;
         }
         if pending.overlaps(&info) {
             // Lists before the first alias are still independent.
+            stop = index;
             reason = Refusal::WriteOverlap;
             break;
         }
@@ -161,6 +171,11 @@ fn eligible(ready: &[This], pending: &PendingWrites) -> Result<usize, Refusal> {
         if work {
             length = index + 1;
         }
+    }
+    if host::queue_probe::enabled() {
+        // Move the existing dependency snapshot. Do not query the live line
+        // again after the first group changes it.
+        *review = Some(review::Boundary { head, prefix: length, stop, reason, written, by_copy });
     }
     if length == 0 { Err(reason) } else { Ok(length) }
 }
@@ -189,10 +204,17 @@ pub(crate) fn send(
     if !crate::queue::early_graphics(queue) {
         return Err(Refusal::Queue);
     }
-    let prefix = eligible(ready, pending)?;
-    if done() {
-        return Err(Refusal::AlreadyReady);
-    }
+    let mut review = None;
+    let choice = eligible(ready, pending, &mut review);
+    let prefix = match choice {
+        Ok(prefix) if !done() => prefix,
+        other => {
+            if let Some(boundary) = review {
+                boundary.record(ready, pending);
+            }
+            return Err(other.err().unwrap_or(Refusal::AlreadyReady));
+        }
+    };
 
     // From here on both halves go through the ordinary late path. Do not
     // run the idle sweep under submitted or while a tail is translating.
@@ -201,6 +223,9 @@ pub(crate) fn send(
     let trace = submit_trace::early_prep(ready.len(), start, acquired, prefix);
     let (taken, order) = crate::list::detach(&ready[..prefix]);
     let graphics = host.execute_late_locked(&mut submitted, taken, order, GRAPHICS, [0; 2]);
+    if let Some(boundary) = review {
+        boundary.record(ready, pending);
+    }
     Ok(Sent {
         submitted,
         host,
@@ -286,7 +311,7 @@ mod tests {
     #[test]
     fn never_send_past_a_hole_or_without_work() {
         let empty = PendingWrites::default();
-        assert_eq!(eligible(&[std::ptr::null()], &empty), Err(Refusal::HeadBusy));
-        assert_eq!(eligible(&[], &empty), Err(Refusal::AlreadyReady));
+        assert_eq!(eligible(&[std::ptr::null()], &empty, &mut None), Err(Refusal::HeadBusy));
+        assert_eq!(eligible(&[], &empty, &mut None), Err(Refusal::AlreadyReady));
     }
 }
