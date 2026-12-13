@@ -83,6 +83,36 @@ fn batch_matches_scalar_bytes_alignment_overlap_and_trim() {
 }
 
 #[test]
+fn batch_publishes_all_aligned_offsets_from_a_nonzero_base() {
+    let mut feed = Feed::new();
+    let (made, upload) = fake::arena();
+    let prefix = feed.staging.cut_from(19, &mut Some(made)).ok().unwrap();
+    feed.staging.taken(prefix.arena, 0);
+    drop(prefix);
+
+    // Alternate exact and padded pieces, recorded in reverse address order.
+    let lengths = [1, 16, 17, 63, 64, 65];
+    for i in (0..732).rev() {
+        snapshot(&mut feed, (i * 128) as u64, &[i as u8; 65][..lengths[i % lengths.len()]]);
+    }
+    assert!(feed.flush_snapshots(&mut None, 0, 0, true).is_ok());
+    let copies = feed.drain(&Unfinished::new(), Vec::new(), 5);
+    assert_eq!(copies.len(), 732);
+    assert!(copies.windows(2).all(|pair| pair[0].seq < pair[1].seq));
+    let mut offset = 32;
+    for (i, copy) in copies.iter().enumerate() {
+        let len = lengths[i % lengths.len()];
+        assert_eq!((copy.at, copy.offset, copy.pieces), ((i * 128) as u64, offset, 1));
+        assert_eq!(sent(&upload, copy), [i as u8; 65][..len]);
+        offset += len.next_multiple_of(16) as u64;
+    }
+    drop(feed);
+    assert_eq!(upload.references.load(SeqCst), 1);
+    drop(copies);
+    assert_eq!(upload.references.load(SeqCst), 0);
+}
+
+#[test]
 fn batch_retries_only_the_suffix_after_an_exact_arena_fill() {
     let mut feed = Feed::new();
     let (made, first) = fake::arena();

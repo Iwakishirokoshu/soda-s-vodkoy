@@ -1094,8 +1094,10 @@ impl Feed {
                 UploadSource::Shared(Arc::new(buffer))
             };
             let mut delta = 0;
-            let end = index + 1 + extra;
-            for (n, block) in blocks[index..end].iter().enumerate() {
+            // Stream the entire reservation before any per-copy Arc or SEQ
+            // atomics interrupt the write-combined stores.
+            let last = index + extra;
+            for block in &blocks[index..=last] {
                 let block_len = (block.end - block.start) as usize;
                 // SAFETY: cut_from reserved the head, extend_cut reserved every
                 // subsequent block at precisely these aligned offsets in it.
@@ -1132,17 +1134,19 @@ impl Feed {
                         std::ptr::copy_nonoverlapping(self.block_buf.as_ptr(), data, block_len);
                     }
                 }
-                let at = offset + delta;
-                // Keep one seq and one piece for each original block. The last
-                // one takes the source by move, including the single-cut path.
-                if n == extra {
-                    self.push_queued(source, at, arena, block.start, block_len as u64, 0);
-                    break;
-                }
-                self.push_queued(source.clone(), at, arena, block.start, block_len as u64, 0);
                 delta += Staging::piece(block_len as u64);
             }
-            index = end;
+            // Publish under the same feed lock, before the next cut can ask
+            // for a retry. The last (or only) block takes the source by move.
+            let mut at = offset;
+            for block in &blocks[index..last] {
+                let len = block.end - block.start;
+                self.push_queued(source.clone(), at, arena, block.start, len, 0);
+                at += Staging::piece(len);
+            }
+            let tail = &blocks[last];
+            self.push_queued(source, at, arena, tail.start, tail.end - tail.start, 0);
+            index = last + 1;
         }
         crate::submit_trace::detail::staging(flush_start, blocks.len(), cuts);
         writes.clear();
