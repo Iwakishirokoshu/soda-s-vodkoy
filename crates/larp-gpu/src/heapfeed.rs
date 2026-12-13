@@ -708,6 +708,27 @@ fn take(src: usize, dst: *mut u8, len: usize) {
     }
 }
 
+/// Appends `len` bytes copied from title memory `src` onto `dst` without
+/// pre-zeroing the reserved tail on the normal non-faulting path.
+fn take_append(src: usize, dst: &mut Vec<u8>, len: usize) {
+    dst.reserve(len);
+    let start = dst.len();
+    let ptr = dst.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+    if crate::safecopy::copy_known(src as *const u8, ptr, len) {
+        // SAFETY: reserve made room beyond the initialized prefix. copy_known
+        // returned success only after writing every byte of the disjoint tail.
+        unsafe { dst.set_len(start + len) };
+        return;
+    }
+    count(FAULTED, 1);
+    // A fault can leave a partial copy. Initialize the entire tail before
+    // lending it to read_title, which can itself fail after a partial read.
+    dst.resize(start + len, 0);
+    if !crate::host::read_title(src as *const u8, &mut dst[start..start + len]) {
+        dst[start..start + len].fill(0);
+    }
+}
+
 /// Whether a consecutive queued copy `(arena, offset, at, len)` from the same
 /// staging arena buffer can be coalesced into the previous entry `(prev_arena,
 /// prev_offset, prev_at, prev_len, prev_pieces)` without introducing any gap.
@@ -1242,9 +1263,7 @@ impl Feed {
                 self.flush_pending(made)?;
             }
             let scratch_off = self.scratch.len();
-            self.scratch.resize(scratch_off + byte_len, 0);
-            // SAFETY: `scratch` is normal cached RAM of length `scratch_off + byte_len`.
-            take(from, unsafe { self.scratch.as_mut_ptr().add(scratch_off) }, byte_len);
+            take_append(from, &mut self.scratch, byte_len);
             #[cfg(feature = "diagnostics")]
             if let Some(model) = &mut self.model {
                 model[from - start..to - start].copy_from_slice(&self.scratch[scratch_off..scratch_off + byte_len]);
