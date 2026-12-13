@@ -1162,13 +1162,13 @@ impl Module {
 
         let mut hoisted: HashSet<u32> = HashSet::new();
         let mut old_entry_body: Vec<u32> = Vec::with_capacity(old_body.len());
-        let vehicle = super::by_hash::vehicle_mesh();
+        let hoist_srv = super::by_hash::hoist_mesh_raw_srv(passes);
         for inst_id in old_body {
             if inst_id == counts_inst || tid_insts.contains(&inst_id) {
                 continue;
             }
             let mut deps_ok = self.class(&effects, inst_id) == opt::Effect::Pure
-                || (vehicle && self.mesh_raw_srv_load(inst_id));
+                || (hoist_srv && self.mesh_raw_srv_load(inst_id));
             if deps_ok {
                 for_each_operand(&self.insts[inst_id as usize].op, |v| {
                     if let V::Inst(dep) = v
@@ -1946,7 +1946,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn vehicle_mesh_hoists_only_unconditional_invariant_raw_srv_reads() {
+    fn selected_meshes_hoist_only_unconditional_invariant_raw_srv_reads() {
         use crate::emit::{by_hash, lower::TEST_HOST_WAVE32, shader::Shader};
         struct Reset(Option<bool>);
         impl Drop for Reset {
@@ -1955,8 +1955,12 @@ mod tests {
             }
         }
         let _guard = Reset(TEST_HOST_WAVE32.replace(Some(true)));
-        let target = 0x0a2e_a81c_a59d_6510;
-        for hash in [target, 0x72da_0ba1_efae_c1e0] {
+        let vehicle = 0x0a2e_a81c_a59d_6510;
+        let trees = 0xadc5_c689_b055_2cc2;
+        let grass = 0xdf4b_2c77_98c1_4c90;
+        let cascade = 0xff2a_fa5e_9a46_0ff0;
+        let other = trees ^ 1;
+        for hash in [vehicle, trees, grass, cascade, other] {
             let _key = by_hash::enter_hash(hash);
             let mut s = Shader::new(false);
             let b = s.entry;
@@ -1972,7 +1976,7 @@ mod tests {
             let cond = s.m.cmp(b, pred::IULT, tid, four);
             let branch = s.m.new_block();
             let exit = s.m.new_block();
-            let mut read = |block, h, offset| {
+            let read = |s: &mut Shader, block, h, offset| {
                 let args = [h, offset, undef, mask, four];
                 let V::Inst(i) = s.op(block, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args)
                 else {
@@ -1980,23 +1984,31 @@ mod tests {
                 };
                 i
             };
-            let uniform = read(b, srv, zero);
-            let varying = read(b, srv, tid);
-            let writable = read(b, uav, zero);
-            let conditional = read(branch, srv, four);
+            let uniform = read(&mut s, b, srv, zero);
+            let field = s.m.extract(b, V::Inst(uniform), 0);
+            let offset = s.m.cast(b, Cast::Bitcast, field, s.t.i32);
+            let dependent = read(&mut s, b, srv, offset);
+            let varying = read(&mut s, b, srv, tid);
+            let writable = read(&mut s, b, uav, zero);
+            let conditional = read(&mut s, branch, srv, four);
             s.m.terminate(b, Term::CondBr(cond, branch, exit));
             s.m.terminate(branch, Term::Br(exit));
             s.m.terminate(exit, Term::Ret);
             assert!(s.m.fold_mesh_wave32(4, s.t.i32));
             let entry = &s.m.blocks[b].body;
-            assert_eq!(entry.contains(&uniform), hash == target);
+            assert_eq!(entry.contains(&uniform), hash != other);
+            assert_eq!(entry.contains(&dependent), hash != other);
+            assert_eq!(by_hash::vehicle_mesh(), hash == vehicle);
+            assert_eq!(by_hash::hoist_mesh_raw_srv(3), hash == vehicle);
             for id in [varying, writable, conditional] {
                 assert!(!entry.contains(&id));
             }
         }
-        let _key = by_hash::enter_hash(target);
         TEST_HOST_WAVE32.set(Some(false));
-        assert!(!by_hash::vehicle_mesh());
+        for hash in [vehicle, trees, grass, cascade, other] {
+            let _key = by_hash::enter_hash(hash);
+            assert!(!by_hash::hoist_mesh_raw_srv(4));
+        }
     }
 
     #[test]

@@ -198,6 +198,28 @@ pub(super) fn vehicle_mesh() -> bool {
         )
 }
 
+/// Only the raw SRV hoist is shared with vegetation and cascades. Keep
+/// vehicle-specific lowering (including mbcnt) scoped to vehicle_mesh().
+pub(super) fn hoist_mesh_raw_srv(passes: u32) -> bool {
+    vehicle_mesh()
+        || (passes == 4
+            && super::host_uses_wave32()
+            && matches!(
+                current_hash(),
+                // Trees
+                0xadc5_c689_b055_2cc2
+                    | 0x89a6_2261_7919_c92a
+                    | 0xfe66_0f2d_6d57_de76
+                    | 0x9037_76ba_469c_8bac
+                    // Grass
+                    | 0xdf4b_2c77_98c1_4c90
+                    | 0xa6a6_702e_5c2a_8ba9
+                    // Cascaded shadows
+                    | 0xff2a_fa5e_9a46_0ff0
+                    | 0x9b33_0a4c_15bc_3e97
+            ))
+}
+
 /// What is done differently for a program.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Rule {
