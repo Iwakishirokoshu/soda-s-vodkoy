@@ -943,6 +943,9 @@ impl Shader {
             if gather_constants && passes & super::bitcode::opt::FIXED != 0 {
                 self.m.hoist_gather_constants();
             }
+            if self.pixel {
+                self.m.fold_shadow_discards(super::by_hash::current_hash());
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
