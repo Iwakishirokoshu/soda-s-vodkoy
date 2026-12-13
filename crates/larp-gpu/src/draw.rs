@@ -516,7 +516,7 @@ pub(crate) struct State {
     /// and batching cache (`HostList::uses_shader_read_batch`).
     tex_reads: TexReadCache,
     /// Host pipelines already noted on `kept_pipelines_list` (avoids repeated
-    /// `used_pipeline` + `keep` mutex locks on repeat PSO binds in one list).
+    /// `used_pipeline` + `keep_pipeline` mutex locks on repeat PSO binds in one list).
     kept_pipelines_list: u64,
     kept_pipelines: crate::host::FastSet<usize>,
     /// Host-side vertex/index buffer views last emitted onto the active host
@@ -4612,6 +4612,14 @@ impl State {
         }
     }
 
+    fn first_pipeline(&mut self, list_id: u64, pso: usize) -> bool {
+        if self.kept_pipelines_list != list_id {
+            self.kept_pipelines_list = list_id;
+            self.kept_pipelines.clear();
+        }
+        self.kept_pipelines.insert(pso)
+    }
+
     /// A descriptor a shader reads through a table: its host slot made if
     /// it changed, constant data copied, textures made readable.
     /// What draws and dispatches share: heaps, our root signature, the
@@ -4685,16 +4693,10 @@ impl State {
                 l.SetPipelineState(&p.pso)
             });
             self.host_pipeline = pso_raw;
-            let list_id = list.id();
-            if self.kept_pipelines_list != list_id {
-                self.kept_pipelines_list = list_id;
-                self.kept_pipelines.clear();
-            }
-            if self.kept_pipelines.insert(pso_raw) {
+            if self.first_pipeline(list.id(), pso_raw) {
                 list.used_pipeline(&p.name);
                 // The title may release the pipeline before it submits the list.
-                list.keep(&p.pso);
-                list.keep(&p.root);
+                list.keep_pipeline((&p.pso).into(), (&p.root).into());
             }
         }
         for stage in &p.stages {
@@ -6594,34 +6596,30 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
-        let ran = self.prepare_for(list, false, true)
-            && match list.list.cast::<ID3D12GraphicsCommandList6>() {
-                Ok(l6) => {
-                    #[cfg(feature = "diagnostics")]
-                    list.note_op(|| self.op_text(format!("mesh {x}"), false));
-                    #[cfg(not(feature = "diagnostics"))]
-                    list.note_program(|| self.program_text("mesh"));
-                    #[cfg(feature = "diagnostics")]
-                    self.draw_bytes(list, None);
-                    #[cfg(feature = "diagnostics")]
-                    let cells = self.cells_before(list);
-                    #[cfg(feature = "diagnostics")]
-                    let recorded = self.record_before(list, false, || format!("mesh {x}"));
-                    // SAFETY: an open list with everything set.
-                    let horizon = if crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("mesh x={x}")) } else { None };
-                    unsafe { l6.DispatchMesh(x, 1, 1) };
-                    if let Some(h) = horizon { h.after(list); }
-                    #[cfg(feature = "diagnostics")]
-                    crate::passrec::after(list, recorded);
-                    #[cfg(feature = "diagnostics")]
-                    self.cells_after(list, cells);
-                    #[cfg(feature = "diagnostics")]
-                    self.note_views(list, false, None);
-                    note_draw(list, false);
-                    true
-                }
-                Err(_) => false,
-            };
+        let ran = self.prepare_for(list, false, true);
+        if ran {
+            #[cfg(feature = "diagnostics")]
+            list.note_op(|| self.op_text(format!("mesh {x}"), false));
+            #[cfg(not(feature = "diagnostics"))]
+            list.note_program(|| self.program_text("mesh"));
+            #[cfg(feature = "diagnostics")]
+            self.draw_bytes(list, None);
+            #[cfg(feature = "diagnostics")]
+            let cells = self.cells_before(list);
+            #[cfg(feature = "diagnostics")]
+            let recorded = self.record_before(list, false, || format!("mesh {x}"));
+            // SAFETY: an open list with everything set.
+            let horizon = if crate::rr::horizon::active() { crate::rr::horizon::probe::before(list,&self.targets,self.pipeline as This, ||format!("mesh x={x}")) } else { None };
+            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if let Some(h) = horizon { h.after(list); }
+            #[cfg(feature = "diagnostics")]
+            crate::passrec::after(list, recorded);
+            #[cfg(feature = "diagnostics")]
+            self.cells_after(list, cells);
+            #[cfg(feature = "diagnostics")]
+            self.note_views(list, false, None);
+            note_draw(list, false);
+        }
         self.queried(list, ran);
         if !ran {
             DROPPED.fetch_add(1, Ordering::Relaxed);
@@ -9656,6 +9654,17 @@ mod fixed_state_tests {
         let mut diff_depth = vp;
         diff_depth.MaxDepth = 0.5;
         assert!(!viewports_eq(&[vp], &[diff_depth]));
+    }
+
+    #[test]
+    fn pipeline_first_use_is_by_object_and_host_recording() {
+        let mut state = State::default();
+        assert!(state.first_pipeline(1, 10));
+        assert!(!state.first_pipeline(1, 10));
+        assert!(state.first_pipeline(1, 20));
+        assert!(!state.first_pipeline(1, 10));
+        assert!(state.first_pipeline(2, 10));
+        assert!(state.first_pipeline(2, 20));
     }
 
     #[test]

@@ -3916,8 +3916,8 @@ fn native_compute_dispatch_with_direct_helpers() {
 pub(crate) struct HostList {
     pub(crate) allocator_kind: usize,
     pub(crate) list: ID3D12GraphicsCommandList,
-    /// The same list as `ID3D12GraphicsCommandList7`, for its `Barrier`
-    /// (`crate::barriers`): cast once when the list is made.
+    /// Queried at creation. Also supplies the inherited mesh, resolve,
+    /// depth-bounds and immediate-write methods without another COM query.
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
@@ -6787,6 +6787,67 @@ impl<K, S: Default> Reuse for std::collections::HashSet<K, S> {
             self.clear();
         }
     }
+}
+
+thread_local! {
+    static SENT_OBJECTS: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Small linear set for one submission, including its open tail. Borrow
+/// storage only on first use and never hold a TLS borrow across callbacks.
+#[derive(Default)]
+struct SentObjects(Vec<usize>);
+
+impl SentObjects {
+    fn insert(&mut self, id: usize) -> bool {
+        if self.0.is_empty() {
+            self.0 = SENT_OBJECTS.try_with(std::cell::RefCell::take).unwrap_or_default();
+        } else if self.0.contains(&id) {
+            return false;
+        }
+        self.0.push(id);
+        true
+    }
+}
+
+impl Drop for SentObjects {
+    fn drop(&mut self) {
+        if self.0.is_empty() || self.0.capacity() > KEEP_BYTES / size_of::<usize>() {
+            return;
+        }
+        self.0.clear();
+        let _ = SENT_OBJECTS.try_with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if self.0.capacity() > slot.capacity() {
+                std::mem::swap(&mut *slot, &mut self.0);
+            }
+        });
+    }
+}
+
+#[test]
+fn sent_objects_reuse_one_snapshot_across_the_tail_and_isolate_nested_calls() {
+    let mut outer = SentObjects::default();
+    assert!(outer.insert(1));
+    let buf = outer.0.as_ptr();
+    {
+        let mut inner = SentObjects::default();
+        assert!(inner.insert(1));
+        assert!(inner.insert(2));
+        assert_ne!(inner.0.as_ptr(), buf);
+    }
+    assert!(!outer.insert(1));
+    assert!(outer.insert(2));
+    assert!(!outer.insert(2));
+    drop(outer);
+    let stored = SENT_OBJECTS.with(|s| s.borrow().as_ptr());
+    drop(SentObjects::default());
+    let mut next = SentObjects::default();
+    assert!(next.insert(1));
+    assert_eq!(next.0.as_ptr(), stored);
+    next.0.reserve(KEEP_BYTES / size_of::<usize>());
+    drop(next);
+    SENT_OBJECTS.with(|s| assert_eq!(s.borrow().capacity(), 0));
 }
 
 impl Drop for Deferred {
@@ -13820,7 +13881,7 @@ impl Host {
         // overlapping copy-queue PCIe DMA with `texture_send`'s CPU & graphics
         // work instead of serializing graphics behind a late copy fence.
         trace_phase(TracePhase::Open);
-        let mut sent_objects: Vec<*const crate::bufobj::Object> = Vec::new();
+        let mut sent_objects = SentObjects::default();
         // One snapshot of open objects for the entire held run, in its
         // original order. A suffix object can be visible via the directory
         // in the first group. Never re-upload it for the second group.
@@ -13833,11 +13894,9 @@ impl Host {
             crate::barriers::submitted(l);
             let used = l.take_open_uses();
             for object in used.iter().filter(|o| o.in_class()) {
-                let ptr = std::sync::Arc::as_ptr(object);
-                if sent_objects.contains(&ptr) {
+                if !sent_objects.insert(Arc::as_ptr(object) as usize) {
                     continue;
                 }
-                sent_objects.push(ptr);
                 crate::bufobj::lock_event(object);
                 if matches!(crate::shadow::object_written(object), crate::bufobj::Closed::Sent) {
                     crate::bufobj::sent_at_submission(object.len as u64);
@@ -13848,6 +13907,7 @@ impl Host {
                 crate::bufobj::submitting(used);
             }
         }
+        drop(sent_objects);
         trace_phase(TracePhase::Readers);
         if crate::bufobj::direct_wanted() {
             let mut reads_directory = false;
@@ -16029,12 +16089,11 @@ impl HostList {
         Some(unsafe { card.unwrap_or(buffer).GetGPUVirtualAddress() })
     }
 
-    /// The budget's words in the card's own memory, if the list can zero
-    /// them itself (`WriteBufferImmediate`). The clamp charges them with
+    /// The budget's words in the card's own memory, zeroed with
+    /// `WriteBufferImmediate`. The clamp charges them with
     /// atomics, at least two in a row for every clamp; in mapped memory on
     /// a card of its own each of them crosses the bus.
     fn make_card_budget(&self) -> Option<ID3D12Resource> {
-        self.list.cast::<ID3D12GraphicsCommandList2>().ok()?;
         let buffer = host()?.uav_buffer(Pool::Bind, 256)?;
         name(&buffer, || "indirect budget".to_owned());
         Some(buffer)
@@ -16044,9 +16103,6 @@ impl HostList {
     /// copy of the budget: common, written as a copy, then left for
     /// unordered access until the list closes ([`HostList::card_budget_out`]).
     fn zero_card_budget(&self, card: &ID3D12Resource) {
-        let Ok(list2) = self.list.cast::<ID3D12GraphicsCommandList2>() else {
-            return;
-        };
         // SAFETY: a live buffer.
         let at = unsafe { card.GetGPUVirtualAddress() };
         let zeros = [0u64, 4, 8, 12, 16, 20, 24, 28, 32, 36].map(|offset| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER {
@@ -16061,7 +16117,7 @@ impl HostList {
                 D3D12_RESOURCE_STATE_COMMON,
                 D3D12_RESOURCE_STATE_COPY_DEST,
             )]);
-            list2.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
+            self.list7.WriteBufferImmediate(zeros.len() as u32, zeros.as_ptr(), None);
             self.list.ResourceBarrier(&[transition(
                 card,
                 D3D12_RESOURCE_STATE_COPY_DEST,
@@ -16223,11 +16279,21 @@ impl HostList {
         self.deferred().held_copy_ids.contains(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
+    /// State::bind filters repeat binds per recording. A pipeline and its
+    /// root both inherit IUnknown, so retain their original interface
+    /// pointers with AddRef. A shared root needs just one hold per list.
+    pub(crate) fn keep_pipeline(&self, pso: &windows::core::IUnknown, root: &windows::core::IUnknown) {
+        let mut deferred = self.deferred();
+        for object in [pso, root] {
+            if deferred.kept_ids.insert(object.as_raw() as usize) {
+                deferred.kept.push(object.clone());
+            }
+        }
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         let mut deferred = self.deferred();
-        // Once per list: a pipeline and its root signature are named at
-        // every change of pipeline, and one hold keeps them.
         if deferred.kept_ids.insert(object.as_raw() as usize)
             && let Ok(object) = object.cast::<windows::core::IUnknown>()
         {
@@ -22834,6 +22900,31 @@ pub(crate) mod pix_test_support {
             barrier_marks: Mutex::default(),
         };
         (host_list, MockListLog { ops, failures })
+    }
+
+    #[test]
+    fn pipeline_pair_holds_survive_owner_release_and_end_at_list_reset() {
+        let (list, log) = mock_host_list();
+        let (a, a_log) = mock_host_list();
+        let (b, b_log) = mock_host_list();
+        let (root, root_log) = mock_host_list();
+        // These interfaces expose only AddRef and Release for this test.
+        // QueryInterface on the mock would fail the unexpected-call check.
+        for pso in [&a, &b, &a] {
+            list.keep_pipeline((&pso.list).into(), (&root.list).into());
+        }
+        assert_eq!(list.deferred().kept.len(), 3);
+        drop((a, b, root));
+        for owner in [&a_log, &b_log, &root_log] {
+            assert_eq!(Arc::strong_count(&owner.ops), 2);
+        }
+        list.clear();
+        for owner in [&a_log, &b_log, &root_log] {
+            assert_eq!(Arc::strong_count(&owner.ops), 1);
+            owner.assert_no_failures();
+        }
+        assert!(list.deferred().kept_ids.is_empty());
+        log.assert_no_failures();
     }
 
     #[test]
