@@ -105,7 +105,7 @@ fn candidate(
             return Err(Skip::Opaque);
         }
         *slot = Part {
-            weight: 1 + d.copies.len() + d.copies_held.len(),
+            weight: 1 + d.copies.len() + d.held_copy_ids.len(),
             end: list.ends_title_list(),
             gpu: !d.kept.is_empty() || !d.textures.is_empty(),
             setup: repeat.syncs,
@@ -207,7 +207,7 @@ impl Plan {
                 let d = list.host().deferred();
                 rest.non_carded_refreshes
                     .iter()
-                    .any(|id| d.copies_held.contains_key(id))
+                    .any(|id| d.held_copy_ids.contains(id))
             })
         {
             // A buffer held without a refresh is still a potential reader.

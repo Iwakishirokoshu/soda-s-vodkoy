@@ -98,12 +98,12 @@ pub(super) fn snapshot(lists: &[Detached]) -> Box<Snapshot> {
     let mut weights = Vec::with_capacity(lists.len());
     for list in lists {
         let d = list.host().deferred();
-        weights.push(1 + d.copies.len() + d.copies_held.len());
+        weights.push(1 + d.copies.len() + d.held_copy_ids.len());
         held.push(
             refreshed
                 .iter()
                 .copied()
-                .filter(|id| d.copies_held.contains_key(id))
+                .filter(|id| d.held_copy_ids.contains(id))
                 .collect(),
         );
     }

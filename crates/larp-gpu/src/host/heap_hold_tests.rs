@@ -46,9 +46,15 @@ fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
         assert_eq!(cache(&single), cache(&batch));
         let a = single.deferred();
         let b = batch.deferred();
-        assert_eq!(a.copies_held.len(), b.copies_held.len());
-        for (key, value) in &a.copies_held {
-            assert!(Arc::ptr_eq(value, &b.copies_held[key]));
+        assert_eq!(a.held_copy_ids, b.held_copy_ids);
+        for held in [&*a, &*b] {
+            assert_eq!(held.direct_readers.len() + held.other_copies.len(), held.held_copy_ids.len());
+            for copy in &copies {
+                let present = held.held_copy_ids.contains(&(Arc::as_ptr(copy) as usize));
+                let has = |v: &[Arc<Shadow>]| v.iter().any(|item| Arc::ptr_eq(item, copy));
+                assert_eq!(has(&held.direct_readers), present && !copy.fed());
+                assert_eq!(has(&held.other_copies), present && copy.fed());
+            }
         }
         assert_eq!(a.open_uses.len(), b.open_uses.len());
         for (x, y) in a.open_uses.iter().zip(&b.open_uses) {
@@ -73,10 +79,8 @@ fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
     let touch = |list| Touch::of(&[list], None, &PreludeNotes::default(), 0).held;
     assert_eq!(touch(&single), touch(&batch));
     assert_eq!(touch(&batch).len(), copies.len());
-    for held in batch.deferred().copies_held.values() {
-        objdirect::note_reader(held, 0, 7);
-        objdirect::note_reader(held, 1, 9);
-    }
+    batch.deferred().note_object_readers(0, 7);
+    batch.deferred().note_object_readers(1, 9);
     for copy in &copies {
         assert_eq!(Arc::strong_count(copy), 3);
         if !copy.fed() {
@@ -88,6 +92,14 @@ fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
     assert!(touch(&batch).is_empty());
     assert!(batch.take_open_uses().is_empty());
     assert!(copies.iter().all(|c| Arc::strong_count(c) == 1));
+    compare(&[&copies[1], &copies[1]]); // Only the fed heap survives this recording.
+    assert!(batch.deferred().direct_readers.is_empty());
+    batch.deferred().note_object_readers(0, 11);
+    compare(&[first, first]);
+    batch.deferred().note_object_readers(0, 12);
+    for (i, copy) in copies.iter().enumerate().filter(|(_, c)| !c.fed()) {
+        assert_eq!(objdirect::prior_readers(copy, 13), if i == 0 { [12, 9] } else { [7, 9] });
+    }
     compare(&all);
     assert_eq!(touch(&batch).len(), copies.len());
     assert!(batch.take_open_uses().is_empty());

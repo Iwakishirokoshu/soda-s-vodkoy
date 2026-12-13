@@ -2189,6 +2189,13 @@ impl Shadow {
         self.uploaded.is_some()
     }
 
+    /// Fixed when the shadow is created, including when a requested
+    /// GPU_UPLOAD mapping fell back to an ordinary buffer.
+    #[inline]
+    pub(crate) fn has_direct_object_mapping(&self) -> bool {
+        self.object_direct.is_some()
+    }
+
     /// An ask of `list` for `asked` bytes at `address` (by `ask`) of a copy
     /// whose card buffer is the layer's ([`Shadow::only_held`]): nothing to
     /// bring up to date; the copy, and with it its buffer, lives until the

@@ -3911,7 +3911,7 @@ pub(crate) struct HostList {
     pub(crate) list7: ID3D12GraphicsCommandList7,
     /// Work for submission time, in recorded order.
     deferred: Mutex<Deferred>,
-    /// Copies the list holds (`Deferred::copies_held`), each at the place
+    /// Copies the list holds (`Deferred::held_copy_ids`), each at the place
     /// its address falls on, 0 for none: [`HostList::hold_copy`] of one of
     /// them returns with no lock. Written with `deferred` locked, and
     /// emptied with it ([`HostList::clear`]), so a copy found here is held.
@@ -6452,9 +6452,12 @@ struct Deferred {
     /// The objects of `kept`, by interface pointer: each is kept once
     /// however often the list's commands name it.
     kept_ids: FastSet<usize>,
-    /// Host copies whose card buffer is the layer's that the list's commands
-    /// read or write, each once, by pointer ([`HostList::hold_copy`]).
-    copies_held: FastMap<usize, std::sync::Arc<crate::shadow::Shadow>>,
+    /// All held copies by pointer for deduplication and dependency checks.
+    /// Each has exactly one owning Arc in one of the following two vectors.
+    held_copy_ids: FastSet<usize>,
+    /// Only mapped objects need reader stamps at submission.
+    direct_readers: Vec<Arc<crate::shadow::Shadow>>,
+    other_copies: Vec<Arc<crate::shadow::Shadow>>,
     /// What else the list's commands need alive until it has run: a DLSS
     /// feature it evaluated (`crate::dlss`).
     held: Vec<Box<dyn std::any::Any + Send>>,
@@ -6558,7 +6561,7 @@ impl DeferredRefreshBatch<'_> {
 
 impl Deferred {
     /// A miss in the list's small direct-mapped cache can still hit the
-    /// owning map. Publish the cache entry only after the list holds the Arc.
+    /// set. Publish the cache entry only after the list holds the Arc.
     #[inline]
     fn hold_uncached(
         &mut self,
@@ -6566,15 +6569,23 @@ impl Deferred {
         shadow: &Arc<crate::shadow::Shadow>,
         lately: &std::sync::atomic::AtomicUsize,
     ) -> bool {
-        let first = match self.copies_held.entry(copy) {
-            std::collections::hash_map::Entry::Vacant(v) => {
-                v.insert(shadow.clone());
-                true
+        let first = self.held_copy_ids.insert(copy);
+        if first {
+            if shadow.has_direct_object_mapping() {
+                self.direct_readers.push(shadow.clone());
+            } else {
+                self.other_copies.push(shadow.clone());
             }
-            std::collections::hash_map::Entry::Occupied(_) => false,
-        };
+        }
         lately.store(copy, Ordering::Relaxed);
         first
+    }
+
+    #[inline]
+    fn note_object_readers(&self, queue: usize, number: u64) {
+        for shadow in &self.direct_readers {
+            crate::shadow::objdirect::note_reader(shadow, queue, number);
+        }
     }
 
     fn note_open_use(&mut self, object: &Arc<crate::bufobj::Object>) -> bool {
@@ -6606,7 +6617,9 @@ impl Deferred {
             upload_bytes,
             kept,
             kept_ids,
-            copies_held,
+            held_copy_ids,
+            direct_readers,
+            other_copies,
             held,
             refreshed,
             textures,
@@ -6634,7 +6647,9 @@ impl Deferred {
         *upload_bytes = 0;
         kept.reuse();
         kept_ids.reuse();
-        copies_held.reuse();
+        held_copy_ids.reuse();
+        direct_readers.reuse();
+        other_copies.reuse();
         held.reuse();
         refreshed.reuse();
         textures.reuse();
@@ -7324,7 +7339,7 @@ impl Touch {
                         _ => {}
                     }
                 }
-                for &key in deferred.copies_held.keys() {
+                for &key in &deferred.held_copy_ids {
                     t.held.insert(key);
                 }
             }
@@ -13731,9 +13746,7 @@ impl Host {
             for list in runs {
                 let deferred = list.deferred();
                 reads_directory |= deferred.textures.contains(&crate::memory::DIRECTORY_USE);
-                for shadow in deferred.copies_held.values() {
-                    crate::shadow::objdirect::note_reader(shadow, queue, this_submission);
-                }
+                deferred.note_object_readers(queue, this_submission);
             }
             if reads_directory {
                 crate::shadow::objdirect::note_directory_reader(queue, this_submission);
@@ -15289,7 +15302,7 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
+                && deferred.held_copy_ids.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
@@ -16100,7 +16113,7 @@ impl HostList {
     /// Diagnostics (the repeat check): whether the list holds `shadow`.
     #[cfg(feature = "diagnostics")]
     pub(crate) fn holds_copy(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
-        self.deferred().copies_held.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+        self.deferred().held_copy_ids.contains(&(std::sync::Arc::as_ptr(shadow) as usize))
     }
 
     /// Keeps `object` alive until the list is reset.
@@ -16194,7 +16207,7 @@ impl HostList {
             let had_work = !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
-                && deferred.copies_held.is_empty()
+                && deferred.held_copy_ids.is_empty()
                 && deferred.held.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
