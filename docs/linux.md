@@ -84,6 +84,12 @@ mkdir -p ~/.config/larp
 cp linux/config.example.env ~/.config/larp/linux.env
 ```
 
+For `PROTONPATH`, a value in `linux.env` takes precedence over an inherited shell
+value (for example one exported by `.profile`). If it is unset in `linux.env`, an
+exported shell value is kept; Steam auto-detection is used only when neither
+source provides a value. Other caller-provided environment overrides keep their
+existing precedence over `linux.env`.
+
 Once configured, you can start the game simply with:
 
 ```bash
