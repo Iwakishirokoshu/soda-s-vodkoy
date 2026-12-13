@@ -9,7 +9,9 @@ use std::ops::Range;
 use std::sync::{Mutex, MutexGuard, TryLockError};
 
 const MIN_LARGE: usize = 8 << 20;
-const MAX_SMALL: usize = 64 << 10;
+// Bound the synchronous WriteBack under FEED. Ownership is still checked
+// across every 64 KiB stripe the span touches.
+const MAX_DIRECT_WRITEBACK: usize = 144 << 10;
 pub(super) const SNAPSHOT_BYTES: usize = 92;
 const MAX_MATERIAL: usize = 512;
 const MAX_INSTANCE_LIST: usize = 512;
@@ -140,7 +142,7 @@ impl Slot {
         if self.busy() {
             let separate = direct::separate_stripes(self.pending.as_ref().unwrap(), &span);
             let reason = match access {
-                Access::Direct if separate && span.len() <= MAX_SMALL => {
+                Access::Direct if separate && span.len() <= MAX_DIRECT_WRITEBACK => {
                     self.counts.passed += 1;
                     return None;
                 }
@@ -256,6 +258,8 @@ mod tests {
     use std::sync::mpsc::channel;
     use std::time::Duration;
 
+    const STRIPE: usize = 64 << 10;
+
     #[test]
     fn only_whole_writebacks_between_submissions() {
         let w = Event::WriteBack;
@@ -313,12 +317,14 @@ mod tests {
 
     #[test]
     fn adjacent_bytes_are_independent_only_at_a_stripe_boundary() {
-        let base = 2 * MAX_SMALL;
+        let base = 3 * STRIPE;
         let a = base..base + MIN_LARGE;
         for (b, separate) in [
-            (base - MAX_SMALL..base, true),
+            (base - STRIPE..base, true),
+            (base - MAX_DIRECT_WRITEBACK..base, true),
             (base - 1..base + 1, false),
-            (a.end..a.end + MAX_SMALL, true),
+            (a.end..a.end + STRIPE, true),
+            (a.end..a.end + MAX_DIRECT_WRITEBACK, true),
             (a.end - 1..a.end, false),
             (0..a.end + 1, false),
             (base..base, false),
@@ -343,13 +349,15 @@ mod tests {
         assert!(slot.enter(0..MIN_LARGE - 1, Access::Direct).is_none());
         assert!(slot.enter(span.clone(), Access::Queued).is_none());
         assert!(slot.enter(span.clone(), Access::MaterialDirect).is_none());
-        let next = MIN_LARGE + MAX_SMALL;
+        let next = MIN_LARGE + STRIPE;
+        let limit = 144 * 1024;
         // The second thread owns the whole slot (as a writer or a submitter
         // would under FEED) while the first one finishes without borrowing it.
         let small = next..next + SNAPSHOT_BYTES;
         let cases = [
             (Some(0..1), Access::Direct),
-            (Some(next..next + MAX_SMALL + 1), Access::Direct),
+            (Some(next - 1..next - 1 + limit), Access::Direct), // shares the final stripe
+            (Some(next..next + limit + 1), Access::Direct),
             (Some(next..next + MIN_LARGE), Access::Direct),
             (Some(small.clone()), Access::Queued),
             (Some(small.clone()), Access::NoRoom),
@@ -377,7 +385,9 @@ mod tests {
             std::thread::scope(|scope| {
                 let slot = &mut slot;
                 let worker = scope.spawn(move || {
-                    assert!(slot.enter(next..next + MAX_SMALL, Access::Direct).is_none());
+                    assert!(slot.enter(next..next + STRIPE, Access::Direct).is_none());
+                    assert!(slot.enter(next..next + STRIPE + 1, Access::Direct).is_none());
+                    assert!(slot.enter(next..next + limit, Access::Direct).is_none());
                     assert!(slot.enter(next..next + SNAPSHOT_BYTES, Access::Snapshot).is_none());
                     assert!(slot.enter(next..next + 512, Access::MaterialDirect).is_none());
                     assert!(slot.enter(next..next + 512, Access::MaterialSnapshot).is_none());
@@ -391,6 +401,10 @@ mod tests {
                         assert!(wait.start != 0 && wait.end >= wait.start);
                         assert_eq!((wait.from, wait.to), (span.start as u64, span.end as u64));
                         assert_eq!((wait.owner_from, wait.owner_to), (1, MIN_LARGE as u64 + 1));
+                        if access == Access::Direct {
+                            let reason = if span.len() > limit { Reason::Size } else { Reason::Stripe };
+                            assert_eq!(wait.reason, reason as u64);
+                        }
                         if matches!(access, Access::MaterialDirect | Access::MaterialSnapshot | Access::InstanceSnapshot) {
                             let reason = if span.len() == 513 { Reason::Size } else { Reason::Stripe };
                             assert_eq!(wait.reason, reason as u64);
@@ -412,13 +426,13 @@ mod tests {
             assert!(dst == src);
         }
         assert_eq!(slot.counts.large, count);
-        assert_eq!(slot.counts.passed, count);
+        assert_eq!(slot.counts.passed, 3 * count);
         assert_eq!(slot.counts.passed92, count);
         assert_eq!(slot.counts.blocked, count - 1);
         assert_eq!(slot.counts.material_direct, count);
         assert_eq!(slot.counts.material_queued, count);
         assert_eq!(slot.counts.instances_queued, 2 * count);
-        assert_eq!(slot.counts.stripe, 5);
+        assert_eq!(slot.counts.stripe, 6);
         assert_eq!(slot.counts.no_room, 1);
         assert_eq!(slot.counts.queued, 1);
         assert_eq!(slot.counts.protected, 1);
