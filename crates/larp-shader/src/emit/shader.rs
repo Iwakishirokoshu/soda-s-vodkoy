@@ -912,6 +912,7 @@ impl Shader {
             return false;
         }
         let passes = threads / 32;
+        self.m.remove_redundant_mesh_limits(super::by_hash::current_hash(), self.t.i32);
         if self.m.fold_mesh_wave32(passes, self.t.i32) {
             self.threads = Some([32, 1, 1]);
             #[cfg(test)]
