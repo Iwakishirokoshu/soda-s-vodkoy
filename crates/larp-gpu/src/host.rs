@@ -491,7 +491,7 @@ impl SubmitWindow {
         } else {
             let (ready, keep): (Vec<_>, Vec<_>) = std::mem::take(&mut self.pending_release)
                 .into_iter()
-                .partition(|(need, ..)| *need <= settled);
+                .partition(|item| item.at <= settled);
             self.pending_release = keep;
             ready
         };
@@ -663,8 +663,11 @@ fn stamp_ready_retirements(
             if stamp <= FINISHED.load(Ordering::SeqCst) {
                 ready_release
             } else {
-                let count = ready_release.len();
-                retired.extend(ready_release.into_iter().map(|(_, bytes, obj)| (stamp, bytes, obj)));
+                let mut count = 0;
+                retired.extend(ready_release.into_iter().map(|item| {
+                    count += item.entries;
+                    ReleaseEntry { at: stamp, ..item }
+                }));
                 RETIRED_QUEUED.fetch_add(count, Ordering::SeqCst);
                 Vec::new()
             }
@@ -1816,7 +1819,25 @@ pub(crate) fn retire<T: 'static>(object: T) {
 /// Bounded background reaper for release-only GPU objects (upload buffers,
 /// shadow Arcs) whose `Drop` performs only COM `Release()` / memory free РІР‚вЂќ
 /// never completion side effects such as `rt::Remake`.
-type ReleaseEntry = (u64, usize, Box<dyn std::any::Any + Send>);
+struct ReleaseEntry {
+    /// Registration token in SUBMIT_WINDOW, then the numbered submission stamp.
+    at: u64,
+    entries: usize,
+    bytes: usize,
+    _hold: Box<dyn std::any::Any + Send>,
+}
+
+impl ReleaseEntry {
+    fn new(at: u64, entries: usize, bytes: usize, object: impl Send + 'static) -> Self {
+        debug_assert_ne!(entries, 0);
+        Self { at, entries, bytes, _hold: Box::new(object) }
+    }
+}
+
+fn release_count(batch: &[ReleaseEntry]) -> usize {
+    batch.iter().map(|item| item.entries).sum()
+}
+
 static RETIRED_RELEASE: Mutex<Vec<ReleaseEntry>> = Mutex::new(Vec::new());
 /// Approximate upload bytes currently queued in `larp-reaper`; batches that
 /// would push retained memory over `REAPER_BYTE_BUDGET` drop inline instead.
@@ -1824,10 +1845,21 @@ static REAPER_BYTES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicU
 const REAPER_BYTE_BUDGET: usize = 64 * 1024 * 1024;
 
 pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
+    retire_release_payload(1, bytes, object);
+}
+
+/// Charge every object, but register the whole batch against one completion stamp.
+pub(crate) fn retire_release_many<T: Send + 'static>(bytes: usize, objects: Vec<T>) {
+    if !objects.is_empty() {
+        retire_release_payload(objects.len(), bytes, objects);
+    }
+}
+
+fn retire_release_payload<T: Send + 'static>(entries: usize, bytes: usize, object: T) {
     #[cfg(test)]
     run_retire_entry_hook();
     if let Some(_gate) = try_enter_idle_retire_gate() {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         invalidate_target_views();
         drop(object);
         return;
@@ -1836,14 +1868,14 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         let mut win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
         let last_token = REGISTERING.load(Ordering::SeqCst) & REG_TOKEN_MASK;
         if last_token > win.retired_contiguous {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            win.pending_release.push((last_token, bytes, Box::new(object)));
+            RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
+            win.pending_release.push(ReleaseEntry::new(last_token, entries, bytes, object));
             return;
         }
         STARTED.load(Ordering::SeqCst)
     };
     if started <= FINISHED.load(Ordering::SeqCst) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         drop(object);
         return;
     }
@@ -1852,14 +1884,14 @@ pub(crate) fn retire_release<T: Send + 'static>(bytes: usize, object: T) {
         if started <= FINISHED.load(Ordering::SeqCst) {
             Some(object)
         } else {
-            RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-            retired.push((started, bytes, Box::new(object)));
-            RETIRED_QUEUED.fetch_add(1, Ordering::SeqCst);
+            RETIREMENTS[1].fetch_add(entries as u64, Ordering::Relaxed);
+            retired.push(ReleaseEntry::new(started, entries, bytes, object));
+            RETIRED_QUEUED.fetch_add(entries, Ordering::SeqCst);
             None
         }
     };
     if let Some(object) = drop_now {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
+        RETIREMENTS[0].fetch_add(entries as u64, Ordering::Relaxed);
         drop(object);
     }
 }
@@ -1925,12 +1957,17 @@ fn bury(finished: u64) {
         if retired.is_empty() {
             return;
         }
-        let (done, keep) = std::mem::take(&mut *retired)
-            .into_iter()
-            .partition(|(at, ..)| *at <= finished);
+        let mut count = 0;
+        let (done, keep) = std::mem::take(&mut *retired).into_iter().partition(|item| {
+            if item.at > finished {
+                return false;
+            }
+            count += item.entries;
+            true
+        });
         *retired = keep;
-        if !done.is_empty() {
-            RETIRED_QUEUED.fetch_sub(done.len(), Ordering::SeqCst);
+        if count != 0 {
+            RETIRED_QUEUED.fetch_sub(count, Ordering::SeqCst);
         }
         done
     };
@@ -1939,7 +1976,7 @@ fn bury(finished: u64) {
     }
     let batch_bytes = release_done
         .iter()
-        .fold(0usize, |acc, (_, b, _)| acc.saturating_add(*b));
+        .fold(0usize, |acc, item| acc.saturating_add(item.bytes));
     if crate::perf_flags::opt_release_held()
         && batch_bytes <= REAPER_BYTE_BUDGET
         && let Some(tx) = reaper_tx()
@@ -1974,7 +2011,7 @@ pub(crate) fn reap_now<T: Send + 'static>(bytes: usize, object: T) {
     {
         let prev = REAPER_BYTES.fetch_add(bytes, Ordering::Relaxed);
         if prev.saturating_add(bytes) <= REAPER_BYTE_BUDGET {
-            let entry: ReleaseEntry = (0, bytes, Box::new(object));
+            let entry = ReleaseEntry::new(0, 1, bytes, object);
             if let Err(
                 std::sync::mpsc::TrySendError::Full((b, batch))
                 | std::sync::mpsc::TrySendError::Disconnected((b, batch)),
@@ -2023,10 +2060,10 @@ pub(crate) fn retired_waiting() -> usize {
         0
     } else {
         let win = SUBMIT_WINDOW.lock().unwrap_or_else(|e| e.into_inner());
-        win.pending_retired.len() + win.pending_release.len()
+        win.pending_retired.len() + release_count(&win.pending_release)
     };
     let retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner()).len();
-    let release = RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()).len();
+    let release = release_count(&RETIRED_RELEASE.lock().unwrap_or_else(|e| e.into_inner()));
     retired + release + pending
 }
 
@@ -20437,6 +20474,71 @@ mod execute_own_retirement_tests {
     }
 
     #[test]
+    fn release_batches_keep_counts_and_bytes_until_the_last_registered_reader() {
+        let _state = StateGuard::enter(90, 90);
+        let flags: Vec<_> = (0..5).map(|_| Arc::new(AtomicBool::new(false))).collect();
+        let objects = |range: std::ops::Range<usize>| flags[range].iter().cloned().map(FlagOnDrop).collect();
+        let first = enter_submit_guard();
+        let second = enter_submit_guard();
+        retire_release_many(640, objects(0..3));
+        assert_eq!(retired_waiting(), 3);
+        {
+            let win = SUBMIT_WINDOW.lock().unwrap();
+            assert_eq!(win.pending_release.len(), 1);
+            let e = &win.pending_release[0];
+            assert_eq!((e.entries, e.bytes), (3, 640));
+        }
+        // Complete registration out of order. Neither reader may see the batch released early.
+        assert_eq!(second.advance_started(), 91);
+        assert_eq!(retired_waiting(), 3);
+        assert_eq!(first.advance_started(), 92);
+        retire_release_many(512, objects(3..5));
+        assert_eq!(retired_waiting(), 5);
+        assert_eq!(RETIRED_QUEUED.load(Ordering::SeqCst), 5);
+        {
+            let queued = RETIRED_RELEASE.lock().unwrap();
+            let stamps: Vec<_> = queued.iter().map(|e| (e.at, e.entries, e.bytes)).collect();
+            assert_eq!(stamps, [(92, 3, 640), (92, 2, 512)]);
+        }
+        FINISHED.store(91, Ordering::SeqCst);
+        bury(91);
+        assert!(flags.iter().all(|f| !f.load(Ordering::SeqCst)));
+        FINISHED.store(92, Ordering::SeqCst);
+        bury(92);
+        assert_eq!(retired_waiting(), 0);
+        assert_eq!(RETIRED_QUEUED.load(Ordering::SeqCst), 0);
+        assert!(flags.iter().all(|f| wait_for_flag(f)));
+    }
+
+    #[test]
+    fn release_batches_cover_idle_cancelled_and_over_budget_paths() {
+        let _state = StateGuard::enter(93, 93);
+        let dropped = || Arc::new(AtomicBool::new(false));
+        let batch = |flag: &Arc<AtomicBool>| vec![FlagOnDrop(flag.clone()), FlagOnDrop(flag.clone())];
+        let idle = dropped();
+        retire_release_many(0, Vec::<FlagOnDrop>::new());
+        retire_release_many(128, batch(&idle));
+        assert!(idle.load(Ordering::SeqCst));
+        let cancelled = dropped();
+        let guard = enter_submit_guard();
+        retire_release_many(64, batch(&cancelled));
+        assert_eq!(retired_waiting(), 2);
+        drop(guard);
+        assert!(cancelled.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+
+        let large = dropped();
+        assert_eq!(enter_submit_guard().advance_started(), 94);
+        retire_release_many(REAPER_BYTE_BUDGET + 1, batch(&large));
+        assert_eq!(retired_waiting(), 2);
+        assert!(!large.load(Ordering::SeqCst));
+        FINISHED.store(94, Ordering::SeqCst);
+        bury(94);
+        assert!(large.load(Ordering::SeqCst));
+        assert_eq!(retired_waiting(), 0);
+    }
+
+    #[test]
     fn stamp_ready_retirements_drops_immediately_when_finished_already_caught_up() {
         let _state = StateGuard::enter(80, 80);
         let dropped_retired = Arc::new(AtomicBool::new(false));
@@ -20447,7 +20549,7 @@ mod execute_own_retirement_tests {
         stamp_ready_retirements(
             80,
             vec![Retired(Box::new(FlagOnDrop(Arc::clone(&dropped_retired))))],
-            vec![(0, 64, Box::new(FlagOnDrop(Arc::clone(&dropped_release))))],
+            vec![ReleaseEntry::new(0, 1, 64, FlagOnDrop(Arc::clone(&dropped_release)))],
         );
 
         assert!(dropped_retired.load(Ordering::SeqCst));

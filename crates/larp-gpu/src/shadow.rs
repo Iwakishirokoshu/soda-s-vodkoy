@@ -1899,51 +1899,84 @@ pub(crate) fn window_use() -> [u64; 7] {
 /// The next read of that memory makes a new copy and copies the window
 /// again. Called before a submission starts, by the thread that submits.
 pub(crate) fn let_go_idle() {
+    let_go_idle_from(&LOOSE, &CARDED, idle_window_test, retire_idle);
+}
+
+fn idle_window_test() -> impl Fn(&Shadow) -> bool {
     const IDLE_FRAMES: u64 = 4;
-    let gone: Vec<Arc<Shadow>> = {
+    let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
+    // With the card's memory at its target, a window whose copy is in
+    // it goes after the shortest wait, whatever the PC's memory says.
+    let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
+    let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
+    move |s| {
+        let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
+        !s.owned
+            && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
+            && crate::host::references(&s.buffer) == 1
+    }
+}
+
+fn let_go_idle_from<T, F: Fn(&T) -> bool>(
+    loose: &Mutex<BTreeMap<(u64, u64), Arc<T>>>,
+    carded: &Mutex<Vec<std::sync::Weak<T>>>,
+    prepare: impl FnOnce() -> F,
+    retire: impl FnOnce(Vec<Arc<T>>),
+) {
+    // Skip memory queries on an empty sweep and keep them outside the map lock.
+    if loose.lock().unwrap_or_else(|e| e.into_inner()).is_empty() {
+        return;
+    }
+    let idle = prepare();
+    let gone: Vec<_> = {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
-        let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
-        if map.is_empty() {
-            return;
-        }
-        let idle_ms = crate::host::ram_idle_ms(crate::host::available_physical_ram());
-        // With the card's memory at its target, a window whose copy is in
-        // it goes after the shortest wait, whatever the PC's memory says.
-        let vram_tight = crate::cardmem::figures().is_some_and(|f| f.used + f.reserve() >= f.target());
-        let vram_idle_ms = if vram_tight { idle_ms.min(2_000) } else { idle_ms };
-        let idle: Vec<(u64, u64)> = map
-            .iter()
-            .filter(|(_, s)| {
-                // A window of memory the GPU owns holds its bytes alone:
-                // kept.
-                let limit_ms = if s.mapped || s.card.is_some() { vram_idle_ms } else { idle_ms };
-                !s.owned
-                    && Arc::strong_count(s) == 1
-                    && crate::host::long_ago(s.used.load(Ordering::Relaxed), limit_ms, IDLE_FRAMES)
-                    && crate::host::references(&s.buffer) == 1
-            })
-            .map(|(key, _)| *key)
-            .collect();
-        idle.into_iter().filter_map(|key| map.remove(&key)).collect()
+        let mut map = loose.lock().unwrap_or_else(|e| e.into_inner());
+        map.extract_if(.., |_, s| Arc::strong_count(s) == 1 && idle(s))
+            .map(|(_, s)| s)
+            .collect()
     };
     if !gone.is_empty() {
-        let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
-        crate::host::trail(|| {
-            format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
-        });
+        retire(gone);
     }
-    for shadow in gone {
-        LET_GO[0].fetch_add(1, Ordering::Relaxed);
-        LET_GO[1].fetch_add(shadow.len, Ordering::Relaxed);
-        // Hand off release-only Shadow drop to bounded larp-reaper once
-        // in-flight submissions complete (never blocks the submit thread).
-        crate::host::retire_release(shadow.len as usize, shadow);
-    }
-    // Periodically reap dropped Weak<Shadow> entries from CARDED even when
-    // card_dirty takes its lock-free O(1) fast path.
-    if let Ok(mut carded) = CARDED.try_lock() {
+    // Even a sweep with no evictions may find dead entries skipped by card_dirty.
+    if let Ok(mut carded) = carded.try_lock() {
         carded.retain(|weak| weak.strong_count() > 0);
+    }
+}
+
+fn retire_idle(gone: Vec<Arc<Shadow>>) {
+    let (went, bytes) = (gone.len(), gone.iter().map(|s| s.len).sum::<u64>());
+    crate::host::trail(|| {
+        format!("sweep: {went} host copies of windows of title memory let go ({} KiB), held by no list and no slot", bytes >> 10)
+    });
+    LET_GO[0].fetch_add(went as u64, Ordering::Relaxed);
+    LET_GO[1].fetch_add(bytes, Ordering::Relaxed);
+    // Reuse the sweep's allocation when everything fits in one batch.
+    if bytes <= IDLE_SHADOW_BATCH_BYTES as u64 || went == 1 {
+        crate::host::retire_release_many(bytes as usize, gone);
+    } else {
+        batch_shadow_chunks(gone, |s| s.len, crate::host::retire_release_many);
+    }
+}
+
+const IDLE_SHADOW_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
+/// Keep oversized windows intact in their own batch.
+fn batch_shadow_chunks<T>(items: Vec<T>, len_of: impl Fn(&T) -> u64, mut emit: impl FnMut(usize, Vec<T>)) {
+    let mut batch = Vec::new();
+    let mut bytes = 0usize;
+    for item in items {
+        let len = usize::try_from(len_of(&item)).unwrap_or(usize::MAX);
+        if !batch.is_empty() && bytes.saturating_add(len) > IDLE_SHADOW_BATCH_BYTES {
+            emit(bytes, std::mem::take(&mut batch));
+            bytes = 0;
+        }
+        bytes = bytes.saturating_add(len);
+        batch.push(item);
+    }
+    if !batch.is_empty() {
+        emit(bytes, batch);
     }
 }
 
@@ -6831,11 +6864,93 @@ mod carded_tests {
     use std::sync::{Arc, Mutex, RwLock, Weak};
     use std::thread;
 
-    use super::{Entry, card_dirty_from, note_carded_in};
+    use super::{Entry, batch_shadow_chunks, card_dirty_from, let_go_idle_from, note_carded_in};
 
     #[derive(Default)]
     struct MockCard {
         dirty: Mutex<Vec<(usize, usize)>>,
+        len: u64,
+    }
+
+    #[test]
+    fn let_go_idle_empty_skips_memory_queries_and_retirement() {
+        let loose = Mutex::new(BTreeMap::<_, Arc<MockCard>>::new());
+        let carded = Mutex::new(Vec::new());
+        let mut queried = false;
+        let_go_idle_from(&loose, &carded, || {
+            queried = true;
+            |_| true
+        }, |_| panic!("empty sweep retired a window"));
+        assert!(!queried);
+        assert!(carded.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn let_go_idle_prunes_dead_cards_without_evictions() {
+        let live = Arc::new(MockCard::default());
+        let dead = Arc::new(MockCard::default());
+        let loose = Mutex::new(BTreeMap::from([((1, 1), live.clone())]));
+        let carded = Mutex::new(vec![Arc::downgrade(&dead), Arc::downgrade(&live)]);
+        drop(dead);
+
+        let_go_idle_from(&loose, &carded, || {
+            assert!(loose.try_lock().is_ok(), "memory query held the map lock");
+            |_| true
+        }, |_| panic!("a second owner still holds the window"));
+
+        assert!(Arc::ptr_eq(&loose.lock().unwrap()[&(1, 1)], &live));
+        let cards = carded.lock().unwrap();
+        assert_eq!(cards.len(), 1);
+        assert!(cards[0].ptr_eq(&Arc::downgrade(&live)));
+    }
+
+    #[test]
+    fn let_go_idle_rechecks_a_reference_acquired_during_the_query() {
+        let loose = Mutex::new(BTreeMap::from([
+            ((1, 1), Arc::new(MockCard::default())),
+            ((2, 1), Arc::new(MockCard::default())),
+        ]));
+        let carded = Mutex::new(Vec::new());
+        let mut reader = None;
+        let mut retired = Vec::new();
+        thread::scope(|scope| {
+            let_go_idle_from(&loose, &carded, || {
+                reader = Some(scope.spawn(|| loose.try_lock().unwrap()[&(1, 1)].clone()).join().unwrap());
+                |_: &MockCard| {
+                    assert!(loose.try_lock().is_err(), "lookup and removal must hold the same lock");
+                    true
+                }
+            }, |gone| retired = gone);
+        });
+        assert_eq!(retired.len(), 1);
+        let map = loose.lock().unwrap();
+        assert_eq!(map.len(), 1);
+        assert!(Arc::ptr_eq(&map[&(1, 1)], reader.as_ref().unwrap()));
+    }
+
+    #[test]
+    fn let_go_idle_batches_evictions_and_keeps_oversized_windows_whole() {
+        const MIB: u64 = 1024 * 1024;
+        let mut map = BTreeMap::new();
+        for (i, size) in [4, 12, 8, 20, 4].into_iter().enumerate() {
+            let len = size * MIB;
+            map.insert((i as u64, len), Arc::new(MockCard { len, ..Default::default() }));
+        }
+        let loose = Mutex::new(map);
+        let carded = Mutex::new(Vec::new());
+        let mut batches = Vec::new();
+        let_go_idle_from(&loose, &carded, || |_| true, |gone| {
+            assert!(loose.try_lock().unwrap().is_empty());
+            batch_shadow_chunks(gone, |s| s.len, |bytes, batch| {
+                batches.push((bytes, batch.iter().map(|s| s.len / MIB).collect::<Vec<_>>()));
+            });
+        });
+        assert_eq!(batches, [
+            (16 << 20, vec![4, 12]),
+            (8 << 20, vec![8]),
+            (20 << 20, vec![20]),
+            (4 << 20, vec![4]),
+        ]);
     }
 
     fn take_mock_dirty(card: &MockCard) -> Vec<(usize, usize)> {
