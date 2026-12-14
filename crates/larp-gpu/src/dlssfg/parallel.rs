@@ -233,6 +233,8 @@ pub(crate) fn dispatched(list: &HostList, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     let inputs = Inputs {
+        serial: 0,
+        nr_epoch: 0,
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },

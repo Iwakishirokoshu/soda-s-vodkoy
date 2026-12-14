@@ -298,7 +298,8 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Sharpener => {
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
+        | Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Sharpener => {
             s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
         }
         // The same, or the variable's numbers: 0 none, 1 or 2 one picture
@@ -374,7 +375,8 @@ fn env_values(s: &Setting) -> String {
         Target::FrameGenerator => format!("{}, or 1 to 4", names()),
         Target::Sharpening => "off, or a number from 0 to 1".to_owned(),
         Target::Exposure => "off, or a number from -2 to 2".to_owned(),
-        Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Sharpener => names(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
+        | Target::HudPlacement | Target::HudScale | Target::Reflex | Target::Sharpener => names(),
         Target::RayReconstruction => "on, off, 1, 0, true, false".to_owned(),
         Target::FrameGeneration => format!("{}, or 0 to 6", names()),
         Target::OutputSize { .. } => {
@@ -404,6 +406,9 @@ fn ours(target: Target, value: Option<f64>) {
         Target::UpscalerScale => larp_gpu::dlss::ask_scale(value.unwrap_or(0.5)),
         Target::Sharpening => larp_gpu::sharpen::ask(value.unwrap_or(0.0)),
         Target::Sharpener => larp_gpu::sharpen::ask_filter(value.unwrap_or(2.0) as u32),
+        Target::NeuralRendering => larp_gpu::dlss::nr::ask(value.map(|v| v != 0.0)),
+        Target::NeuralRenderingScale => larp_gpu::dlss::nr::ask_scale(value),
+        Target::NeuralRenderingIntensity => larp_gpu::dlss::nr::ask_intensity(value.map(|v| v as f32)),
         Target::RayReconstruction => larp_gpu::rr::ask(value.map(|v| v != 0.0)),
         Target::Exposure => larp_gpu::planes::ask_exposure(value.unwrap_or(0.0)),
         Target::HudPlacement => larp_gpu::hud_layout::ask_placement(value.unwrap_or(0.0)),
@@ -462,6 +467,7 @@ fn ours_status(target: Target) -> String {
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
         Target::Sharpening | Target::Sharpener => larp_gpu::sharpen::status(),
+        Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity => larp_gpu::dlss::nr::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
         Target::HudPlacement | Target::HudScale => String::new(),
@@ -1049,6 +1055,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
+            | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
             | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
@@ -1097,6 +1104,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
+            | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
             | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
@@ -1651,6 +1659,27 @@ mod rr_start_tests {
             },
             idx,
         )
+    }
+
+    #[test]
+    fn neural_rendering_f10_edits_are_live_and_saved() {
+        use larp_gpu::dlss::nr;
+        let _guard = RR_TEST_LOCK.lock().unwrap();
+        let (mut s, _) = make_rr_state(None, "neural_rendering");
+        for (key, choice) in [("neural_rendering", "on"), ("neural_rendering_scale", "75%"), ("neural_rendering_intensity", "40%")] {
+            let idx = s.opts.iter().position(|o| o.def.key == key).unwrap();
+            let value = s.opts[idx].def.choices.iter().position(|c| c.text == choice).unwrap();
+            menu::change(&mut s, idx, Some(value));
+            assert_eq!(s.opts[idx].running, Some(value));
+            assert!(s.file.text().contains(&format!("{key} = {choice}")));
+        }
+        assert!(nr::asked());
+        assert_eq!(nr::scale(), 0.75);
+        for target in [Target::NeuralRendering, Target::NeuralRenderingScale, Target::NeuralRenderingIntensity] {
+            ours(target, None);
+        }
+        assert!(!nr::asked());
+        assert_eq!(nr::scale(), 1.0);
     }
 
     #[test]

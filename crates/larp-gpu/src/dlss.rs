@@ -727,6 +727,7 @@ impl Map {
 
 /// The core's functions and what init gave.
 pub(crate) struct Ngx {
+    model_dir: Option<String>,
     pub(crate) capability: GetParams,
     pub(crate) allocate: GetParams,
     pub(crate) destroy: DestroyParams,
@@ -1047,6 +1048,7 @@ pub fn prepare() -> Result<String, String> {
     let preset = preset();
     let negate_jitter = parse_negate_jitter(std::env::var("LARP_DLSS_JITTER").ok().as_deref());
     let _ = NGX.set(Ngx {
+        model_dir: model.clone(),
         capability: get_capability,
         allocate,
         destroy,
@@ -2151,3 +2153,5 @@ pub(crate) fn report(frames: f64) {
         FORCED.load(Relaxed),
     );
 }
+
+pub mod nr;

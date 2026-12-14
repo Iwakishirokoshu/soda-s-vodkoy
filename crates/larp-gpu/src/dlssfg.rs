@@ -808,6 +808,8 @@ struct InputCopies {
 
 /// A frame's inputs, from its dispatch to its present.
 struct Inputs {
+    serial: u64,
+    nr_epoch: u64,
     copies: Arc<InputCopies>,
     render: [u32; 2],
     /// The part of the motion vector texture the frame uses.
@@ -821,6 +823,31 @@ struct Inputs {
     vectors_jittered: bool,
     vectors_at_output: bool,
     camera: Option<Camera>,
+}
+
+/// A slot with no references outside the pool is safe to write again.
+/// Sized with headroom for record-ahead lists, submitted inputs, and pacer/SL holds.
+const COPY_SLOTS: usize = 12;
+static NR_COPIES: Mutex<Vec<Arc<InputCopies>>> = Mutex::new(Vec::new());
+
+#[derive(Debug, PartialEq, Eq)]
+enum CopySlot {
+    Reuse(usize),
+    Replace(usize),
+    New,
+}
+
+fn copy_slot<T>(pool: &[Arc<T>], fits: impl Fn(&T) -> bool) -> Option<CopySlot> {
+    let mut idle = None;
+    for (index, copies) in pool.iter().enumerate() {
+        if Arc::strong_count(copies) == 1 {
+            if fits(copies) {
+                return Some(CopySlot::Reuse(index));
+            }
+            idle = Some(index);
+        }
+    }
+    idle.map(CopySlot::Replace).or_else(|| (pool.len() < COPY_SLOTS).then_some(CopySlot::New))
 }
 
 static COPIES: Mutex<Option<Arc<InputCopies>>> = Mutex::new(None);
@@ -896,10 +923,21 @@ fn texture_with_size(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -
 fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<InputCopies>> {
     let (depth_desc, depth_key) = describe(depth);
     let (vectors_desc, vectors_key) = describe(vectors);
-    let mut slot = held(&COPIES);
-    if let Some(copies) = slot.as_ref().filter(|c| c.made_for == [depth_key, vectors_key]) {
-        return Some(copies.clone());
-    }
+    let nr = crate::dlss::nr::epoch() != 0;
+    let mut pool = nr.then(|| held(&NR_COPIES));
+    let mut slot = (!nr).then(|| held(&COPIES));
+    let replace = if let Some(pool) = &pool {
+        match copy_slot(pool, |c| c.made_for == [depth_key, vectors_key])? {
+            CopySlot::Reuse(i) => return Some(pool[i].clone()),
+            CopySlot::Replace(i) => Some(i),
+            CopySlot::New => None,
+        }
+    } else {
+        if let Some(copies) = slot.as_deref().and_then(Option::as_ref).filter(|c| c.made_for == [depth_key, vectors_key]) {
+            return Some(copies.clone());
+        }
+        None
+    };
     // As the title's, less what only its own use needs: a copy is written
     // by copies and read by the feature.
     let like = |mut desc: D3D12_RESOURCE_DESC| {
@@ -918,7 +956,15 @@ fn input_copies(depth: &ID3D12Resource, vectors: &ID3D12Resource) -> Option<Arc<
         motion_vectors = format_args!("{}x{} format {}", vectors_key.0, vectors_key.1, vectors_key.2),
         "frame generation: copies of the frame's depth and motion vectors made"
     );
-    *slot = Some(made.clone());
+    if let Some(pool) = pool.as_mut() {
+        if let Some(i) = replace {
+            pool[i] = made.clone();
+        } else {
+            pool.push(made.clone());
+        }
+    } else if let Some(slot) = slot.as_deref_mut() {
+        *slot = Some(made.clone());
+    }
     Some(made)
 }
 
@@ -935,7 +981,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if crate::dlss::nr::epoch() == 0 && generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -965,7 +1011,11 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let nr_epoch = crate::dlss::nr::epoch();
     let inputs = Inputs {
+        nr_epoch,
+        serial: if nr_epoch == 0 { 0 } else { SERIAL.fetch_add(1, Relaxed) + 1 },
         copies,
         render: d.render,
         vectors_size: if d.vectors_at_output { d.upscale } else { d.render },
@@ -2185,6 +2235,9 @@ mod give_up_tests {
 
 /// Inputs gathered so far are let go: no present takes them.
 fn forget_inputs() {
+    if crate::dlss::nr::epoch() != 0 {
+        return;
+    }
     {
         let mut pending = held(&PENDING);
         pending.clear();
@@ -3369,5 +3422,47 @@ mod midframe_tests {
         assert_eq!(mid.arm_for_next_frame(200, 2), 0, "3x+ should stay on the existing pacer");
         let target = mid.arm_for_next_frame(200, 1);
         assert!(target > 0 && target <= 200, "2x with enough lists should arm within frame bounds: {target}");
+    }
+}
+
+pub(crate) struct NrInputs {
+    pub(crate) depth: ID3D12Resource,
+    pub(crate) vectors: ID3D12Resource,
+    /// The part of the depth texture the frame uses.
+    pub(crate) render: [u32; 2],
+    /// The part of the motion vector texture the frame uses.
+    pub(crate) vectors_size: [u32; 2],
+    pub(crate) vectors_scale: [f32; 2],
+    pub(crate) reset: bool,
+    pub(crate) depth_inverted: bool,
+    /// Which dispatch they are of ([`Inputs::serial`]).
+    pub(crate) serial: u64,
+    /// The share of the copies: kept until the list that names them has
+    /// run, or the pool writes them again.
+    pub(crate) hold: Box<dyn std::any::Any + Send>,
+}
+pub(crate) fn peek_for_nr(epoch: u64) -> Option<NrInputs> {
+    let shared = wanted().1 != 0 || generated_each() != 0 || crate::slfg::live();
+    let mut slot = held(&SUBMITTED);
+    let taken = if shared { None } else { slot.take() };
+    let i = taken.as_ref().or(slot.as_ref())?;
+    if i.nr_epoch != epoch { return None; }
+    Some(NrInputs {
+        depth: i.copies.depth.clone(),
+        vectors: i.copies.vectors.clone(),
+        render: i.render,
+        vectors_size: i.vectors_size,
+        vectors_scale: i.vectors_scale,
+        reset: i.reset,
+        depth_inverted: i.depth_inverted,
+        serial: i.serial,
+        hold: Box::new(i.copies.clone()),
+    })
+}
+
+pub(crate) fn release_nr_inputs() {
+    held(&NR_COPIES).clear();
+    if wanted().1 == 0 && generated_each() == 0 && !crate::slfg::live() {
+        forget_inputs();
     }
 }

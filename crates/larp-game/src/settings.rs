@@ -43,6 +43,9 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
+    NeuralRendering,
+    NeuralRenderingScale,
+    NeuralRenderingIntensity,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
     Exposure,
     HudPlacement,
@@ -81,6 +84,8 @@ impl Target {
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Sharpener => Some("nis"),
+            Target::NeuralRendering => Some("off"),
+            Target::NeuralRenderingScale | Target::NeuralRenderingIntensity => Some("100%"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
             Target::HudPlacement => Some("centered"),
@@ -107,6 +112,7 @@ impl Target {
             | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
+            | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
             | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
@@ -421,6 +427,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0)],
         when: When::Start("title denoiser patches are applied once at startup"),
         env: Some("LARP_RR"),
+    },
+    Setting {
+        key: "neural_rendering",
+        page: Page::Picture,
+        label: "Neural Rendering (DLSS 5)",
+        about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
+        target: Target::NeuralRendering,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_scale",
+        page: Page::Picture,
+        label: "Neural Rendering resolution",
+        about: "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
+        target: Target::NeuralRenderingScale,
+        choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_intensity",
+        page: Page::Picture,
+        label: "DLSS 5 intensity",
+        about: "Blend the original picture with neural rendering in linear light. At 0% the model still runs. Turn it off to save GPU time.",
+        target: Target::NeuralRenderingIntensity,
+        choices: &[c("0%", 0.0), c("10%", 0.1), c("20%", 0.2), c("30%", 0.3), c("40%", 0.4), c("50%", 0.5), c("60%", 0.6), c("70%", 0.7), c("80%", 0.8), c("90%", 0.9), c("100%", 1.0)],
+        when: When::Now,
+        env: None,
     },
     Setting {
         key: "exposure",
