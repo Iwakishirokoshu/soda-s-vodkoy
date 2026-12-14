@@ -496,6 +496,7 @@ pub(crate) struct State {
     /// slot that reads zeros for null constant views
     /// ([`State::null_constants`]).
     list_views: crate::host::FastMap<(usize, usize), u32>,
+    fed_slots: FedSlots,
     /// The list ran and its dynamic slots were given back.
     tables_gone: bool,
     /// The blocks the list handed out to the title (`list.rs`,
@@ -936,18 +937,43 @@ mod resolved_check {
     }
 }
 
+/// Index only immutable slots created by make_fed_held. The list still
+/// owns every allocation and resource through dynamic and held. Forgetting
+/// the index never frees or rewrites a slot used by earlier draws.
+#[derive(Default)]
+struct FedSlots {
+    scope: (u64, u64, u64, u64),
+    slots: crate::host::FastMap<(u32, u32), u32>,
+}
+
+impl FedSlots {
+    #[inline]
+    fn begin(&mut self, list: u64, part: u64, serial: u64, heap_generation: u64) {
+        let scope = (list, part, serial, heap_generation);
+        if self.scope != scope {
+            self.slots.clear();
+            self.scope = scope;
+        }
+    }
+
+    fn clear(&mut self) {
+        self.scope = (0, 0, 0, 0);
+        crate::host::Reuse::reuse(&mut self.slots);
+    }
+}
+
 /// Only one fed resource exists throughout the run. Every admitted SRV
 /// has the same format, flags, mapping and zero shift. Within this scope
 /// address AND length thus identify its entire normalized descriptor.
 #[derive(Default)]
 struct ViewSample {
-    scope: (u64, u64, u64, usize),
+    scope: (u64, u64, u64, u64),
     seen: std::collections::HashSet<(u64, u32)>,
     counts: crate::submit_trace::detail::SrvCounts,
 }
 
 impl ViewSample {
-    fn begin(&mut self, list: u64, part: u64, serial: u64, heap: usize) {
+    fn begin(&mut self, list: u64, part: u64, serial: u64, heap: u64) {
         let scope = (list, part, serial, heap);
         if scope != self.scope {
             self.seen.clear();
@@ -955,7 +981,9 @@ impl ViewSample {
         }
     }
 
-    fn note(&mut self, range: Option<(u64, u32)>) {
+    // Keep an independent check by title byte range for sampled lists.
+    fn note(&mut self, range: Option<(u64, u32)>, reused: bool) {
+        self.counts.reused += u32::from(reused);
         self.counts.calls += 1;
         if let Some(key) = range {
             self.counts.fast += 1;
@@ -1056,6 +1084,8 @@ impl State {
         self.host_input.clear();
         // The staged slots its lists named may be given back.
         self.live.end();
+        self.fed_slots.clear();
+        self.scratch.view_sample = None;
         if self.tables_gone && self.dynamic.is_empty() {
             return;
         }
@@ -1076,7 +1106,6 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
-        self.scratch.view_sample = None;
         self.table_slab.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -3701,6 +3730,7 @@ impl State {
             singles,
             table_slab,
             list_views,
+            fed_slots,
             tables_gone,
             upload_blocks,
             part,
@@ -3718,6 +3748,7 @@ impl State {
             #[cfg(test)]
             clear_count,
         } = self;
+        fed_slots.clear();
         for &(heap, first, n) in dynamic.iter() {
             crate::descriptor::release_dynamic(heap, first, n);
         }
@@ -3988,12 +4019,19 @@ impl State {
     }
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
+        let previous = self.heaps[0];
         self.heaps = [0; 2];
         self.heap_tables = Default::default();
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
                 self.heaps[usize::from(samplers)] = h as usize;
+            }
+        }
+        if self.heaps[0] != previous {
+            self.fed_slots.clear();
+            if let Some(sample) = &mut self.scratch.view_sample {
+                sample.seen.clear();
             }
         }
     }
@@ -4299,6 +4337,7 @@ impl State {
         self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.fed_slots.clear();
         self.scratch.view_sample = None;
         for block in &mut self.upload_blocks {
             block.copy = None;
@@ -7255,20 +7294,29 @@ impl State {
                         *w = word;
                     }
                 }
-                if table_plan.every_slot {
-                    crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
+                if !viewed.is_empty() {
+                    let id = list.id();
+                    self.fed_slots.begin(id, self.part, live, host.slot_generation);
+                    if crate::submit_trace::detail::sample_views(id) {
+                        self.scratch.view_sample.get_or_insert_with(Default::default)
+                            .begin(id, self.part, live, host.slot_generation);
+                    }
                 }
-                if !viewed.is_empty() && crate::submit_trace::detail::sample_views(list.id()) {
-                    self.scratch.view_sample.get_or_insert_with(Default::default)
-                        .begin(list.id(), self.part, self.live.serial(), heap_key);
-                }
+                let mut created = 0;
                 for &(k, kind, record) in viewed.iter() {
                     // Same snapshot as the byte word. A twin replacement must
                     // never be mistaken for an offset into the fed heap.
                     let word = words.get(start + k as usize).copied().unwrap_or_default();
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, (record, word))?;
+                    let (word, made) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, (record, word))?;
+                    created += u64::from(made);
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
+                    }
+                }
+                if created != 0 {
+                    crate::tablefill::add(crate::tablefill::N::ByteViews, created);
+                    if table_plan.every_slot {
+                        crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, created);
                     }
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
@@ -8187,6 +8235,18 @@ impl State {
         }
     }
 
+    /// Only publish a slot once its descriptor and resource hold exist.
+    /// No hit may consume another dynamic slot or change the old one.
+    #[inline]
+    fn fed_slot(&mut self, key: (u32, u32), make: impl FnOnce(&mut Self) -> Option<u32>) -> Option<(u32, bool)> {
+        if let Some(&index) = self.fed_slots.slots.get(&key) {
+            return Some((index, false));
+        }
+        let index = make(self)?;
+        self.fed_slots.slots.insert(key, index);
+        Some((index, true))
+    }
+
     pub(crate) fn take_view_counts(&mut self) -> Option<crate::submit_trace::detail::SrvCounts> {
         self.scratch.view_sample.take().map(|sample| sample.counts)
     }
@@ -8197,7 +8257,7 @@ impl State {
     /// `slot_views`); the view's
     /// memory made readable as `kind`, the layout's class of the entry. The
     /// null slot where the record names no view; None if no single slot is
-    /// free.
+    /// free. The second result counts only newly made descriptors.
     fn view_entry(
         &mut self,
         list: &HostList,
@@ -8206,37 +8266,43 @@ impl State {
         handle: u64,
         kind: ResourceType,
         snapshot: ([u64; 4], u32),
-    ) -> Option<u32> {
+    ) -> Option<(u32, bool)> {
         let _cost = record::span(RecordPart::View);
         let mut allocated = None;
         if kind == ResourceType::Srv
             && let Some(srv) = crate::descriptor::host::FedSrv::resolve(snapshot.0, snapshot.1)
         {
-            let index = self.single(heap_key, host)?;
-            if let Some(resource) = host.make_fed_held(index, srv) {
-                self.held.push(HeldResource(resource));
+            let slot = self.fed_slot(srv.slot_key(), |state| {
+                let index = state.single(heap_key, host)?;
+                allocated = Some(index);
+                let resource = host.make_fed_held(index, srv)?;
+                state.held.push(HeldResource(resource));
+                Some(index)
+            });
+            if let Some((index, made)) = slot {
+                // A slot hit only saves descriptor creation, not the read.
                 srv.hold(list);
                 if let Some(sample) = &mut self.scratch.view_sample {
-                    sample.note(Some(srv.range()));
+                    sample.note(Some(srv.range()), !made);
                 }
-                crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-                return Some(index);
+                return Some((index, made));
             }
-            allocated = Some(index);
+            // No slot at all, or the host declined the fast descriptor.
+            // In the latter case the old path can fill this same slot.
+            allocated?;
         }
         if let Some(sample) = &mut self.scratch.view_sample {
-            sample.note(None);
+            sample.note(None, false);
         }
         let Some(view) = crate::descriptor::view(handle) else {
-            return Some(host.title_null());
+            return Some((host.title_null(), false));
         };
         let index = allocated.or_else(|| self.single(heap_key, host))?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
-        crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
-        Some(index)
+        Some((index, true))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves
@@ -10140,21 +10206,76 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fed_slots_only_reuse_a_successfully_made_identical_window() {
+        let mut state = State::default();
+        state.fed_slots.begin(1, 0, 7, 11);
+        assert_eq!(state.fed_slot((0, 8), |_| None), None);
+        assert!(state.fed_slots.slots.is_empty());
+        assert_eq!(state.fed_slot((0, 8), |_| Some(42)), Some((42, true)));
+        assert_eq!(state.fed_slot((0, 4), |_| Some(43)), Some((43, true)));
+        assert_eq!(state.fed_slot((4, 8), |_| Some(44)), Some((44, true)));
+        state.fed_slots.begin(1, 0, 7, 11);
+        assert_eq!(state.fed_slot((0, 8), |_| panic!("duplicate allocation")), Some((42, false)));
+        assert_eq!(state.fed_slot((0, 4), |_| None), Some((43, false)));
+        assert_eq!(state.fed_slots.slots.len(), 3);
+    }
+
+    #[test]
+    fn fed_slots_never_cross_a_host_list_part_live_serial_or_heap_generation() {
+        let mut state = State::default();
+        for (i, (list, part, serial, heap)) in
+            [(1, 0, 5, 8), (2, 0, 5, 8), (2, 1, 5, 8), (2, 1, 6, 8), (2, 1, 6, 9), (2, 1, 6, 8)].into_iter().enumerate()
+        {
+            state.fed_slots.begin(list, part, serial, heap);
+            let slot = 17 + i as u32;
+            assert_eq!(state.fed_slot((4, 1), |_| Some(slot)), Some((slot, true)));
+            assert_eq!(state.fed_slot((4, 1), |_| None), Some((slot, false)));
+        }
+    }
+
+    #[test]
+    fn fed_slots_forget_returned_or_unbound_slots_but_reuse_map_capacity() {
+        let mut state = State::default();
+        let prime = |state: &mut State| {
+            state.fed_slots.begin(10, 0, 1, 22);
+            assert_eq!(state.fed_slot((4, 16), |_| Some(135)), Some((135, true)));
+        };
+        prime(&mut state);
+        let capacity = state.fed_slots.slots.capacity();
+        state.tables_done();
+        assert_eq!(state.fed_slots.slots.capacity(), capacity);
+        prime(&mut state);
+        state.tables_done(); // Already gone and no outstanding allocations.
+        prime(&mut state);
+        state.heaps[0] = 123;
+        state.set_heaps(&[]);
+        prime(&mut state);
+        state.clear_for_recycle();
+        state.reset(std::ptr::null());
+        prime(&mut state);
+        state.reset(std::ptr::null());
+        prime(&mut state);
+        state.fed_slots.slots.reserve(crate::host::KEEP_BYTES / 12 + 1);
+        state.clear();
+        assert_eq!(state.fed_slots.slots.capacity(), 0);
+    }
+
+    #[test]
     fn view_sample_counts_only_identical_fed_srv_in_one_scope() {
         let mut sample = ViewSample::default();
         for (id, part, serial, heap) in [(1, 0, 3, 5), (1, 0, 3, 6), (1, 0, 4, 6), (1, 1, 4, 6), (2, 1, 4, 6)] {
             sample.begin(id, part, serial, heap);
-            sample.note(Some((16, 16)));
-            sample.note(Some((16, 32)));
-            sample.note(Some((32, 16)));
-            sample.note(None);
+            sample.note(Some((16, 16)), false);
+            sample.note(Some((16, 32)), false);
+            sample.note(Some((32, 16)), false);
+            sample.note(None, false);
             sample.begin(id, part, serial, heap);
-            sample.note(Some((16, 16)));
+            sample.note(Some((16, 16)), true);
         }
         let mut state = State::default();
         state.scratch.view_sample = Some(Box::new(sample));
         let c = state.take_view_counts().unwrap();
-        assert_eq!((c.calls, c.fast, c.repeats), (25, 20, 5));
+        assert_eq!((c.calls, c.fast, c.repeats, c.reused), (25, 20, 5, 5));
         assert!(state.take_view_counts().is_none());
         state.scratch.view_sample = Some(Box::default());
         state.clear_for_recycle();

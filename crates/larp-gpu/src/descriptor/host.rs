@@ -62,6 +62,8 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Unlike a heap address, this cannot be reused by its replacement.
+    pub(crate) slot_generation: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -529,8 +531,10 @@ impl HostHeap {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
+        static NEXT_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
+            slot_generation: NEXT_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             gpu,
             step,
@@ -3103,8 +3107,8 @@ fn raw_srv_desc(first: u64, elements: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
     }
 }
 
-/// The one fed resource, with a proven, zero-shift raw SRV. No slot is
-/// cached: every bind still takes its own slot and holds the resource.
+/// The one fed resource with a proven, zero-shift raw SRV. A list can
+/// reuse a slot for its exact window, but must still hold every read.
 #[derive(Clone, Copy)]
 pub(crate) struct FedSrv {
     copy: &'static std::sync::Arc<crate::shadow::Shadow>,
@@ -3158,6 +3162,14 @@ impl FedSrv {
             return None;
         }
         Some(Self { copy, address, len })
+    }
+
+    /// The fed allocation is fixed for the process. Format, flags, mapping,
+    /// dimension, stride and shift are constant. The remaining fields are
+    /// FirstElement and NumElements. fed_word_matches bounds the offset.
+    pub(crate) fn slot_key(self) -> (u32, u32) {
+        const _: () = assert!(larp_shader::emit::CONSTANTS_REACH <= u32::MAX as u64);
+        (self.copy.offset(self.address) as u32 / 4, self.len / 4)
     }
 
     pub(crate) fn range(self) -> (u64, u32) {

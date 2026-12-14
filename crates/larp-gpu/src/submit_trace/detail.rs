@@ -423,20 +423,21 @@ pub(crate) struct SrvCounts {
     pub calls: u32,
     pub fast: u32,
     pub repeats: u32,
+    pub reused: u32,
 }
 
 impl SrvCounts {
     pub(crate) fn report(self, slot: usize) {
         if let Some(out) = OUT.get() {
             publish(out, Event::Detail(Row::SrvViews([
-                issuer(), slot as u64, self.calls.into(), self.fast.into(), self.repeats.into(),
+                issuer(), slot as u64, self.calls.into(), self.fast.into(), self.repeats.into(), self.reused.into(),
             ])));
         }
     }
 }
 
 pub(super) enum Row {
-    SrvViews([u64; 5]),
+    SrvViews([u64; 6]),
     EarlyLimit([u64; 26]),
     HeapViews([u64; 26]),
     Open([u64; 15]),
@@ -467,7 +468,7 @@ pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#I\ttid\tevent\tcaller\tlarge\tfrom\tto\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tstarted\tcut\tdrained")?;
     writeln!(w, "#Y\ttid\tsequence\ttotal_bytes\tlen\tstart\tacquired\trelease\treleased\tdirect\tqueued\tpieces\tretry\tcaller")?;
     writeln!(w, "#E\tissuer\thead\tprefix\tstop\treason\tstart\tend\tchecked\treviewed\tvalue32\tvalue64\tgpu_clock\tsystem_clock\tmapped\tquery\tother\twrite_end\tbacks\treadbacks\tkeep\thorizon\trr\twrites\tshared\toverlap\talias32")?;
-    writeln!(w, "#Q\tissuer\tslot0\tcalls\tfast\trepeats")?;
+    writeln!(w, "#Q\tissuer\tslot0\tcalls\tfast\trepeats\treused")?;
     writeln!(w, "#W\tframe\tlist\ttid\tstart\tscan\tscanned\tselected\tmirrored\tsnapshot\tbatched\tend\tfirst\tchanges_lost\tended_lost\twatches\tjoined\tslots\tbefore\tcopies\trebuilt\trefresh\tplain\tfed\tuploaded\tmask_rejects\texact_checks")?;
     writeln!(w, "#V\trelease\tcode\tcut\tstart\tplanned\tlocked\tchecked")?;
     writeln!(w, "#D\trelease\tlists\tweight\tweighted\tends\tgpu\tsetup\twrite_end\tvalue\ttimestamp\tmapped\tquery\tbacks\treadbacks\tkeep\thorizon\trr\thudless")?;
@@ -582,10 +583,10 @@ mod tests {
     fn fed_srv_sample_joins_submission_and_zero_based_slot() {
         let mut bytes = Vec::new();
         header(&mut bytes, 10_000_000).unwrap();
-        Row::SrvViews([71, 0, 20, 18, 7]).write(&mut bytes).unwrap();
+        Row::SrvViews([71, 0, 20, 18, 7, 6]).write(&mut bytes).unwrap();
         let text = String::from_utf8(bytes).unwrap();
-        assert!(text.lines().any(|l| l == "#Q\tissuer\tslot0\tcalls\tfast\trepeats"));
-        assert!(text.lines().any(|l| l == "Q\t71\t0\t20\t18\t7"));
+        assert!(text.lines().any(|l| l == "#Q\tissuer\tslot0\tcalls\tfast\trepeats\treused"));
+        assert!(text.lines().any(|l| l == "Q\t71\t0\t20\t18\t7\t6"));
     }
     #[test]
     fn heap_views_report_the_winning_list_and_partition_copies() {
