@@ -2387,7 +2387,7 @@ impl Module {
     }
 
     /// The register of an annotated, statically indexed singleton root SRV.
-    fn root_srv_slot(&self, handle: V) -> Option<u8> {
+    pub(super) fn root_srv_slot(&self, handle: V) -> Option<u8> {
         let call = |val: V, want: &str| -> Option<&[V]> {
             let V::Inst(a) = val else { return None };
             let Op::Call(cf, cargs) = &self.insts[a as usize].op else {

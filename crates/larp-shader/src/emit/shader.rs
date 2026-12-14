@@ -940,6 +940,15 @@ impl Shader {
                 passes |= super::bitcode::opt::BARRIERS;
             }
             self.m.optimise(passes);
+            let needed = super::bitcode::opt::DEAD | super::bitcode::opt::FOLD;
+            if self.mesh.is_some()
+                && super::host_uses_wave32()
+                && self.wave_size.is_none_or(|size| size == 32)
+                && passes & needed == needed
+                && self.m.fold_mesh_samples(super::by_hash::current_hash())
+            {
+                self.m.optimise(passes);
+            }
             if gather_constants && passes & super::bitcode::opt::FIXED != 0 {
                 self.m.hoist_gather_constants();
             }
