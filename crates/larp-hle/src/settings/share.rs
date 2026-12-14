@@ -3,7 +3,7 @@
 //! The file names every setting the menu has by its stable key, in three
 //! sections: `[settings]` (the options of `settings.ini`), `[menu]` (the
 //! menu's own file and the start options) and `[controls]` (the Controls tab:
-//! `controls.ini`). It is self-describing: `[larp-settings]` has a `format`
+//! `bindings.ini`). It is self-describing: `[larp-settings]` has a `format`
 //! and a `version`.
 //!
 //! Nothing machine-specific goes in: no folder (the pipeline cache), no
@@ -100,16 +100,11 @@ pub(super) fn snapshot(s: &State) -> Vec<Entry> {
             out.push(entry(MENU_SECTION, start.key, start.values[extra::current(s, i)].0));
         }
     }
-    let profile = mouse::profile();
-    out.push(entry(CONTROLS_SECTION, "profile", profile.as_str()));
-    out.push(entry(CONTROLS_SECTION, "enabled", if mouse::live_enabled() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.2}", mouse::look_sensitivity())));
+    out.push(entry(CONTROLS_SECTION, "sensitivity", format!("{:.3}", mouse::look_sensitivity())));
     out.push(entry(CONTROLS_SECTION, "invert_y", if mouse::look_invert_y() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, "wheel_invert", if mouse::wheel_invert() { "1" } else { "0" }));
-    out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().ini_value()));
+    out.push(entry(CONTROLS_SECTION, "vehicle_auto_center", mouse::vehicle_auto_center_mode().as_str()));
     out.push(entry(CONTROLS_SECTION, "keyboard_driving", if mouse::keyboard_driving_wanted() { "1" } else { "0" }));
-    // A preset profile is its name; only a custom layout lists its keys.
-    if profile == Profile::Custom {
+    if mouse::mnk_enabled() {
         for m in mouse::CONTROLS {
             if let Some(text) = mouse::binding_text(m.key) {
                 out.push(entry(CONTROLS_SECTION, m.key, text));
@@ -315,7 +310,15 @@ pub(super) fn plan(lines: &[Line]) -> Plan {
                     Some(m) => plan.controls.vehicle_auto_center = Some(m),
                     None => bad(&mut plan),
                 },
-                key => match mouse::CONTROLS.iter().find(|m| m.key == key) {
+                key => match mouse::CONTROLS.iter().find(|m| {
+                    // Share files lowercase names. Older Soda exports used snake_case.
+                    let canonical = match key {
+                        "enter_vehicle" => "Y",
+                        "jump" => "X",
+                        _ => key,
+                    };
+                    m.key.eq_ignore_ascii_case(&canonical.replace('_', ""))
+                }) {
                     None => plan.ignored.push(name),
                     Some(m) => match mouse::clean_binding(&l.value) {
                         Some(text) => plan.controls.binds.push((m.key, text)),
@@ -423,9 +426,11 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
         applied += 1;
     }
     let mut controls = std::mem::take(&mut plan.controls);
-    if controls.enabled.is_some() && mouse::controls_mode() == mouse::ControlsMode::Pad {
-        controls.enabled = None;
-        plan.skipped.push((format!("{CONTROLS_SECTION}.enabled"), "fixed by LARP_CONTROLS=pad".to_owned()));
+    // Legacy Soda profiles and switches have no direct Vodka equivalent.
+    for (key, present) in [("profile", controls.profile.take().is_some()), ("enabled", controls.enabled.take().is_some()), ("wheel_invert", controls.wheel_invert.take().is_some())] {
+        if present {
+            plan.skipped.push((format!("{CONTROLS_SECTION}.{key}"), "legacy Soda setting".to_owned()));
+        }
     }
     let controls_count = controls.count();
     // Read before the import changes them: what runs now against what is asked.
@@ -442,7 +447,7 @@ pub(super) fn apply(s: &mut State, mut plan: Plan) -> Outcome {
                 restart |= controls_restart;
                 println!("settings       import: controls saved to {}", path.display());
             }
-            Err(e) => plan.skipped.push((format!("{CONTROLS_SECTION}.*"), format!("controls.ini not saved ({e})"))),
+            Err(e) => plan.skipped.push((format!("{CONTROLS_SECTION}.*"), format!("bindings.ini not saved ({e})"))),
         }
     }
     for (key, why) in &plan.skipped {
@@ -746,7 +751,7 @@ mod tests {
             entry(MENU_SECTION, "text", "large"),
             entry(MENU_SECTION, "advisor", "0"),
             entry(CONTROLS_SECTION, "profile", "custom"),
-            entry(CONTROLS_SECTION, "sensitivity", "1.50"),
+            entry(CONTROLS_SECTION, "sensitivity", "0.150"),
             entry(CONTROLS_SECTION, "invert_y", "1"),
             entry(CONTROLS_SECTION, "vehicle_auto_center", "auto"),
             entry(CONTROLS_SECTION, "keyboard_driving", "1"),
@@ -754,6 +759,15 @@ mod tests {
             entry(CONTROLS_SECTION, "enter_vehicle", "F, E"),
             entry(CONTROLS_SECTION, "jump", "none"),
         ]
+    }
+
+    #[test]
+    fn vodka_binding_names_round_trip_through_share_files() {
+        for m in mouse::CONTROLS {
+            let text = render(&[entry(CONTROLS_SECTION, m.key, "F")]);
+            let imported = plan(&parse(&text).unwrap());
+            assert_eq!(imported.controls.binds, [(m.key, "F".to_owned())]);
+        }
     }
 
     #[test]
@@ -772,12 +786,12 @@ mod tests {
         assert_eq!((STARTS[i].key, STARTS[i].values[v].0), ("advisor", "0"));
         let c = &plan.controls;
         assert_eq!(c.profile, Some(Profile::Custom));
-        assert_eq!(c.sensitivity, Some(1.5));
+        assert_eq!(c.sensitivity, Some(0.15));
         assert_eq!(c.invert_y, Some(true));
         assert_eq!(c.vehicle_auto_center, Some(AutoCenterMode::Auto));
         assert_eq!(
             c.binds,
-            [("move_up", "Up".to_owned()), ("enter_vehicle", "F, E".to_owned()), ("jump", "none".to_owned())]
+            [("MoveUp", "Up".to_owned()), ("Y", "F, E".to_owned()), ("X", "none".to_owned())]
         );
         assert_eq!(c.keyboard_driving, Some(true));
         assert_eq!(plan.count(), 2 + 3 + 1 + 5 + 3);
@@ -918,7 +932,7 @@ mod tests {
         let text = format!(
             "[larp-settings]\nversion = 1\n[settings]\n{k} = default\n{k} = {first}\n\
              [menu]\nsee = 10\nsee = 40\nadvisor = {v0}\nadvisor = {v1}\n\
-             [controls]\nsensitivity = 1\nsensitivity = 2\nmove_up = Up\nmove_up = Down\n",
+             [controls]\nsensitivity = 0.1\nsensitivity = 0.2\nmove_up = Up\nmove_up = Down\n",
             k = def.key
         );
         let planned = plan(&parse(&text).unwrap());
@@ -928,8 +942,8 @@ mod tests {
         assert_eq!(planned.menu, [MenuSet::See(40)]);
         assert_eq!(planned.starts.len(), 1);
         assert_eq!(STARTS[planned.starts[0].0].values[planned.starts[0].1].0, v1);
-        assert_eq!(planned.controls.sensitivity, Some(2.0));
-        assert_eq!(planned.controls.binds, [("move_up", "Down".to_owned())]);
+        assert_eq!(planned.controls.sensitivity, Some(0.2));
+        assert_eq!(planned.controls.binds, [("MoveUp", "Down".to_owned())]);
         assert_eq!(planned.count(), 1 + 1 + 1 + 2);
         // A later bad line is the one that counts: the earlier good value is not applied.
         let text = "[larp-settings]\nversion = 1\n[menu]\nsee = 40\nsee = banana\n";

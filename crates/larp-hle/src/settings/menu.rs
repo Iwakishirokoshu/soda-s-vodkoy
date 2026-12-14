@@ -10,7 +10,8 @@ use std::time::{Duration, Instant};
 use larp_game::settings::{Page, Target, When};
 use larp_gpu::overlay::{self, Band, Panel, Row, Span, Tone};
 
-use crate::modules::gameinput::mouse;
+use crate::modules::gameinput::mnk;
+use crate::vehicle::AutoCenterMode;
 
 use super::{Pick, QUEUED, State, file, save, share, state};
 
@@ -100,40 +101,55 @@ const TAB_PICTURE: usize = 0;
 const TAB_CONTROLS: usize = 1;
 const TAB_UNTESTED: usize = 2;
 
-/// Look sensitivity multiplier presets offered in `F10 -> Controls`.
-const SENS_STEPS: &[f32] = &[
-    0.20, 0.35, 0.50, 0.75, 1.00, 1.25, 1.50, 2.00, 2.50, 3.00, 4.00, 5.00,
+const AIM_SENS_STEPS: &[f32] = &[
+    0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050,
+    0.0060,
 ];
 
-/// Rows of the `Controls` tab: MnK options, rebindable actions, and Reset.
+const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
+
 #[derive(Clone, Copy, Debug)]
 enum ControlRow {
-    Profile,
-    Enabled,
-    Sensitivity,
+    AimSensitivity,
+    StickSensitivity,
     InvertY,
-    WheelInvert,
-    VehicleAutoCenter,
+    SprintMode,
     KeyboardDriving,
+    VehicleAutoCenter,
+    NativeActions,
+    WheelWeaponSwitch,
+    AutoPadLayout,
+    PromptStyle,
     Bind(usize),
     ResetDefaults,
 }
 
 fn control_rows() -> Vec<ControlRow> {
     let mut rows = vec![
-        ControlRow::Profile,
-        ControlRow::Enabled,
-        ControlRow::Sensitivity,
+        ControlRow::AimSensitivity,
+        ControlRow::StickSensitivity,
         ControlRow::InvertY,
-        ControlRow::WheelInvert,
-        ControlRow::VehicleAutoCenter,
+        ControlRow::SprintMode,
         ControlRow::KeyboardDriving,
+        ControlRow::VehicleAutoCenter,
+        ControlRow::NativeActions,
+        ControlRow::WheelWeaponSwitch,
+        ControlRow::AutoPadLayout,
+        ControlRow::PromptStyle,
     ];
-    for i in 0..mouse::CONTROLS.len() {
+    for i in 0..mnk::CONTROLS.len() {
         rows.push(ControlRow::Bind(i));
     }
     rows.push(ControlRow::ResetDefaults);
     rows
+}
+
+fn nearest_idx(steps: &[f32], cur: f32) -> usize {
+    steps
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| (*a - cur).abs().total_cmp(&(*b - cur).abs()))
+        .map_or(0, |(i, _)| i)
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -297,17 +313,7 @@ pub fn is_open() -> bool {
     super::menu_open()
 }
 
-fn nearest_sens_idx(sens: f32) -> usize {
-    SENS_STEPS
-        .iter()
-        .enumerate()
-        .min_by(|(_, a), (_, b)| {
-            ((*a - sens).abs())
-                .partial_cmp(&((*b - sens).abs()))
-                .unwrap_or(std::cmp::Ordering::Equal)
-        })
-        .map_or(4, |(i, _)| i)
-}
+
 
 /// How long every key must be up after the import's file dialog closed.
 const DIALOG_RELEASE: Duration = Duration::from_millis(300);
@@ -398,7 +404,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         && let Some(mut rb) = s.menu.rebind
     {
         if rb.wait_release {
-            let _ = mouse::take_rebind_mouse_vk();
+            let _ = mnk::take_rebind_mouse_vk();
             if (held & CONFIRM) == 0 && raw_vks.is_empty() {
                 rb.wait_release = false;
                 s.menu.rebind = Some(rb);
@@ -410,7 +416,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
         // if multiple keys are held at once, while still allowing standalone
         // Shift / Ctrl / Alt bindings.
         let is_modifier = |vk: u8| matches!(vk, 0x10..=0x12 | 0xA0..=0xA5);
-        let key_vk = mouse::take_rebind_mouse_vk()
+        let key_vk = mnk::take_rebind_mouse_vk()
             .or_else(|| {
                 raw_vks
                     .iter()
@@ -420,14 +426,14 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
             .or_else(|| raw_vks.iter().copied().find(|&vk| vk != 0x79));
         if let Some(vk) = key_vk {
             s.menu.rebind = None;
-            mouse::set_capturing_rebind(false);
+            mnk::set_capturing_rebind(false);
             s.menu.rebind_swallow = Some(Swallow::start(held, pad_buttons, raw_vks, now));
             s.menu.held = held;
-            let meta = mouse::CONTROLS[rb.control_idx];
+            let meta = mnk::CONTROLS[rb.control_idx];
             if vk == 0x1B {
                 s.menu.note = Some("Rebind cancelled.".to_owned());
             } else if vk == 0x2E {
-                match mouse::clear_control(meta.key) {
+                match mnk::set_binding(meta.key, None) {
                     Ok(path) => {
                         s.menu.note = Some(format!(
                             "Cleared {} (saved to {}).",
@@ -440,7 +446,7 @@ pub fn input_with_state(held: u32, pad_buttons: u32, raw_vks: &[u8]) -> bool {
                     }
                 }
             } else {
-                match mouse::rebind_control(meta.key, vk) {
+                match mnk::set_binding(meta.key, Some(vk)).map(|path| (mnk::vk_name(vk), path)) {
                     Ok((name, path)) => {
                         println!(
                             "controls       rebound {} -> {} (written to {})",
@@ -544,7 +550,7 @@ pub(super) fn close(s: &mut State) {
     s.menu.rebind = None;
     s.menu.rebind_swallow = None;
     s.menu.dialog_release = None;
-    mouse::set_capturing_rebind(false);
+    mnk::set_capturing_rebind(false);
     s.menu.repeat = None;
     s.menu.note = None;
     s.menu.swallow = Some(Swallow::start(
@@ -631,178 +637,162 @@ fn act_on(s: &mut State, act: u32) {
 
 fn control_choice_count(row: ControlRow) -> usize {
     match row {
-        ControlRow::Enabled
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert
+        ControlRow::AimSensitivity => AIM_SENS_STEPS.len(),
+        ControlRow::StickSensitivity => STICK_SENS_STEPS.len(),
+        ControlRow::InvertY
         | ControlRow::KeyboardDriving
-        | ControlRow::ResetDefaults => 2,
-        ControlRow::VehicleAutoCenter | ControlRow::Profile => 3,
-        ControlRow::Sensitivity => SENS_STEPS.len(),
+        | ControlRow::NativeActions
+        | ControlRow::AutoPadLayout
+        | ControlRow::WheelWeaponSwitch => 2,
+        ControlRow::SprintMode => mnk::SprintMode::ALL.len(),
+        ControlRow::VehicleAutoCenter => 3,
+        ControlRow::PromptStyle => mnk::PromptMode::ALL.len(),
+        ControlRow::ResetDefaults => 2,
         ControlRow::Bind(_) => 0,
     }
 }
 
 fn control_current_edit_idx(row: ControlRow) -> usize {
     match row {
-        ControlRow::Profile => mouse::Profile::ALL
+        ControlRow::AimSensitivity => nearest_idx(AIM_SENS_STEPS, mnk::aim_sensitivity()),
+        ControlRow::StickSensitivity => nearest_idx(STICK_SENS_STEPS, mnk::stick_sensitivity()),
+        ControlRow::InvertY => usize::from(mnk::invert_y()),
+        ControlRow::SprintMode => mnk::SprintMode::ALL
             .iter()
-            .position(|&p| p == mouse::profile())
+            .position(|&m| m == mnk::sprint_mode())
             .unwrap_or(0),
-        ControlRow::Enabled => usize::from(mouse::live_enabled()),
-        ControlRow::Sensitivity => nearest_sens_idx(mouse::look_sensitivity()),
-        ControlRow::InvertY => usize::from(mouse::look_invert_y()),
-        ControlRow::WheelInvert => usize::from(mouse::wheel_invert()),
-        ControlRow::VehicleAutoCenter => match mouse::vehicle_auto_center_mode() {
-            mouse::AutoCenterMode::Off => 0,
-            mouse::AutoCenterMode::Auto => 1,
-            mouse::AutoCenterMode::On => 2,
+        ControlRow::KeyboardDriving => usize::from(mnk::keyboard_driving_setting()),
+        ControlRow::VehicleAutoCenter => match mnk::vehicle_auto_center_mode() {
+            AutoCenterMode::Off => 0,
+            AutoCenterMode::Auto => 1,
+            AutoCenterMode::On => 2,
         },
-        ControlRow::KeyboardDriving => usize::from(mouse::keyboard_driving_wanted()),
-        ControlRow::ResetDefaults => 0,
-        ControlRow::Bind(_) => 0,
+        ControlRow::NativeActions => usize::from(mnk::native_actions_enabled()),
+        ControlRow::WheelWeaponSwitch => usize::from(mnk::wheel_weapon_switch_enabled()),
+        ControlRow::AutoPadLayout => usize::from(mnk::auto_pad_layout_enabled()),
+        ControlRow::PromptStyle => mnk::PromptMode::ALL
+            .iter()
+            .position(|&m| m == mnk::prompt_mode())
+            .unwrap_or(0),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => 0,
     }
 }
 
 fn control_edit_choice_text(row: ControlRow, idx: usize) -> String {
     match row {
-        ControlRow::Profile => mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)]
-            .label()
-            .to_owned(),
-        ControlRow::Enabled
-        | ControlRow::InvertY
-        | ControlRow::WheelInvert => {
-            if idx == 0 {
-                "off".to_owned()
-            } else {
-                "on".to_owned()
-            }
+        ControlRow::AimSensitivity => {
+            format!("{:.4}", AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)])
         }
-        ControlRow::KeyboardDriving => larp_core::i18n::text(if idx == 0 {
-            "menu.choice.off"
-        } else {
-            "menu.choice.on"
-        })
-        .to_owned(),
+        ControlRow::StickSensitivity => {
+            format!("{:.3}", STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)])
+        }
+        ControlRow::InvertY
+        | ControlRow::KeyboardDriving
+        | ControlRow::NativeActions
+        | ControlRow::AutoPadLayout
+        | ControlRow::WheelWeaponSwitch => {
+            if idx != 0 { "on" } else { "off" }.to_owned()
+        }
+        ControlRow::SprintMode => mnk::SprintMode::ALL
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .as_str()
+            .to_owned(),
         ControlRow::VehicleAutoCenter => match idx {
-            0 => "off".to_owned(),
-            1 => "auto (1.5s)".to_owned(),
-            _ => "on".to_owned(),
-        },
-        ControlRow::Sensitivity => format!("{:.2}", SENS_STEPS[idx.min(SENS_STEPS.len() - 1)]),
-        ControlRow::ResetDefaults => match idx {
-            1 => "Classic PC".to_owned(),
-            _ => "cancel".to_owned(),
-        },
+            0 => "off",
+            1 => "auto (1.5s)",
+            _ => "on",
+        }
+        .to_owned(),
+        ControlRow::PromptStyle => mnk::PromptMode::ALL
+            .get(idx)
+            .copied()
+            .unwrap_or_default()
+            .as_str()
+            .to_owned(),
+        ControlRow::ResetDefaults => if idx == 1 { "Reset" } else { "Cancel" }.to_owned(),
         ControlRow::Bind(_) => String::new(),
     }
 }
 
 fn apply_control_edit(s: &mut State, row: ControlRow, idx: usize) {
+    let file_label = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("bindings.ini")
+            .to_owned()
+    };
     let res = match row {
-        ControlRow::Profile => {
-            let p = mouse::Profile::ALL[idx.min(mouse::Profile::ALL.len() - 1)];
-            if p == mouse::profile() {
-                return;
-            }
-            mouse::set_profile(p).map(|path| {
-                format!(
-                    "Controls profile -> {} ({}){}",
-                    p.label(),
-                    path.file_name().unwrap_or_default().to_string_lossy(),
-                    if p == mouse::Profile::Custom {
-                        ": bindings kept."
-                    } else {
-                        ": all bindings replaced."
-                    }
-                )
-            })
+        ControlRow::AimSensitivity => {
+            let v = AIM_SENS_STEPS[idx.min(AIM_SENS_STEPS.len() - 1)];
+            mnk::set_aim_sensitivity(v).map(|p| format!("AimSensitivity -> {v:.4} ({})", file_label(&p)))
         }
-        ControlRow::Enabled => {
-            let on = idx != 0;
-            mouse::set_live_enabled(on).map(|p| {
-                format!(
-                    "Mouse & keyboard -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
-        }
-        ControlRow::Sensitivity => {
-            let sens = SENS_STEPS[idx.min(SENS_STEPS.len() - 1)];
-            mouse::set_sensitivity(sens).map(|p| {
-                format!(
-                    "Mouse sensitivity -> {sens:.2} ({})",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+        ControlRow::StickSensitivity => {
+            let v = STICK_SENS_STEPS[idx.min(STICK_SENS_STEPS.len() - 1)];
+            mnk::set_stick_sensitivity(v).map(|p| format!("Sensitivity -> {v:.3} ({})", file_label(&p)))
         }
         ControlRow::InvertY => {
             let on = idx != 0;
-            mouse::set_invert_y(on).map(|p| {
-                format!(
-                    "Invert mouse Y -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
+            mnk::set_invert_y(on).map(|p| {
+                format!("InvertY -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
-        ControlRow::WheelInvert => {
+        ControlRow::SprintMode => {
+            let mode = mnk::SprintMode::ALL.get(idx).copied().unwrap_or_default();
+            mnk::set_sprint_mode(mode)
+                .map(|p| format!("SprintMode -> {} ({})", mode.as_str(), file_label(&p)))
+        }
+        ControlRow::KeyboardDriving => {
             let on = idx != 0;
-            mouse::set_wheel_invert(on).map(|p| {
-                format!(
-                    "Invert wheel scroll -> {} ({})",
-                    if on { "on" } else { "off" },
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
+            mnk::set_keyboard_driving(on).map(|p| {
+                format!("KeyboardDriving -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
             })
         }
         ControlRow::VehicleAutoCenter => {
             let mode = match idx {
-                0 => mouse::AutoCenterMode::Off,
-                1 => mouse::AutoCenterMode::Auto,
-                _ => mouse::AutoCenterMode::On,
+                0 => AutoCenterMode::Off,
+                1 => AutoCenterMode::Auto,
+                _ => AutoCenterMode::On,
             };
-            mouse::set_vehicle_auto_center_mode(mode).map(|p| {
-                format!(
-                    "Vehicle auto-center -> {} ({})",
-                    mode.as_str(),
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            })
+            mnk::set_vehicle_auto_center_mode(mode)
+                .map(|p| format!("VehicleAutoCenter -> {} ({})", mode.as_str(), file_label(&p)))
         }
-        ControlRow::KeyboardDriving => {
+        ControlRow::NativeActions => {
             let on = idx != 0;
-            mouse::set_keyboard_driving(on).map(|p| {
-                let value = larp_core::i18n::text(if on { "menu.choice.on" } else { "menu.choice.off" });
-                let file = p.file_name().unwrap_or_default().to_string_lossy();
-                larp_core::i18n::format(
-                    "controls.saved.keyboard_driving",
-                    &[&value, &file],
+            mnk::set_native_actions_enabled(on).map(|p| {
+                format!("NativeActions -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::WheelWeaponSwitch => {
+            let on = idx != 0;
+            mnk::set_wheel_weapon_switch_enabled(on).map(|p| {
+                format!(
+                    "WheelWeaponSwitch -> {} ({})",
+                    if on { "on" } else { "off" },
+                    file_label(&p)
                 )
             })
         }
-        ControlRow::ResetDefaults => match idx {
-            1 => mouse::reset_defaults().map(|p| {
-                format!(
-                    "Reset all controls to Classic PC defaults ({}).",
-                    p.file_name().unwrap_or_default().to_string_lossy()
-                )
-            }),
-            _ => return,
-        },
-        ControlRow::Bind(_) => return,
+        ControlRow::AutoPadLayout => {
+            let on = idx != 0;
+            mnk::set_auto_pad_layout(on).map(|p| {
+                format!("AutoPadLayout -> {} ({})", if on { "on" } else { "off" }, file_label(&p))
+            })
+        }
+        ControlRow::PromptStyle => {
+            let mode = mnk::PromptMode::ALL.get(idx).copied().unwrap_or_default();
+            mnk::set_prompt_mode(mode).map(|p| {
+                format!("Prompts -> {} (next start, {})", mode.as_str(), file_label(&p))
+            })
+        }
+        ControlRow::ResetDefaults if idx == 1 => mnk::reset_defaults().map(|_| "Restored Vodka controls.".to_owned()),
+        ControlRow::Bind(_) | ControlRow::ResetDefaults => return,
     };
-    match res {
-        Ok(msg) => {
-            println!("controls       menu: {msg}");
-            s.menu.note = Some(msg);
-        }
-        Err(e) => {
-            s.menu.note = Some(format!(
-                "Applied live, but failed to save controls.ini ({e})."
-            ));
-        }
-    }
+    s.menu.note = Some(match res {
+        Ok(msg) => msg,
+        Err(e) => format!("Could not save bindings.ini ({e})."),
+    });
 }
 
 /// Changes keyboard driving from either menu style. The hook reads this
@@ -842,13 +832,8 @@ fn act_on_controls(s: &mut State, act: u32) {
         s.menu.page = (TAB_CONTROLS + 1) % PAGE_COUNT;
     } else if act & CONFIRM != 0 {
         match cur {
-            ControlRow::Enabled if mouse::controls_mode() == mouse::ControlsMode::Pad => {
-                s.menu.note = Some(
-                    "Fixed by LARP_CONTROLS=pad in the environment: not changed here.".to_owned(),
-                );
-            }
             ControlRow::Bind(control_idx) => {
-                mouse::set_capturing_rebind(true);
+                mnk::set_capturing_rebind(true);
                 s.menu.rebind = Some(Rebind {
                     control_idx,
                     wait_release: true,
@@ -1029,76 +1014,82 @@ fn title_row(page: usize) -> Row {
     row(Band::Title, title)
 }
 
-fn control_row_info(item: ControlRow) -> (&'static str, String, &'static str, &'static str) {
-    let on_off = |v: bool| if v { "on".to_owned() } else { "off".to_owned() };
-    match item {
-        ControlRow::Profile => (
-            "Controls profile",
-            mouse::profile().label().to_owned(),
-            "preset",
-            "Classic PC is the default. Shift runs, Ctrl crouches, and middle click switches panels while Tab is held. Picking a preset replaces every binding.",
-        ),
-        ControlRow::Enabled => (
-            "Mouse & keyboard",
-            on_off(mouse::live_enabled()),
-            if mouse::controls_mode() == mouse::ControlsMode::Pad {
-                "env"
-            } else {
-                "now"
-            },
-            "Enable PC mouse & keyboard input (controllers still work; LARP_CONTROLS=pad locks off).",
-        ),
-        ControlRow::Sensitivity => (
-            "Mouse sensitivity",
-            format!("{:.2}", mouse::look_sensitivity()),
+fn control_row_info(r: ControlRow) -> (&'static str, String, &'static str, &'static str) {
+    match r {
+        ControlRow::AimSensitivity => (
+            "Aim sensitivity",
+            format!("{:.4}", mnk::aim_sensitivity()),
             "now",
-            "Mouse look speed multiplier (works for both stick and direct camera; [ and ] adjust live).",
+            "1:1 native mouse sensitivity (rad/count). Hotkeys: [ / ] adjust live.",
+        ),
+        ControlRow::StickSensitivity => (
+            "Stick sensitivity",
+            format!("{:.3}", mnk::stick_sensitivity()),
+            "now",
+            "Mouse-to-right-stick speed (used on weapon wheel and Alt RightStickMouse).",
         ),
         ControlRow::InvertY => (
-            "Invert mouse Y",
-            on_off(mouse::look_invert_y()),
+            "Invert Y",
+            if mnk::invert_y() { "on" } else { "off" }.to_owned(),
             "now",
-            "Invert vertical mouse camera look.",
+            "Invert vertical 1:1 mouse aiming.",
         ),
-        ControlRow::WheelInvert => (
-            "Invert wheel scroll",
-            on_off(mouse::wheel_invert()),
+        ControlRow::SprintMode => (
+            "Sprint mode",
+            mnk::sprint_mode().as_str().to_owned(),
             "now",
-            "Reverse scroll wheel direction for weapon/radio cycling.",
+            "Optional Auto-Sprint mode: tap (auto-tap A), holda (hold A), click/hold (LS for Standard FPS).",
+        ),
+        ControlRow::KeyboardDriving => (
+            "Keyboard driving",
+            if mnk::keyboard_driving_setting() { "on" } else { "off" }.to_owned(),
+            "now",
+            "W/S gas/brake or throttle, Shift/Ctrl lean or pitch, Space handbrake/boat jump, Q/E yaw, G gear. F5 toggles.",
         ),
         ControlRow::VehicleAutoCenter => (
             "Vehicle auto-center",
-            match mouse::vehicle_auto_center_mode() {
-                mouse::AutoCenterMode::Off => "off".to_owned(),
-                mouse::AutoCenterMode::Auto => "auto (1.5s)".to_owned(),
-                mouse::AutoCenterMode::On => "on".to_owned(),
-            },
-            if crate::vehicle::auto_center_hook_active() {
-                "now"
-            } else {
-                "restart"
-            },
-            "Vehicle camera auto-center: on (stock), auto (1.5s mouse hold), or off (F8 cycles live when hooked).",
+            match mnk::vehicle_auto_center_mode() {
+                AutoCenterMode::Off => "off",
+                AutoCenterMode::Auto => "auto (1.5s)",
+                AutoCenterMode::On => "on",
+            }
+            .to_owned(),
+            if crate::vehicle::auto_center_hook_active() { "now" } else { "next start" },
+            "Vehicle follow camera: auto (1.5s mouse hold), off (never), or on (stock). F8 cycles live.",
         ),
-        ControlRow::KeyboardDriving => (
-            larp_core::i18n::text("controls.keyboard_driving.label"),
-            larp_core::i18n::text(if mouse::keyboard_driving_wanted() { "menu.choice.on" } else { "menu.choice.off" }).to_owned(),
-            if mouse::keyboard_driving_wanted() == crate::vehicle::keyboard_driving() {
-                "now"
-            } else {
-                "restart"
-            },
-            larp_core::i18n::text("controls.about.keyboard_driving"),
+        ControlRow::NativeActions => (
+            "Native PC actions",
+            if mnk::native_actions_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Direct PC native controls: wheel weapon switch, H headlights, G quick-throw, X shoulder, Ctrl dive, RMB car aim.",
+        ),
+        ControlRow::WheelWeaponSwitch => (
+            "Wheel weapon switch",
+            if mnk::wheel_weapon_switch_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Scroll wheel cycles weapons on foot and items inside Weapon Wheel (Map zoom and Menus unaffected).",
+        ),
+        ControlRow::AutoPadLayout => (
+            "Automatic controller layout",
+            if mnk::auto_pad_layout_enabled() { "on" } else { "off" }.to_owned(),
+            "now",
+            "Adapt on-foot keys to the controller layout. Turn off to send the buttons you mapped.",
+        ),
+        ControlRow::PromptStyle => (
+            "Button prompts",
+            mnk::prompt_mode().as_str().to_owned(),
+            "next start",
+            "On-screen icon style: auto (PC key caps with bindings.ini), keys, xbox, or playstation.",
         ),
         ControlRow::Bind(i) => {
-            let m = mouse::CONTROLS[i];
-            (m.label, mouse::format_binding(m.key), "rebind", m.about)
+            let m = mnk::CONTROLS[i];
+            (m.label, mnk::format_binding(m.key), "rebind", m.about)
         }
         ControlRow::ResetDefaults => (
-            "Reset / Preset",
-            "choose...".to_owned(),
-            "action",
-            "Reset to the Classic PC layout and default mouse settings.",
+            "Reset controls to defaults",
+            "press Enter".to_owned(),
+            "now",
+            "Restore all default Mouse & Keyboard settings and bindings in bindings.ini.",
         ),
     }
 }
@@ -1175,11 +1166,11 @@ fn show_controls(s: &State) {
         "Press any keyboard key or Mouse3/4/5 to bind. Esc cancels; Delete clears the binding.".to_owned()
     } else if let Some(ControlRow::Bind(i)) = list.get(at).copied() {
         format!(
-            "Default: {}. Applies immediately and updates controls.ini (keycap prompts update on restart).",
-            mouse::CONTROLS[i].default_text
+            "Default: {}. Applies immediately and updates bindings.ini (keycap prompts update on restart).",
+            mnk::CONTROLS[i].default_text
         )
     } else {
-        "Applies immediately and updates controls.ini. Hotkeys while captured: [ / ] adjust sensitivity."
+        "Applies immediately and updates bindings.ini. Hotkeys while captured: [ / ] adjust sensitivity."
             .to_owned()
     };
     let mut effect = wrap(&effect_text, (COLUMNS - 2) as usize);
@@ -1204,7 +1195,7 @@ fn show_controls(s: &State) {
         .menu
         .note
         .clone()
-        .unwrap_or_else(|| format!("File: {}", mouse::controls_path().display()));
+        .unwrap_or_else(|| format!("File: {}", mnk::bindings_path().unwrap_or_default().display()));
     if status.len() > max_status {
         let keep = max_status.saturating_sub(3);
         let tail: String = status

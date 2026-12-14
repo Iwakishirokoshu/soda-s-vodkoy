@@ -343,8 +343,8 @@ extern "system" fn window_proc(
     if larp_gpu::alt_enter(hwnd, message, wparam, lparam) {
         return 0;
     }
-    if super::gameinput::mouse::handle_window_message(hwnd, message, wparam, lparam) {
-        return 0;
+    if let Some(result) = super::gameinput::mnk::window_message(hwnd, message, wparam, lparam) {
+        return result;
     }
     let title = {
         let mut procs = TITLE_PROCS.lock().unwrap_or_else(|e| e.into_inner());
@@ -531,10 +531,7 @@ mod wndproc_tests {
 
     #[test]
     fn subclassed_ansi_window_forwards_paint_and_cleans_up_without_window_props() {
-        // `CreateWindowExA` hooks the window into `mouse::handle_window_message`
-        // and registers the presenter callback; serialize with `mouse` tests that
-        // install process-global `MockOsGuard` / capture state under `MOUSE_TEST_LOCK`.
-        let _mouse_guard = crate::modules::gameinput::mouse::test_lock();
+
         PAINT_COUNT.store(0, Ordering::SeqCst);
         CUSTOM_COUNT.store(0, Ordering::SeqCst);
 

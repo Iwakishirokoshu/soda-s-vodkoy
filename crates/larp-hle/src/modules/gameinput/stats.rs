@@ -27,12 +27,12 @@ const CAP: usize = 1 << 14;
 /// by the title (a device the title does not read must not push out
 /// another's).
 const UNREAD: usize = 128;
-/// States kept per pad device for matching another pad's (`trails`).
+/// States kept per host slot for matching another slot's (`trails`).
 const KEPT: usize = 128;
-/// How far back another pad's state is matched (microseconds).
+/// How far back another slot's state is matched (microseconds).
 const TRAIL_WINDOW_US: u64 = 10_000_000;
-/// Pad devices: host slots and the keyboard's stand-in.
-const PAD_DEVICES: usize = PADS + 1;
+/// Pad devices of the title's: the one (`super::PAD`).
+const PAD_DEVICES: usize = 1;
 
 /// Values (microseconds or counts) since the last report.
 #[derive(Default)]
@@ -174,14 +174,18 @@ struct Stats {
     pickup_to_first: Samples,
     pickup_to_second: Samples,
     /// Pad readings made per pad device, and those no longer followed
-    /// because `UNREAD` newer ones of the device were not read yet; each one's recent active states
-    /// (a button held or a stick or trigger past a quarter) and when; for
-    /// each ordered pair, how long after one pad had a state the other
-    /// reached the same: two devices of one controller, one late.
+    /// because `UNREAD` newer ones of the device were not read yet.
     made: [u64; PAD_DEVICES],
     dropped: [u64; PAD_DEVICES],
-    recent: [VecDeque<(PadState, u64)>; PAD_DEVICES],
-    trails: [[Samples; PAD_DEVICES]; PAD_DEVICES],
+    /// Per host slot: its state at the last poll; its recent active states
+    /// (a button held or a stick or trigger past a quarter) and when; and
+    /// for each ordered pair of slots, how long after one had a state the
+    /// other reached the same: one controller the host lists twice, one
+    /// copy late. Joined into the title's pad, the late copy holds a
+    /// button or a stick that much longer.
+    last: [Option<PadState>; PADS],
+    recent: [VecDeque<(PadState, u64)>; PADS],
+    trails: [[Samples; PADS]; PADS],
     last_poll_start: u64,
     last_frame: u64,
 }
@@ -198,35 +202,14 @@ fn frame() -> u64 {
     larp_gpu::frame::current()
 }
 
-/// Whether debug logging is enabled, so input statistics will ever be reported.
-#[inline]
-fn collecting() -> bool {
-    tracing::enabled!(tracing::Level::DEBUG)
-}
-
-/// Records a host pad slot's packet-number change and step rise.
-pub(super) fn host_packet(slot: usize, steps: u32) {
-    if !collecting() {
-        return;
-    }
-    super::HOST_PACKETS[slot].fetch_add(1, Ordering::Relaxed);
-    super::HOST_PACKET_STEPS[slot].fetch_add(u64::from(steps), Ordering::Relaxed);
-}
-
 /// A reading call of the title's on `device` (`None`: none named).
 pub(super) fn call(call: Call, device: Option<usize>) {
-    if !collecting() {
-        return;
-    }
     let frame = frame();
     stats().calls[device.unwrap_or(DEVICES).min(DEVICES)].count(call, frame);
 }
 
 /// What a reading call answered instead of a reading.
 pub(super) fn failed(device: Option<usize>, too_old: bool) {
-    if !collecting() {
-        return;
-    }
     let mut s = stats();
     let c = &mut s.calls[device.unwrap_or(DEVICES).min(DEVICES)];
     if too_old {
@@ -237,18 +220,12 @@ pub(super) fn failed(device: Option<usize>, too_old: bool) {
 }
 
 pub(super) fn timestamp() {
-    if !collecting() {
-        return;
-    }
     stats().timestamps += 1;
 }
 
 /// A gamepad reading handed out: its device, sequence and timestamp, the
 /// device's newest sequence, and whether it was the current reading.
 pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: u64, current: bool) {
-    if !collecting() {
-        return;
-    }
     let at = now();
     let frame = frame();
     let me = std::thread::current().id();
@@ -274,9 +251,6 @@ pub(super) fn pad_reading(device: usize, sequence: u64, timestamp: u64, newest: 
 
 /// The poll thread begins a poll.
 pub(super) fn poll_begins() {
-    if !collecting() {
-        return;
-    }
     let at = now();
     let mut s = stats();
     if s.last_poll_start != 0 {
@@ -289,9 +263,6 @@ pub(super) fn poll_begins() {
 /// The poll thread waited `wait` for the host lock and the keyboard's query
 /// took `keys`.
 pub(super) fn poll_host(wait: Duration, keys: Duration) {
-    if !collecting() {
-        return;
-    }
     let mut s = stats();
     s.poll_wait.add_duration(wait);
     s.keys.add_duration(keys);
@@ -299,17 +270,11 @@ pub(super) fn poll_host(wait: Duration, keys: Duration) {
 
 /// The poll thread has read the host and recorded what changed.
 pub(super) fn polled() {
-    if !collecting() {
-        return;
-    }
     POLLED.store(now(), Ordering::Relaxed);
 }
 
 /// One XInputGetState: how long, and whether the slot had a pad.
 pub(super) fn get_state(took: Duration, connected: bool) {
-    if !collecting() {
-        return;
-    }
     let mut s = stats();
     if connected {
         s.get_state.add_duration(took);
@@ -320,17 +285,11 @@ pub(super) fn get_state(took: Duration, connected: bool) {
 
 /// One XInputSetState.
 pub(super) fn set_state(took: Duration) {
-    if !collecting() {
-        return;
-    }
     stats().set_state.add_duration(took);
 }
 
 /// The title's rumble call took `wait` (it leaves the levels for the rumble thread).
 pub(super) fn rumble(wait: Duration) {
-    if !collecting() {
-        return;
-    }
     let mut s = stats();
     s.rumbles += 1;
     s.rumble_wait.add_duration(wait);
@@ -350,37 +309,45 @@ fn same(a: &PadState, b: &PadState) -> bool {
     a.buttons == b.buttons && axes(a).iter().zip(axes(b)).all(|(x, y)| (x - y).abs() < 0.03)
 }
 
-/// The poll thread made a gamepad reading: the pad's state changed.
-pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
-    if !collecting() {
-        return;
+/// The poll thread read the host's pads: a slot's state that changed and
+/// is active is matched against the other slots' recent ones (`trails`).
+pub(super) fn host_pads(pads: &[Option<PadState>; PADS], at: u64) {
+    let mut s = stats();
+    let s = &mut *s;
+    for (slot, pad) in pads.iter().enumerate() {
+        if s.last[slot] == *pad {
+            continue;
+        }
+        s.last[slot] = *pad;
+        let Some(state) = pad.as_ref().filter(|p| active(p)) else {
+            continue;
+        };
+        for other in (0..PADS).filter(|&o| o != slot) {
+            let found = s.recent[other]
+                .iter()
+                .rev()
+                .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
+                .find(|(p, _)| same(p, state));
+            if let Some((_, then)) = found {
+                s.trails[slot][other].add(at.saturating_sub(*then));
+            }
+        }
+        let recent = &mut s.recent[slot];
+        if recent.len() == KEPT {
+            recent.pop_front();
+        }
+        recent.push_back((*state, at));
     }
+}
+
+/// The poll thread made a gamepad reading: the pad's state changed.
+pub(super) fn changed(device: usize, sequence: u64, at: u64) {
     if device >= PAD_DEVICES {
         return;
     }
     let frame = frame();
     let mut s = stats();
-    {
-        s.made[device] += 1;
-        if active(state) {
-            let s = &mut *s;
-            for other in (0..PAD_DEVICES).filter(|&o| o != device) {
-                let found = s.recent[other]
-                    .iter()
-                    .rev()
-                    .take_while(|(_, then)| at.saturating_sub(*then) <= TRAIL_WINDOW_US)
-                    .find(|(p, _)| same(p, state));
-                if let Some((_, then)) = found {
-                    s.trails[device][other].add(at.saturating_sub(*then));
-                }
-            }
-            let recent = &mut s.recent[device];
-            if recent.len() == KEPT {
-                recent.pop_front();
-            }
-            recent.push_back((*state, at));
-        }
-    }
+    s.made[device] += 1;
     let mut unread = s.followed.iter().filter(|c| c.device == device && c.picked.is_none());
     if unread.clone().count() >= UNREAD
         && let Some(oldest) = unread.next().map(|c| c.sequence)
@@ -400,9 +367,6 @@ pub(super) fn changed(device: usize, sequence: u64, at: u64, state: &PadState) {
 
 /// After each present (`larp_gpu::queue::on_present`).
 pub(super) fn presented() {
-    if !collecting() {
-        return;
-    }
     let at = now();
     let frame = frame();
     let mut s = stats();
@@ -429,9 +393,6 @@ pub(super) fn presented() {
 
 /// The report's line (`larp_gpu::on_every_report`).
 pub(super) fn report() {
-    if !collecting() {
-        return;
-    }
     let packets: Vec<u64> =
         super::HOST_PACKETS.iter().map(|n| n.swap(0, std::sync::atomic::Ordering::Relaxed)).collect();
     let steps: Vec<u64> =
@@ -496,7 +457,7 @@ pub(super) fn report() {
         for (early, t) in row.iter_mut().enumerate() {
             let n = t.count;
             if n != 0 {
-                trails.push(format!("device {late} after device {early} {} ms ({n})", t.ms()));
+                trails.push(format!("host slot {late} after host slot {early} {} ms ({n})", t.ms()));
             }
         }
     }
@@ -507,7 +468,7 @@ pub(super) fn report() {
          (median/worst; current readings from {threads} threads); poll thread: interval {} ms, its wait for \
          the host lock {} ms, keyboard query {} ms, XInputGetState {} ms on a pad, {} on an empty slot on a thread of its own ({} calls); \
          rumble: {:.2} calls/frame, XInputSetState {} ms on the rumble thread, the call itself {} ms; pad changes by device: \
-         {}; the same active state reached by another pad later: {}; from a change: to the title's first read {} ms ({} frames \
+         {}; the same active state reached by another host slot later: {}; from a change: to the title's first read {} ms ({} frames \
          begun), to the next present {} ms ({} frames begun), the first read to the first present after it {} ms, \
          to the second {} ms",
         if devices.is_empty() { ": none" } else { "" },
@@ -533,246 +494,4 @@ pub(super) fn report() {
         s.pickup_to_first.ms(),
         s.pickup_to_second.ms(),
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use std::sync::Arc;
-
-    use tracing::span::{Attributes, Id, Record};
-
-    use super::*;
-
-    struct Lines(Arc<Mutex<Vec<String>>>, tracing::Level);
-
-    impl tracing::Subscriber for Lines {
-        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-            *metadata.level() <= self.1
-        }
-
-        fn new_span(&self, _: &Attributes<'_>) -> Id {
-            Id::from_u64(1)
-        }
-
-        fn record(&self, _: &Id, _: &Record<'_>) {}
-
-        fn record_follows_from(&self, _: &Id, _: &Id) {}
-
-        fn event(&self, event: &tracing::Event<'_>) {
-            struct Text(String);
-            impl tracing::field::Visit for Text {
-                fn record_debug(
-                    &mut self,
-                    field: &tracing::field::Field,
-                    value: &dyn std::fmt::Debug,
-                ) {
-                    if field.name() == "message" {
-                        self.0 = format!("{value:?}");
-                    }
-                }
-            }
-            let mut text = Text(String::new());
-            event.record(&mut text);
-            self.0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(text.0);
-        }
-
-        fn enter(&self, _: &Id) {}
-
-        fn exit(&self, _: &Id) {}
-    }
-
-    fn serial() -> MutexGuard<'static, ()> {
-        static SERIAL: Mutex<()> = Mutex::new(());
-        SERIAL.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    #[derive(Debug, PartialEq)]
-    struct Snapshot {
-        calls: [([u64; CALLS], u64, [u32; CALLS], [u32; CALLS], u64, u64); DEVICES + 1],
-        timestamps: u64,
-        age: u64,
-        behind: u64,
-        since_poll: u64,
-        threads: usize,
-        interval: u64,
-        poll_wait: u64,
-        keys: u64,
-        get_state: u64,
-        get_state_empty: u64,
-        set_state: u64,
-        rumble_wait: u64,
-        rumbles: u64,
-        followed: usize,
-        to_pickup: u64,
-        to_pickup_frames: u64,
-        to_present: u64,
-        to_present_frames: u64,
-        pickup_to_first: u64,
-        pickup_to_second: u64,
-        made: [u64; PAD_DEVICES],
-        dropped: [u64; PAD_DEVICES],
-        recent: [usize; PAD_DEVICES],
-        trails: [[u64; PAD_DEVICES]; PAD_DEVICES],
-        last_poll_start: u64,
-        last_frame: u64,
-        polled: u64,
-        host_packets: [u64; PADS],
-        host_packet_steps: [u64; PADS],
-    }
-
-    impl Snapshot {
-        fn capture() -> Self {
-            let s = stats();
-            Self {
-                calls: std::array::from_fn(|i| {
-                    let c = s.calls[i];
-                    (c.total, c.frame, c.in_frame, c.most, c.not_found, c.too_old)
-                }),
-                timestamps: s.timestamps,
-                age: s.age.count,
-                behind: s.behind.count,
-                since_poll: s.since_poll.count,
-                threads: s.threads.len(),
-                interval: s.interval.count,
-                poll_wait: s.poll_wait.count,
-                keys: s.keys.count,
-                get_state: s.get_state.count,
-                get_state_empty: s.get_state_empty.count,
-                set_state: s.set_state.count,
-                rumble_wait: s.rumble_wait.count,
-                rumbles: s.rumbles,
-                followed: s.followed.len(),
-                to_pickup: s.to_pickup.count,
-                to_pickup_frames: s.to_pickup_frames.count,
-                to_present: s.to_present.count,
-                to_present_frames: s.to_present_frames.count,
-                pickup_to_first: s.pickup_to_first.count,
-                pickup_to_second: s.pickup_to_second.count,
-                made: s.made,
-                dropped: s.dropped,
-                recent: std::array::from_fn(|i| s.recent[i].len()),
-                trails: std::array::from_fn(|i| std::array::from_fn(|j| s.trails[i][j].count)),
-                last_poll_start: s.last_poll_start,
-                last_frame: s.last_frame,
-                polled: POLLED.load(Ordering::Relaxed),
-                host_packets: std::array::from_fn(|i| {
-                    super::super::HOST_PACKETS[i].load(Ordering::Relaxed)
-                }),
-                host_packet_steps: std::array::from_fn(|i| {
-                    super::super::HOST_PACKET_STEPS[i].load(Ordering::Relaxed)
-                }),
-            }
-        }
-    }
-
-    #[test]
-    fn info_level_skips_stats_collection_and_report_without_panicking() {
-        let _serial = serial();
-        let before = Snapshot::capture();
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let active_pad = PadState { buttons: 1, ..Default::default() };
-        let idle_pad = PadState::default();
-
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::INFO), || {
-            assert!(!collecting());
-            let mut packets = super::super::Packets::default();
-            packets.read(0, 1, 0, &idle_pad);
-            packets.read(0, 4, 0, &idle_pad);
-            poll_begins();
-            poll_begins();
-            poll_host(Duration::from_millis(1), Duration::from_millis(2));
-            polled();
-            get_state(Duration::from_millis(3), true);
-            get_state(Duration::from_millis(4), false);
-            set_state(Duration::from_millis(5));
-            rumble(Duration::from_millis(6));
-            call(Call::Current, Some(0));
-            failed(Some(0), false);
-            failed(Some(0), true);
-            timestamp();
-            changed(0, 900, 100, &active_pad);
-            pad_reading(0, 900, 50, 900, true);
-            presented();
-            report();
-        });
-
-        assert!(lines.lock().unwrap_or_else(PoisonError::into_inner).is_empty());
-        assert_eq!(Snapshot::capture(), before);
-    }
-
-    #[test]
-    fn debug_level_collects_stats_and_emits_report_lines() {
-        let _serial = serial();
-        for c in &super::super::HOST_PACKETS {
-            c.store(0, Ordering::Relaxed);
-        }
-        for c in &super::super::HOST_PACKET_STEPS {
-            c.store(0, Ordering::Relaxed);
-        }
-        let lines = Arc::new(Mutex::new(Vec::new()));
-        let active_pad = PadState { buttons: 1, ..Default::default() };
-        let idle_pad = PadState::default();
-
-        tracing::subscriber::with_default(Lines(lines.clone(), tracing::Level::DEBUG), || {
-            assert!(collecting());
-            let mut packets = super::super::Packets::default();
-            packets.read(0, 10, 0, &idle_pad);
-            packets.read(0, 13, 0, &idle_pad);
-            poll_begins();
-            poll_begins();
-            poll_host(Duration::from_millis(1), Duration::from_millis(2));
-            polled();
-            get_state(Duration::from_millis(3), true);
-            get_state(Duration::from_millis(4), false);
-            set_state(Duration::from_millis(5));
-            rumble(Duration::from_millis(6));
-            call(Call::Current, Some(0));
-            failed(Some(0), false);
-            timestamp();
-            let change_at = now().saturating_sub(1_000);
-            changed(0, 1, change_at, &active_pad);
-            pad_reading(0, 1, change_at, 1, true);
-            presented();
-            presented();
-            report();
-        });
-
-        let lines = lines.lock().unwrap_or_else(PoisonError::into_inner);
-        assert_eq!(lines.len(), 2, "{lines:#?}");
-        assert!(
-            lines[0].starts_with("host pads since the last line: "),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            lines[0].contains("packet number changes per slot [2,"),
-            "{}",
-            lines[0]
-        );
-        assert!(
-            lines[0].contains("its rise per slot [3,"),
-            "{}",
-            lines[0]
-        );
-        assert!(lines[1].starts_with("input over "), "{}", lines[1]);
-        assert!(
-            lines[1].contains("device 0: current 1.00/frame (most 1), not found 1, reference too old 0"),
-            "{}",
-            lines[1]
-        );
-        assert!(lines[1].contains("GetCurrentTimestamp 1;"), "{}", lines[1]);
-        assert!(
-            lines[1].contains("pad changes by device: device 0 1 (0 not read by the title yet, 0 no longer followed);"),
-            "{}",
-            lines[1]
-        );
-        assert!(
-            lines[1].contains("from a change: to the title's first read "),
-            "{}",
-            lines[1]
-        );
-    }
 }

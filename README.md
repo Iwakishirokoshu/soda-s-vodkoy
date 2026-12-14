@@ -1,6 +1,8 @@
 # Soda × Vodka
 
-**[Скачать Windows FULL с выбором стиля DLSS 5](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.3-sv.3/Soda-Vodka-Windows-FULL.zip)** — распакуйте и запустите `START.cmd`.
+**[Обновить SV.2 или SV.3 до SV.4](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.3-sv.4/Soda-Vodka-Windows-UPDATE.zip)** — закройте игру и лаунчер, распакуйте содержимое ZIP рядом с `START.cmd` с заменой файлов.
+
+**[Скачать Windows FULL с управлением Vodka и стилями DLSS 5](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.3-sv.4/Soda-Vodka-Windows-FULL.zip)** — распакуйте и запустите `START.cmd`.
 
 **[Сборка и установка лаунчера с DLSS 5 на Windows](docs/soda-launcher-ru.md)** · [Исходники лаунчера](launcher) · [Скрипт сборки](tools/build-soda-launcher.ps1)
 
