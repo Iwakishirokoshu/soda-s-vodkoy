@@ -14,6 +14,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use larp_shader::{ResourceType, RootType, UsedResource};
 
 use crate::askwhy::{Ask, Who};
+use crate::submit_trace::record::{self, Origin as TableOrigin, Part as RecordPart};
 use crate::descriptor::View;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY;
@@ -2752,10 +2753,18 @@ impl Sent {
     /// in memory that lives until the list has run, the handle in the bound
     /// heap.
     unsafe fn set(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64) {
+        // SAFETY: the same open list, kind and root argument as the caller.
+        unsafe { self.set_from(list, compute, param, kind, value, TableOrigin::Other) }
+    }
+
+    /// Same safety contract as set. Source is diagnostic only, never part of the cache key.
+    #[inline]
+    unsafe fn set_from(&mut self, list: &HostList, compute: bool, param: u32, kind: Arg, value: u64, origin: TableOrigin) {
         use crate::tablefill::{N, add};
         let table = kind == Arg::Table;
         let had = self.at(compute, param);
         if (had.kind, had.value) == (kind as u8, value) {
+            if table { drop(record::table(compute, origin, false)); }
             add(if table { N::RootTablesSame } else { N::RootViewsSame }, 1);
             return;
         }
@@ -2771,8 +2780,14 @@ impl Sent {
                 (Arg::Cbv, true) => l.SetComputeRootConstantBufferView(param, value),
                 (Arg::Uav, false) => l.SetGraphicsRootUnorderedAccessView(param, value),
                 (Arg::Uav, true) => l.SetComputeRootUnorderedAccessView(param, value),
-                (Arg::Table, false) => l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
-                (Arg::Table, true) => l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value }),
+                (Arg::Table, false) => {
+                    let _cost = record::table(false, origin, true);
+                    l.SetGraphicsRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value });
+                }
+                (Arg::Table, true) => {
+                    let _cost = record::table(true, origin, true);
+                    l.SetComputeRootDescriptorTable(param, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: value });
+                }
                 (Arg::Constants, _) => unreachable!("constants use Sent::constants"),
             }
         }
@@ -4654,6 +4669,7 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        let _binding = record::span(RecordPart::Bind);
         if crate::rr::horizon::active() {
             crate::rr::horizon::bind(list,p,&self.targets,compute);
         }
@@ -4700,6 +4716,7 @@ impl State {
         }
         let root = p.root.as_raw() as usize;
         self.bind_root_if_changed(compute, root, || {
+            let _cost = record::span(RecordPart::Root);
             // SAFETY: an open list and a live root signature.
             unsafe {
                 if compute {
@@ -4715,6 +4732,7 @@ impl State {
         if self.host_pipeline != pso_raw {
             // SAFETY: an open list and a live pipeline.
             DriverCall::SetPipelineState.measure(p, || unsafe {
+                let _cost = record::pipeline(RecordPart::Pipeline, p);
                 l.SetPipelineState(&p.pso)
             });
             self.host_pipeline = pso_raw;
@@ -4756,6 +4774,7 @@ impl State {
             let mut made = std::mem::take(&mut self.scratch.made);
             made.clear();
             let list_view = if plan.lists {
+                let _cost = record::stage(RecordPart::Lists, &stage.shader.hash);
                 self.table_lists(list, t, plan, compute, &mut made)
             } else {
                 #[cfg(feature = "diagnostics")]
@@ -4796,6 +4815,7 @@ impl State {
             };
             let mut packed = 0;
             if !stage.table_srvs.is_empty() {
+                let _cost = record::stage(RecordPart::Promoted, &stage.shader.hash);
                 // table_lists succeeded above and kept the bound view heap.
                 // Resolve from *its* words (including per-stage substitutions),
                 // never from title descriptors which could have changed since.
@@ -4834,9 +4854,10 @@ impl State {
                         index
                     };
                     let handle = host.gpu_handle(slot);
+                    let origin = if srv.shape == 11 { TableOrigin::Raw } else { TableOrigin::Typed };
                     // SAFETY: a volatile one-SRV table in the current heap,
                     // with exactly the slot that the list makes live.
-                    unsafe { self.sent.set(list, compute, binding.param, Arg::Table, handle.ptr) };
+                    unsafe { self.sent.set_from(list, compute, binding.param, Arg::Table, handle.ptr, origin) };
                 }
             }
             if let Some((param, dwords)) = stage.user_data {
@@ -8124,6 +8145,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
     ) -> Option<u32> {
+        let _cost = record::span(RecordPart::View);
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
@@ -8912,6 +8934,7 @@ impl State {
         let execute = |signature: &ID3D12CommandSignature, max, stride, offset, count: Option<&ID3D12Resource>, count_offset| {
             let call = DriverCall::ExecuteIndirect { signature, args: bounded, offset, count, count_offset, kind, stride, max };
             call.measure(p, || unsafe {
+                let _cost = record::pipeline(RecordPart::Indirect, p);
                 list.list.ExecuteIndirect(signature, max, bounded, offset, count, count_offset);
             });
         };

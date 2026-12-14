@@ -6,6 +6,7 @@
 
 pub(crate) mod detail;
 pub(crate) mod uploads;
+pub(crate) mod record;
 
 use crate::queue::system_timestamp as now;
 use crate::host::sendprep::retro;
@@ -40,6 +41,7 @@ pub(crate) fn init() {
         })?;
         let _ = OUT.set(tx);
         uploads::init();
+        record::init(path.clone());
         crate::cardzones::road::init(path);
         Ok(())
     };
