@@ -126,27 +126,18 @@ pub const SLOT_DIRECT_BASE: u8 = 128;
 /// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
 pub const MAX_DIRECT_SLOTS: u8 = 16;
 
-/// One resolved descriptor per table. Raw offsets share one packed root word.
+/// One resolved descriptor per raw table. All offsets share one packed root word.
 pub const SLOT_RAW_BASE: u8 = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS;
 pub const MAX_RAW_SLOTS: u8 = 16;
 pub const USER_RAW_BIAS: u32 = 0x110;
-pub const SLOT_TYPED_BASE: u8 = SLOT_RAW_BASE + MAX_RAW_SLOTS;
-pub const MAX_TYPED_SLOTS: u8 = 48;
 const _: () = assert!(MAX_RAW_SLOTS * 2 == 32);
 
-/// A statically addressed SRV in the same resolved heap as the list path.
-/// Shape is the DXIL resource kind. Raw views use shape 11.
+/// A statically addressed raw SRV in the same resolved heap as the list path.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TableSrv {
     pub register: u8,
     pub slot: u8,
     pub entry: u32,
-    pub shape: u8,
-    pub uint: bool,
-}
-
-pub const fn is_table_srv_slot(slot: u8) -> bool {
-    slot >= SLOT_RAW_BASE && slot < SLOT_TYPED_BASE + MAX_TYPED_SLOTS
 }
 
 pub const fn is_raw_table_slot(slot: u8) -> bool {
@@ -696,10 +687,6 @@ impl Shader {
 
     /// The handle of the root SRV (a raw buffer) of root parameter `slot`.
     pub fn root_srv_handle(&mut self, slot: u8) -> V {
-        self.bound_srv(slot, (11, 0))
-    }
-
-    pub fn bound_srv(&mut self, slot: u8, props: (u32, u32)) -> V {
         if let Some(&(_, h)) = self.root_srvs.iter().find(|r| r.0 == slot) {
             return h;
         }
@@ -716,10 +703,8 @@ impl Shader {
             217,
             &[bind, r, f],
         );
-        let h = self.annotate(block, h, props.0, props.1);
-        if props.0 == 11 {
-            self.flags |= flags::RAW_BUFFERS;
-        }
+        let h = self.annotate(block, h, 11, 0);
+        self.flags |= flags::RAW_BUFFERS;
         self.root_srvs.push((slot, h));
         h
     }
@@ -1092,34 +1077,6 @@ impl Shader {
                         let p = self.m.ptr(ty);
                         let extra = vec![Some(i32c(&mut self, 0)), Some(i32c(&mut self, 4))];
                         (self.m.undef(p), 16, Some(self.m.md_node(extra)))
-                    } else if let Some(t) = self.table_srvs.iter().find(|t| t.register == slot && t.shape != 11) {
-                        let shape = t.shape;
-                        let comp_type: u8 = if t.uint { 5 } else { 9 };
-                        let elem = if t.uint { self.t.i32 } else { self.t.f32 };
-                        let vec4 = self.m.vector(4, elem);
-                        let cname = match (shape, comp_type) {
-                            (1, 5) => "class.Texture1D<vector<uint, 4> >",
-                            (1, _) => "class.Texture1D<vector<float, 4> >",
-                            (2, 5) => "class.Texture2D<vector<uint, 4> >",
-                            (2, _) => "class.Texture2D<vector<float, 4> >",
-                            (4, 5) => "class.Texture3D<vector<uint, 4> >",
-                            (4, _) => "class.Texture3D<vector<float, 4> >",
-                            (5, 5) => "class.TextureCube<vector<uint, 4> >",
-                            (5, _) => "class.TextureCube<vector<float, 4> >",
-                            (6, 5) => "class.Texture1DArray<vector<uint, 4> >",
-                            (6, _) => "class.Texture1DArray<vector<float, 4> >",
-                            (7, 5) => "class.Texture2DArray<vector<uint, 4> >",
-                            (7, _) => "class.Texture2DArray<vector<float, 4> >",
-                            (10, 5) => "class.Buffer<vector<uint, 4> >",
-                            _ => "class.Buffer<vector<float, 4> >",
-                        };
-                        let ty = self.m.named_struct(cname, vec![vec4]);
-                        let p = self.m.ptr(ty);
-                        let extra = vec![
-                            Some(i32c(&mut self, 0)),
-                            Some(i32c(&mut self, u32::from(comp_type))),
-                        ];
-                        (self.m.undef(p), u32::from(shape), Some(self.m.md_node(extra)))
                     } else {
                         (u, 11, None)
                     };
@@ -1136,7 +1093,7 @@ impl Shader {
                     ];
                     list.push(Some(self.m.md_node(ops)));
                     bindings.push(Binding {
-                        kind: if matches!(shape, 11 | 16) { 4 } else { 3 },
+                        kind: 4,
                         space: ROOT_CBV_SPACE,
                         register: u32::from(slot),
                         dxil_kind: shape,

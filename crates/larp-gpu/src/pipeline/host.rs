@@ -579,7 +579,7 @@ impl Plan {
             direct_by_slot,
             // Even a stage whose last table load disappeared needs the
             // normal lifetime, refresh and binding checks of the list.
-            lists: host.root_srvs.iter().any(|&s| s == SLOT_TABLES || larp_shader::emit::is_table_srv_slot(s)),
+            lists: host.root_srvs.iter().any(|&s| s == SLOT_TABLES || larp_shader::emit::is_raw_table_slot(s)),
             packed_shifts: !t.replaced,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -1435,7 +1435,7 @@ fn bindings_as(
                 // (`crate::draw`), and ours (the tables of strides and
                 // of raw view shifts, the directory of title memory by
                 // address and its fault notes, ray tracing's).
-                let resolved = kind == D3D12_ROOT_PARAMETER_TYPE_SRV && larp_shader::emit::is_table_srv_slot(slot);
+                let resolved = kind == D3D12_ROOT_PARAMETER_TYPE_SRV && larp_shader::emit::is_raw_table_slot(slot);
                 let tabled = if uav {
                     !(slot == larp_shader::emit::SLOT_FAULTS
                         || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
@@ -1942,17 +1942,21 @@ mod direct_tests {
     use larp_shader::{ResourceType, UsedResource};
 
     #[test]
-    fn typed_tables_need_no_user_words_and_share_the_full_graphics_budget() {
-        use larp_shader::emit::{DIRECT_BUDGET_GRAPHICS, DIRECT_BUDGET_PIXEL, SLOT_TYPED_BASE, TableSrv};
+    fn packed_raw_tables_share_the_full_graphics_budget() {
+        use larp_shader::emit::{DIRECT_BUDGET_GRAPHICS, DIRECT_BUDGET_PIXEL, MAX_RAW_SLOTS, SLOT_RAW_BASE, TableSrv, USER_RAW_BIAS, UserData};
         let make = |n: u32| {
             let mut s = larp_shader::emit::host::stub_ps();
-            for entry in 0..n {
-                let register = SLOT_TYPED_BASE + entry as u8;
+            s.user_data.push(UserData {
+                index: n - u32::from(MAX_RAW_SLOTS) - 1,
+                root: larp_shader::RootType::Other(USER_RAW_BIAS), slot: 0, dword: 0,
+            });
+            for entry in 0..u32::from(MAX_RAW_SLOTS) {
+                let register = SLOT_RAW_BASE + entry as u8;
                 let slot = (entry & 1) as u8;
                 s.root_srvs.push(register);
                 s.slot_views.push((slot, entry));
                 s.table_srvs.push(TableSrv {
-                    register, slot, entry, shape: if slot == 0 { 10 } else { 2 }, uint: slot == 0,
+                    register, slot, entry,
                 });
             }
             assert_eq!(s.root_dwords_bound(), n);
@@ -1964,12 +1968,14 @@ mod direct_tests {
             let pair = [(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)];
             let (params, ranges, stages) = bindings(&pair, hoist).expect("fits");
             assert_eq!(root_dwords(&params), 64);
-            assert_eq!(ranges.len(), 64);
+            assert_eq!(ranges.len(), 2 * usize::from(MAX_RAW_SLOTS));
             for st in stages {
-                assert!(st.user_data.is_none() && st.plan.lists && !st.lists);
+                assert!(st.user_data.is_some() && st.plan.lists && !st.lists);
                 assert!(st.table_srvs.is_sorted_by_key(|r| r.source.slot));
                 for b in &st.table_srvs {
-                    let range = &ranges[b.param as usize];
+                    let idx = params[..b.param as usize].iter()
+                        .filter(|p| p.ParameterType == D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE).count();
+                    let range = &ranges[idx];
                     assert_eq!(range.BaseShaderRegister, u32::from(b.source.register));
                     assert_eq!(range.NumDescriptors, 1);
                     assert_eq!(range.RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
@@ -1984,7 +1990,7 @@ mod direct_tests {
         let mut host = larp_shader::emit::host::stub_ps();
         host.root_srvs = vec![SLOT_RAW_BASE];
         host.table_srvs.push(larp_shader::emit::TableSrv {
-            register: SLOT_RAW_BASE, slot: 2, entry: 5, shape: 11, uint: false,
+            register: SLOT_RAW_BASE, slot: 2, entry: 5,
         });
         host.user_data = vec![UserData {
             index: 0, root: larp_shader::RootType::Other(USER_RAW_BIAS), slot: 0, dword: 0,
@@ -2161,7 +2167,7 @@ mod direct_tests {
         raw.user_data[0].root = larp_shader::RootType::Other(larp_shader::emit::USER_RAW_BIAS);
         raw.root_srvs = vec![larp_shader::emit::SLOT_RAW_BASE];
         raw.table_srvs.push(larp_shader::emit::TableSrv {
-            register: larp_shader::emit::SLOT_RAW_BASE, slot: 0, entry: 0, shape: 11, uint: false,
+            register: larp_shader::emit::SLOT_RAW_BASE, slot: 0, entry: 0,
         });
         let ps = shader("pixel", raw, user_data(4));
         let vs = shader("vertex", user_data(60), larp_shader::emit::host::stub_ps());

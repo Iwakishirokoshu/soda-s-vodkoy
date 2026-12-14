@@ -256,7 +256,7 @@ pub(crate) fn span(kind: Part) -> Span<'static> {
 pub(crate) enum Origin {
     Other,
     Raw,
-    Typed,
+    // Keep the third (typed) column in the file format for comparison with 14b.
 }
 
 /// Count every lookup. Only one in eight lists times each actual driver

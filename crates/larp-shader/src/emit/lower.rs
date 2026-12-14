@@ -133,7 +133,7 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
     // Keep the list-only ABI for replacements and for PSO budget fallback.
-    let mut table_limit = if LISTS.get() { 0 } else { direct_budget(parts.native.stage) as usize };
+    let mut table_limit = if LISTS.get() { 0 } else { usize::from(super::MAX_RAW_SLOTS) };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
@@ -706,8 +706,8 @@ struct Lower<'a> {
     params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
-    /// Selected DXIL shape at each fixed (table slot, entry).
-    selected: BTreeMap<(u8, u32), u8>,
+    /// Fixed (table slot, entry) pairs selected for raw SRV tables.
+    selected: HashSet<(u8, u32)>,
     /// (table slot, entry) to (handle, byte bias), both defined at entry.
     raw_tables: Vec<((u8, u32), (V, V))>,
     /// Table places the code moves halves through
@@ -3639,7 +3639,7 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
-            selected: BTreeMap::new(),
+            selected: HashSet::new(),
             raw_tables: Vec::new(),
             half_views: Default::default(),
             half_accesses: 0,
@@ -10048,9 +10048,6 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
-                if !sampler && let Some(h) = self.typed_table(src, props) {
-                    return Ok(h);
-                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);

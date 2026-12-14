@@ -4845,19 +4845,16 @@ impl State {
                     // A heap marker here cannot be represented by two bits.
                     let index = word & larp_shader::emit::TABLE_SLOT_MASK;
                     let slot = if index == null || index >= cap || word & larp_shader::emit::BYTES_IN_HEAP != 0 {
-                        host.srv_null(srv.shape, srv.uint)
+                        host.raw_null()
                     } else {
-                        if srv.shape == 11 {
-                            let (_, bias) = raw_table_view(word, shifts);
-                            packed |= pack_bias(srv.register, bias);
-                        }
+                        let (_, bias) = raw_table_view(word, shifts);
+                        packed |= pack_bias(srv.register, bias);
                         index
                     };
                     let handle = host.gpu_handle(slot);
-                    let origin = if srv.shape == 11 { TableOrigin::Raw } else { TableOrigin::Typed };
                     // SAFETY: a volatile one-SRV table in the current heap,
                     // with exactly the slot that the list makes live.
-                    unsafe { self.sent.set_from(list, compute, binding.param, Arg::Table, handle.ptr, origin) };
+                    unsafe { self.sent.set_from(list, compute, binding.param, Arg::Table, handle.ptr, TableOrigin::Raw) };
                 }
             }
             if let Some((param, dwords)) = stage.user_data {

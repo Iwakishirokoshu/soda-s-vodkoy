@@ -369,7 +369,8 @@ fn encode(s: &HostShader) -> Vec<u8> {
     }
     word(&mut out, s.table_srvs.len() as u32);
     for t in &s.table_srvs {
-        out.extend_from_slice(&[t.register, t.slot, t.shape, u8::from(t.uint)]);
+        // Preserve the VSH2 layout. Only raw SRVs (kind 11) can be promoted.
+        out.extend_from_slice(&[t.register, t.slot, 11, 0]);
         word(&mut out, t.entry);
     }
     out
@@ -468,26 +469,25 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
-    use larp_shader::emit::{TableSrv, is_raw_table_slot, is_table_srv_slot};
+    use larp_shader::emit::{TableSrv, MAX_RAW_SLOTS, is_raw_table_slot};
     let n = r.word()? as usize;
-    if n > 64 || n != root_srvs.iter().filter(|&&s| is_table_srv_slot(s)).count() {
+    if n > usize::from(MAX_RAW_SLOTS) || n != root_srvs.iter().filter(|&&s| is_raw_table_slot(s)).count() {
         return None;
     }
     let mut table_srvs = Vec::<TableSrv>::with_capacity(n);
     for _ in 0..n {
         let [register, slot, shape, uint] = <[u8; 4]>::try_from(r.take(4)?).ok()?;
         let entry = r.word()?;
-        if !is_table_srv_slot(register) || !root_srvs.contains(&register)
+        if !is_raw_table_slot(register) || !root_srvs.contains(&register)
             || table_srvs.iter().any(|t| t.register == register)
-            || !matches!(shape, 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11)
-            || is_raw_table_slot(register) != (shape == 11) || uint > 1 || (shape == 11 && uint != 0)
+            || shape != 11 || uint != 0
             || !slot_views.iter().any(|&(s, e)| s == slot && (e == entry || e == larp_shader::emit::EVERY_ENTRY))
         {
             return None;
         }
-        table_srvs.push(TableSrv { register, slot, entry, shape, uint: uint != 0 });
+        table_srvs.push(TableSrv { register, slot, entry });
     }
-    if table_srvs.iter().any(|t| t.shape == 11)
+    if !table_srvs.is_empty()
         && user_data.iter().filter(|u| u.root == RootType::Other(larp_shader::emit::USER_RAW_BIAS)).count() != 1
     {
         return None;
@@ -539,20 +539,23 @@ fn direct_constants_read_back_as_written() {
 fn raw_table_bindings_round_trip_with_their_bias_sources() {
     use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_BIAS};
     let mut shader = larp_shader::emit::host::stub_ps();
-    use larp_shader::emit::{TableSrv, SLOT_TYPED_BASE};
-    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1, SLOT_TYPED_BASE];
+    use larp_shader::emit::TableSrv;
+    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1];
     shader.user_data = vec![UserData { index: 4, root: RootType::Other(USER_RAW_BIAS), slot: 0, dword: 0 }];
-    shader.slot_views = vec![(2, 5), (1, 7), (0, 3)];
+    shader.slot_views = vec![(2, 5), (1, 7)];
     shader.table_srvs = vec![
-        TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5, shape: 11, uint: false },
-        TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7, shape: 11, uint: false },
-        TableSrv { register: SLOT_TYPED_BASE, slot: 0, entry: 3, shape: 2, uint: true },
+        TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5 },
+        TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7 },
     ];
-    let bytes = encode(&shader);
-    assert_eq!(decode(&bytes), Some(shader.clone()));
-    assert!(decode(&bytes[..bytes.len() - 1]).is_none());
-    shader.table_srvs[2].shape = 11;
-    assert!(decode(&encode(&shader)).is_none());
+    let mut bytes = encode(&shader);
+    assert_eq!(decode(&bytes), Some(shader));
+    let n = bytes.len();
+    assert!(decode(&bytes[..n - 1]).is_none());
+    bytes[n - 6] = 10; // Typed Buffer from the previous experiment.
+    assert!(decode(&bytes).is_none());
+    bytes[n - 6] = 11;
+    bytes[n - 8] = SLOT_RAW_BASE + larp_shader::emit::MAX_RAW_SLOTS;
+    assert!(decode(&bytes).is_none());
 }
 
 #[cfg(test)]

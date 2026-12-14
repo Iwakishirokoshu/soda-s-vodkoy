@@ -134,7 +134,7 @@ pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     DirectPlan, DirectSource, direct_plan, SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
     SLOT_RAW_BASE, MAX_RAW_SLOTS, USER_RAW_BIAS, is_raw_table_slot,
-    SLOT_TYPED_BASE, MAX_TYPED_SLOTS, TableSrv, is_table_srv_slot,
+    TableSrv,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -407,14 +407,14 @@ pub const DIRECT_BUDGET_PIXEL: u32 = 36;
 pub const DIRECT_BUDGET_COMPUTE: u32 = 60;
 const _: () = assert!(DIRECT_BUDGET_GRAPHICS + DIRECT_BUDGET_PIXEL <= ROOT_DWORDS && DIRECT_BUDGET_COMPUTE <= ROOT_DWORDS);
 
-/// Fixed SRVs and the lists each use a one-DWORD table.
+/// Fixed raw SRVs and the lists each use a one-DWORD table.
 /// The root signature dwords `larp-gpu`'s host pipeline spends at most on bindings of
 /// these: the user data (a multiple of 4), two a root view, one the lists' table
 /// ([`SLOT_TABLES`]), two a root UAV (some are one-view tables, one). One rule for the
 /// translator's budget and the tests, which `larp-gpu` checks its layout against.
 pub fn root_dwords_bound(user_data: &[UserData], root_srvs: &[u8], root_cbvs: usize, root_uavs: usize) -> u32 {
     let user = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
-    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES || is_table_srv_slot(s) { 1 } else { 2 }).sum();
+    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES || is_raw_table_slot(s) { 1 } else { 2 }).sum();
     user + srvs + 2 * (root_cbvs + root_uavs) as u32
 }
 

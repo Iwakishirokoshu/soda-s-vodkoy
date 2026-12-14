@@ -2722,7 +2722,7 @@ mod gpu {
                 if u.root == RootType::Other(super::super::USER_RAW_BIAS) {
                     assert!(shader.slot_views.contains(&(1, 1)));
                     let t = &shader.table_srvs[0];
-                    assert_eq!((t.slot, t.entry, t.shape), (1, 1, 11));
+                    assert_eq!((t.slot, t.entry, t.register), (1, 1, super::super::SLOT_RAW_BASE));
                     let word = table_words[1];
                     ud[u.index as usize] = if word >> 31 != 0 { 0 } else { (word >> 29) & 3 };
                 }

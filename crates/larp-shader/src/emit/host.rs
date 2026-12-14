@@ -173,7 +173,7 @@ impl Host {
         // Keep the ranges alive at stable addresses until serialization.
         let mut ranges = Vec::with_capacity(views.len());
         for (slot, kind) in views {
-            if kind == 1 && super::is_table_srv_slot(slot) {
+            if kind == 1 && super::is_raw_table_slot(slot) {
                 ranges.push(D3D12_DESCRIPTOR_RANGE1 {
                     RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
                     NumDescriptors: 1,
