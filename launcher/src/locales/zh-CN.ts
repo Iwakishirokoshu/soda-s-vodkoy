@@ -1,5 +1,8 @@
 // Simplified Chinese launcher translations — originally contributed by @megumiss (PR #137).
 export default {
+  "DLSS 5 style": "DLSS 5 风格",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

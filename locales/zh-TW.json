@@ -336,6 +336,8 @@
         "setting.pom_quality.label": "視差遮蔽品質",
         "setting.neural_rendering.about": "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
         "setting.neural_rendering.label": "Neural Rendering (DLSS 5)",
+        "setting.neural_rendering_style.about": "Choose Default, Natural or Cinematic. Switching style resets neural rendering history.",
+        "setting.neural_rendering_style.label": "DLSS 5 style",
         "setting.neural_rendering_scale.about": "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         "setting.neural_rendering_scale.label": "Neural Rendering resolution",
         "setting.neural_rendering_intensity.about": "處理後畫面的比例。設為 0% 時模型仍會執行。關閉 DLSS 5 可降低負載。",

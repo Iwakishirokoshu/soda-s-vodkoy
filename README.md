@@ -1,5 +1,7 @@
 # Soda × Vodka
 
+**[Скачать Windows FULL с выбором стиля DLSS 5](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.3-sv.3/Soda-Vodka-Windows-FULL.zip)** — распакуйте и запустите `START.cmd`.
+
 **[Сборка и установка лаунчера с DLSS 5 на Windows](docs/soda-launcher-ru.md)** · [Исходники лаунчера](launcher) · [Скрипт сборки](tools/build-soda-launcher.ps1)
 
 This fork adds a Windows launcher and experimental neural rendering to Soda. Build with `./tools/build-soda-launcher.ps1` in PowerShell. Extract `target/soda-launcher-release.zip` into the `Larp` directory of a matching Windows FULL installation and run `bin/Soda-Launcher.exe`. The original Soda releases linked below provide the base installation only.

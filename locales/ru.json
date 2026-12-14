@@ -331,6 +331,8 @@
     "setting.pom_quality.label": "Качество POM-рельефа",
     "setting.neural_rendering.about": "Экспериментальная обработка на RTX в Windows. Включите апскейлер и установите компоненты в лаунчере.",
     "setting.neural_rendering.label": "Нейрорендеринг (DLSS 5)",
+    "setting.neural_rendering_style.about": "По умолчанию, Natural или Cinematic. При смене стиля история обработки кадров сбрасывается.",
+    "setting.neural_rendering_style.label": "Стиль DLSS 5",
     "setting.neural_rendering_scale.about": "Меньший масштаб снижает нагрузку на GPU и детализацию. Разрешение экрана сохраняется.",
     "setting.neural_rendering_scale.label": "Разрешение DLSS 5",
     "setting.neural_rendering_intensity.about": "Доля обработанного изображения. При 0% модель продолжает работать. Для снижения нагрузки отключите DLSS 5.",

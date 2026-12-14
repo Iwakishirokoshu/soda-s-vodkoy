@@ -1,6 +1,9 @@
 // Traduction française du lanceur SODA.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "DLSS 5 style": "Style DLSS 5",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

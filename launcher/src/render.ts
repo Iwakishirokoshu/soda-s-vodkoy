@@ -214,7 +214,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   const fgOff = fg === 'default' || fg === 'off'
   const gen = settingValue('frame_generator')
 
-  if (key === 'neural_rendering' || key === 'neural_rendering_scale' || key === 'neural_rendering_intensity') {
+  if (key === 'neural_rendering' || key === 'neural_rendering_style' || key === 'neural_rendering_scale' || key === 'neural_rendering_intensity') {
     // A stale preference must always be switchable off. The runtime checks
     // the selected adapter, model signature and driver before collecting guides.
     const enabled = settingValue('neural_rendering') === 'on'

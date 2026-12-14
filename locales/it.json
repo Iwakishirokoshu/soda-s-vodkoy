@@ -424,6 +424,8 @@
         "setting.upscaler.about": "Cosa fa l'upscaling dell'immagine: NVIDIA DLSS, AMD FSR (FSR 4 sulle schede AMD che lo hanno, altrimenti FSR 3.1) o DittoSR (la sua cartella dittosr accanto a larp.exe, oppure LARP_DITTOSR_PATH), al posto di quello del gioco, che renderizza a due terzi della dimensione di uscita (disattivato).",
         "setting.neural_rendering.about": "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
         "setting.neural_rendering.label": "Neural Rendering (DLSS 5)",
+        "setting.neural_rendering_style.about": "Choose Default, Natural or Cinematic. Switching style resets neural rendering history.",
+        "setting.neural_rendering_style.label": "DLSS 5 style",
         "setting.neural_rendering_scale.about": "Sets the model resolution. Lower settings reduce GPU work and fine detail. The display resolution stays the same.",
         "setting.neural_rendering_scale.label": "Neural Rendering resolution",
         "setting.neural_rendering_intensity.about": "Percentuale di immagine elaborata. A 0% il modello resta attivo. Disattiva DLSS 5 per ridurre il carico.",

@@ -1,6 +1,9 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "DLSS 5 style": "DLSS 5 風格",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

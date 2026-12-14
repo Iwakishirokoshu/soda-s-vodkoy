@@ -44,6 +44,7 @@ pub enum Target {
     /// DLSS Ray Reconstruction (`larp_gpu::rr`): 0 off, 1 on.
     RayReconstruction,
     NeuralRendering,
+    NeuralRenderingStyle,
     NeuralRenderingScale,
     NeuralRenderingIntensity,
     /// Live exposure brightness offset in EV (`larp_gpu::planes`): -2.0 to +2.0.
@@ -85,6 +86,7 @@ impl Target {
             Target::Sharpening => Some("off"),
             Target::Sharpener => Some("nis"),
             Target::NeuralRendering => Some("off"),
+            Target::NeuralRenderingStyle => Some("standard"),
             Target::NeuralRenderingScale | Target::NeuralRenderingIntensity => Some("100%"),
             Target::RayReconstruction => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -112,7 +114,7 @@ impl Target {
             | Target::Sharpener
             | Target::HudPlacement
             | Target::HudScale
-            | Target::NeuralRendering | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
+            | Target::NeuralRendering | Target::NeuralRenderingStyle | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity
             | Target::RayReconstruction
             | Target::Exposure
             | Target::FrameGeneration
@@ -435,6 +437,16 @@ pub const SETTINGS: &[Setting] = &[
         about: "Off by default. Native Windows + upscaler. Get Runtimes in System. RTX 50 uses NVIDIA-signed NGX. RTX 20/30/40 uses hash-pinned openNR.",
         target: Target::NeuralRendering,
         choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: None,
+    },
+    Setting {
+        key: "neural_rendering_style",
+        page: Page::Picture,
+        label: "DLSS 5 style",
+        about: "Choose Default, Natural or Cinematic. Switching style resets neural rendering history.",
+        target: Target::NeuralRenderingStyle,
+        choices: &[c("natural", 1.0), c("cinematic", 2.0)],
         when: When::Now,
         env: None,
     },

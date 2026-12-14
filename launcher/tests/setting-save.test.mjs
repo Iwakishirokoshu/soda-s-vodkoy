@@ -247,6 +247,10 @@ test('Neural Rendering is opt-in on native GeForce RTX 20–50 with an upscaler 
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering'), false)
     assert.equal(dim(rtx, { upscaler, neural_rendering: 'on' })('neural_rendering_scale'), true)
   }
+  assert.deepEqual(segmentedTitleControls.neural_rendering_style.map(o => o.value), ['default', 'natural', 'cinematic'])
+  assert.equal(dim(rtx)('neural_rendering_style'), true)
+  assert.equal(dim(rtx, { neural_rendering: 'on' })('neural_rendering_style'), false)
+  assert.equal(dim(amd, { neural_rendering: 'on' })('neural_rendering_style'), true)
   assert.equal(titleSwitchOff.neural_rendering, 'off')
   assert.deepEqual(segmentedTitleControls.neural_rendering_scale.map(o => o.value), ['default', '75%', '50%'])
 })

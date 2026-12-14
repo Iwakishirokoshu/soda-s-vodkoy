@@ -1,5 +1,9 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "DLSS 5 style": "Стиль DLSS 5",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
+  "Choose Default, Natural or Cinematic. Switching style resets neural rendering history.": "При смене стиля история обработки кадров сбрасывается. Интенсивность и разрешение сохраняются.",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

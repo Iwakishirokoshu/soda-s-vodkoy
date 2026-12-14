@@ -1,4 +1,7 @@
 export default {
+  "DLSS 5 style": "Estilo do DLSS 5",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

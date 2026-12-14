@@ -1,6 +1,9 @@
 // Full Korean (ko) launcher translations for SODA.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "DLSS 5 style": "DLSS 5 스타일",
+  "Natural": "Natural",
+  "Cinematic": "Cinematic",
   "En": "English",
   "De": "Deutsch",
   "Fr": "Français",

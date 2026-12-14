@@ -197,6 +197,18 @@ fn work_size(size: [u32; 2], scale: f32) -> [u32; 2] {
     [side(size[0]), side(size[1])]
 }
 
+// DLSSNR.Style selects the colour treatment, independently of the weight preset.
+static STYLE: AtomicU32 = AtomicU32::new(0);
+
+pub fn ask_style(value: Option<f64>) {
+    let style = match value {
+        Some(1.0) => 1,
+        Some(2.0) => 2,
+        _ => 0,
+    };
+    STYLE.store(style, Relaxed);
+}
+
 /// Model defaults shared by creation and evaluation.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct Tuning {
@@ -210,6 +222,10 @@ struct Tuning {
 }
 
 impl Tuning {
+    fn requested() -> Self {
+        Self { style: STYLE.load(Relaxed), ..Self::DEFAULT }
+    }
+
     const DEFAULT: Tuning = Tuning {
         preset: 0,
         style: 0,
@@ -424,8 +440,8 @@ struct Feature {
     /// Our fence's value behind the list that made it: evaluated only on
     /// lists that run after that one has finished.
     made_at: u64,
-    /// Nothing was evaluated with it yet: the model's history starts anew.
-    fresh: bool,
+    /// Only successful frames establish temporal history for a style.
+    last_style: Option<u32>,
 }
 
 /// Our three textures: the proxy the model is shown and what it gives,
@@ -1180,7 +1196,7 @@ fn evaluate(
             Err(why) => return give_up(why),
         }
     }
-    let tuning = Tuning::DEFAULT;
+    let tuning = Tuning::requested();
     let work = work_size(size, applied);
     let made = Made {
         size,
@@ -1238,7 +1254,7 @@ fn evaluate(
         let feature = Feature {
             inner: Arc::new(inner),
             made_at: s.sent,
-            fresh: true,
+            last_style: None,
         };
         if !ran || !succeeded(result) || !feature.inner.created() {
             s.retire(Box::new(feature));
@@ -1292,7 +1308,7 @@ fn evaluate(
         textures: &textures,
         inputs: &inputs,
         size: work,
-        reset: inputs.reset || feature.fresh || s.gap,
+        reset: inputs.reset || feature.last_style != Some(tuning.style) || s.gap,
     };
     let constants = Constants {
         mode: 0,
@@ -1402,7 +1418,10 @@ fn evaluate(
             s.failures = 0;
             s.gap = false;
             if let Some(feature) = s.feature.as_mut() {
-                feature.fresh = false;
+                if feature.last_style != Some(tuning.style) {
+                    tracing::info!(style = tuning.style, "DLSS neural rendering: style submitted");
+                    feature.last_style = Some(tuning.style);
+                }
             }
             static SAID: AtomicBool = AtomicBool::new(false);
             if !SAID.swap(true, Relaxed) {
@@ -1618,6 +1637,14 @@ mod tests {
         assert_eq!(scale_name(1.0), "100% resolution");
         assert_eq!(scale_name(0.75), "75% resolution");
         assert_eq!(scale_name(0.5), "50% resolution");
+    }
+
+    #[test]
+    fn style_changes_only_the_colour_treatment() {
+        for (value, style) in [(Some(1.0), 1), (Some(2.0), 2), (Some(3.0), 0), (Some(f64::NAN), 0), (None, 0)] {
+            ask_style(value);
+            assert_eq!(Tuning::requested(), Tuning { style, ..Tuning::DEFAULT });
+        }
     }
 
     #[test]

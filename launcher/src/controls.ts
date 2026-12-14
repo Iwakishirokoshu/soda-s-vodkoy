@@ -494,6 +494,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_mode',
   'ray_reconstruction',
   'neural_rendering',
+  'neural_rendering_style',
   'neural_rendering_scale',
   'neural_rendering_intensity',
   'upscaler_sharpening',
@@ -609,6 +610,11 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
     { value: 'dlss', label: 'DLSS' },
     { value: 'fsr', label: 'FSR' },
     { value: 'dittosr', label: 'DittoSR' },
+  ],
+  neural_rendering_style: [
+    { value: 'default', label: 'Default' },
+    { value: 'natural', label: 'Natural' },
+    { value: 'cinematic', label: 'Cinematic' },
   ],
   neural_rendering_scale: [
     { value: 'default', label: '100%', matches: ['default', '100%'] },

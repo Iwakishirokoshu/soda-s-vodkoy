@@ -353,11 +353,18 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let edits = Values::from([
             ("neural_rendering".into(), "on".into()),
+            ("neural_rendering_style".into(), "natural".into()),
             ("neural_rendering_scale".into(), "75%".into()),
             ("neural_rendering_intensity".into(), "40%".into()),
         ]);
         save(dir.path(), &edits).unwrap();
         assert_eq!(load(dir.path()).unwrap(), edits);
+        let change = |style: &str| Values::from([("neural_rendering_style".into(), style.into())]);
+        assert!(save(dir.path(), &change("unknown")).is_err());
+        assert_eq!(save(dir.path(), &change("cinematic")).unwrap()["neural_rendering_style"], "cinematic");
+        let reset = save(dir.path(), &change("default")).unwrap();
+        assert!(!reset.contains_key("neural_rendering_style"));
+        assert_eq!(reset["neural_rendering_intensity"], "40%");
         assert!(save(dir.path(), &Values::from([("neural_rendering_intensity".into(), "110%".into())])).is_err());
     }
 
