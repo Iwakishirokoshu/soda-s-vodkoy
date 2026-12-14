@@ -10215,6 +10215,21 @@ mod tests {
     }
 
     #[test]
+    fn bounded_raw_bias_preserves_aligned_offsets_at_the_heap_limit() {
+        use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_REACH};
+        use std::sync::atomic::AtomicU8;
+        let end = CONSTANTS_REACH as u32;
+        let shifts = [0, 4, 8, 12].map(AtomicU8::new);
+        let marker = |bytes: u32| BYTES_IN_HEAP | (bytes >> 4);
+        for word in [0, 1, 2, 3, marker(0), marker(16), marker(end - 16), marker(end)] {
+            let (_, bias) = raw_table_view(word, Some(&shifts));
+            assert_eq!(bias, bias.min(end));
+            assert_eq!(bias, bias & 0x7fff_fffc);
+            assert!(bias.checked_add(0xffc0).is_some_and(|last| last <= 0x7fff_ffc0));
+        }
+    }
+
+    #[test]
     fn raw_table_binding_matches_the_actual_list_decoder() {
         use std::sync::atomic::AtomicU8;
         let shifts = [0, 4, 8, 12].map(AtomicU8::new);

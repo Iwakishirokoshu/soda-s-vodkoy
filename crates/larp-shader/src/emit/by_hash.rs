@@ -184,6 +184,16 @@ pub(super) fn current_hash() -> u64 {
     HASH.get()
 }
 
+/// BatchCullMeshlets, Prev and ParaboloidShadows. These already carry
+/// full byte offsets. The tighter base bound removes repeated address
+/// clamps in their unrolled loads on both wave sizes.
+pub(super) fn bound_meshlet_bias() -> bool {
+    matches!(
+        current_hash(),
+        0x3b47_1c12_2be7_9b3e | 0xfc5e_66f8_f873_d3bb | 0x764c_a63d_aec9_c616
+    )
+}
+
 /// Five vehicle mesh programs checked on 32-lane hosts. Use the complete
 /// container key, since other uses of the same code can have different layouts.
 pub(super) fn vehicle_mesh() -> bool {

@@ -147,8 +147,16 @@ impl Lower<'_> {
             // their own slot requirements (including dynamically indexed ones).
             let offset = self.host_word(RootType::Other(super::super::USER_RAW_FULL), k as u8, 0);
             const _: () = assert!(super::super::CONSTANTS_REACH < 1 << 31);
-            let mask = self.s.m.i32(0x7fff_fffc);
-            self.s.m.bin(self.s.entry, Bin::And, offset, mask)
+            if super::super::by_hash::bound_meshlet_bias() {
+                // raw_table_view supplies 0/4/8/12 or a 16-byte aligned
+                // offset into HostHeap::heap_view, capped at CONSTANTS_REACH.
+                // Expose that bound to max_u32_bound before adding load offsets.
+                let end = self.s.m.i32(super::super::CONSTANTS_REACH as u32);
+                self.s.op(self.s.entry, "binary.i32", Attr::ReadNone, self.s.t.i32, 40, &[offset, end])
+            } else {
+                let mask = self.s.m.i32(0x7fff_fffc);
+                self.s.m.bin(self.s.entry, Bin::And, offset, mask)
+            }
         } else {
             // A real descriptor absorbs the aligned part of the offset.
             self.note_slot(src);
