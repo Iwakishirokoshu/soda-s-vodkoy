@@ -390,6 +390,7 @@ pub(crate) struct Stage {
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
     pub(crate) table_srvs: Vec<BoundSrv>,
+    pub(crate) full_raw_bias: bool,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -1394,6 +1395,9 @@ fn bindings_as(
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
             table_srvs: Vec::new(),
+            full_raw_bias: t.user_data.iter().any(|u| {
+                u.root == larp_shader::RootType::Other(larp_shader::emit::USER_RAW_FULL)
+            }),
             root_uavs: Vec::new(),
             walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -2007,8 +2011,32 @@ mod direct_tests {
             assert_eq!(ranges[0].NumDescriptors, 1);
             let st = &stages[0];
             assert!(st.plan.lists && st.root_srvs.is_empty());
+            assert!(!st.full_raw_bias);
             let raw = &st.table_srvs[0];
             assert_eq!((raw.source.slot, raw.source.entry, raw.param), (2, 5, 1));
+        }
+    }
+
+    #[test]
+    fn full_raw_offsets_keep_registers_when_tables_sort_by_slot() {
+        use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_FULL, TableSrv, UserData};
+        let mut host = larp_shader::emit::host::stub_ps();
+        host.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1];
+        host.table_srvs = vec![
+            TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5 },
+            TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7 },
+        ];
+        host.user_data = (0..2).map(|k| UserData {
+            index: 2 + u32::from(k), root: larp_shader::RootType::Other(USER_RAW_FULL), slot: k, dword: 0,
+        }).collect();
+        let shader = stage_of(host);
+        for hoist in [false, true] {
+            let (params, _, stages) = bindings(&[(&shader, D3D12_SHADER_VISIBILITY_PIXEL, false)], hoist).unwrap();
+            let st = &stages[0];
+            assert_eq!(root_dwords(&params), 6);
+            assert!(st.full_raw_bias && st.plan.lists);
+            assert_eq!(st.table_srvs[0].source.register, SLOT_RAW_BASE + 1);
+            assert_eq!(st.table_srvs[1].source.register, SLOT_RAW_BASE);
         }
     }
 

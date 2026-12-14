@@ -130,9 +130,6 @@ impl Lower<'_> {
         if k >= usize::from(MAX_RAW_SLOTS) {
             return None;
         }
-        // Request a real view even for bytes embedded in the heap. Its aligned
-        // base absorbs the full offset, only the low two DWORD bits remain.
-        self.note_slot(src);
         let register = SLOT_RAW_BASE + k as u8;
         self.s.table_srvs.push(TableSrv {
             register,
@@ -140,13 +137,29 @@ impl Lower<'_> {
             entry,
         });
         let h = self.s.root_srv_handle(register);
-        let packed = self.host_word(RootType::Other(super::super::USER_RAW_BIAS), 0, 0);
-        let shift = self.s.m.i32(2 * k as u32);
-        let value = self.s.m.bin(self.s.entry, Bin::LShr, packed, shift);
-        let mask = self.s.m.i32(3);
-        let low = self.s.m.bin(self.s.entry, Bin::And, value, mask);
-        let two = self.s.m.i32(2);
-        let bias = self.s.m.bin(self.s.entry, Bin::Shl, low, two);
+        // A singleton takes exactly one word either way. For multiple
+        // views lower_program checks the final packed layout first.
+        let full = self.direct.full_bias || self.selected.len() == 1;
+        #[cfg(test)]
+        let full = full && !FORCE_PACKED.get();
+        let bias = if full {
+            // Accept the heap marker. Other uses of this entry still record
+            // their own slot requirements (including dynamically indexed ones).
+            let offset = self.host_word(RootType::Other(super::super::USER_RAW_FULL), k as u8, 0);
+            const _: () = assert!(super::super::CONSTANTS_REACH < 1 << 31);
+            let mask = self.s.m.i32(0x7fff_fffc);
+            self.s.m.bin(self.s.entry, Bin::And, offset, mask)
+        } else {
+            // A real descriptor absorbs the aligned part of the offset.
+            self.note_slot(src);
+            let packed = self.host_word(RootType::Other(super::super::USER_RAW_BIAS), 0, 0);
+            let shift = self.s.m.i32(2 * k as u32);
+            let value = self.s.m.bin(self.s.entry, Bin::LShr, packed, shift);
+            let mask = self.s.m.i32(3);
+            let low = self.s.m.bin(self.s.entry, Bin::And, value, mask);
+            let two = self.s.m.i32(2);
+            self.s.m.bin(self.s.entry, Bin::Shl, low, two)
+        };
         self.raw_tables.push((key, (h, bias)));
         Some((h, bias))
     }

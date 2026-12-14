@@ -2661,7 +2661,7 @@ mod gpu {
             // Same materialisation as stage_lists_inner for a slot_view:
             // a real descriptor based at the offset, not a truncated bias.
             let mut heap_srv = raw_srv;
-            if !shader.table_srvs.is_empty() && table_words[1] & super::super::BYTES_IN_HEAP != 0 {
+            if shader.slot_views.contains(&(1, 1)) && table_words[1] & super::super::BYTES_IN_HEAP != 0 {
                 let base = (table_words[1] << 4) / 4;
                 heap_srv.Anonymous.Buffer.FirstElement = u64::from(base);
                 heap_srv.Anonymous.Buffer.NumElements = 16 - base;
@@ -2719,6 +2719,12 @@ mod gpu {
             let dwords = shader.user_data_dwords().max(1) as usize;
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
+                if u.root == RootType::Other(super::super::USER_RAW_FULL) {
+                    assert!(!shader.slot_views.contains(&(1, 1)));
+                    assert_eq!((u.slot, u.dword), (0, 0));
+                    let word = table_words[1];
+                    ud[u.index as usize] = if word >> 31 != 0 { word << 4 } else { (word >> 27) & 12 };
+                }
                 if u.root == RootType::Other(super::super::USER_RAW_BIAS) {
                     assert!(shader.slot_views.contains(&(1, 1)));
                     let t = &shader.table_srvs[0];
@@ -2796,7 +2802,13 @@ mod gpu {
             };
             clear_debug_messages(&host);
             let fallback = lower::with_lists(build_table_copy_cs);
-            for (mode, test) in [("raw", &shader), ("lists", &fallback)] {
+            let packed = lower::FORCE_PACKED.replace(true);
+            let packed_shader = build_table_copy_cs();
+            lower::FORCE_PACKED.set(packed);
+            assert!(shader.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_RAW_FULL)));
+            assert!(packed_shader.user_data.iter().any(|u| u.root == RootType::Other(super::super::USER_RAW_BIAS)));
+            assert_eq!(shader.user_data_dwords(), packed_shader.user_data_dwords());
+            for (mode, test) in [("raw", &shader), ("packed", &packed_shader), ("lists", &fallback)] {
                 for (label, table_words, expected) in cases {
                     match run_packed_shift_copy(&host, test, &src_words, &heap_words, table_words) {
                         Ok(got) if got != expected => {

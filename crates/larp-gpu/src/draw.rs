@@ -1523,6 +1523,22 @@ fn raw_table_view(word: u32, shifts: Option<&[std::sync::atomic::AtomicU8]>) -> 
     (slot, bias)
 }
 
+/// The low bits of a heap marker are an offset, never a descriptor index.
+/// Validate the resolved slot and keep the packed ABI fail-closed.
+fn raw_binding(
+    word: u32,
+    shifts: Option<&[std::sync::atomic::AtomicU8]>,
+    full: bool,
+    null: u32,
+    cap: u32,
+) -> Option<(u32, u32)> {
+    if !full && word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return None;
+    }
+    let (index, bias) = raw_table_view(word, shifts);
+    (index != null && index < cap).then_some((index, bias))
+}
+
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
 /// or the state's for a persistent table.
 #[derive(Clone, Copy)]
@@ -4813,7 +4829,8 @@ impl State {
             } else {
                 None
             };
-            let mut packed = 0;
+            // Either one packed word or a byte offset per raw register.
+            let mut biases = [0u32; larp_shader::emit::MAX_FULL_RAW_SLOTS];
             if !stage.table_srvs.is_empty() {
                 let _cost = record::stage(RecordPart::Promoted, &stage.shader.hash);
                 // table_lists succeeded above and kept the bound view heap.
@@ -4841,15 +4858,16 @@ impl State {
                         };
                         words.get(srv.entry as usize).copied()
                     }).unwrap_or(null);
-                    // slot_views requires a real descriptor before packing.
-                    // A heap marker here cannot be represented by two bits.
-                    let index = word & larp_shader::emit::TABLE_SLOT_MASK;
-                    let slot = if index == null || index >= cap || word & larp_shader::emit::BYTES_IN_HEAP != 0 {
-                        host.raw_null()
-                    } else {
-                        let (_, bias) = raw_table_view(word, shifts);
-                        packed |= pack_bias(srv.register, bias);
+                    let slot = if let Some((index, bias)) = raw_binding(word, shifts, stage.full_raw_bias, null, cap) {
+                        if stage.full_raw_bias {
+                            // Bindings are traversed by source slot, not register.
+                            biases[usize::from(srv.register - larp_shader::emit::SLOT_RAW_BASE)] = bias;
+                        } else {
+                            biases[0] |= pack_bias(srv.register, bias);
+                        }
                         index
+                    } else {
+                        host.raw_null()
                     };
                     let handle = host.gpu_handle(slot);
                     // SAFETY: a volatile one-SRV table in the current heap,
@@ -4869,8 +4887,9 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
-                        if kind == larp_shader::emit::USER_RAW_BIAS {
-                            values[u.index as usize] = packed;
+                        if kind == larp_shader::emit::USER_RAW_BIAS || kind == larp_shader::emit::USER_RAW_FULL {
+                            // Packed mode always uses slot zero.
+                            values[u.index as usize] = biases[usize::from(u.slot)];
                             continue;
                         }
                         values[u.index as usize] =
@@ -10177,6 +10196,21 @@ mod tests {
             for k in 0..MAX_RAW_SLOTS {
                 assert_eq!((word >> (2 * k)) & 3, (u32::from(k) + phase) & 3);
             }
+        }
+    }
+
+    #[test]
+    fn raw_binding_checks_the_resolved_slot_and_preserves_full_offsets() {
+        use larp_shader::emit::{BYTES_IN_HEAP, heap_view_slot};
+        let heap = heap_view_slot();
+        let marker = BYTES_IN_HEAP | 0x0123_4567;
+        assert_eq!(raw_binding(marker, None, true, 4, u32::MAX), Some((heap, 0x1234_5670)));
+        assert_eq!(raw_binding(marker, None, true, 4, heap), None);
+        assert_eq!(raw_binding(marker, None, false, 4, u32::MAX), None);
+        for full in [false, true] {
+            assert_eq!(raw_binding(4, None, full, 4, 10), None);
+            assert_eq!(raw_binding(10, None, full, 4, 10), None);
+            assert_eq!(raw_binding(3, None, full, 4, 10), Some((3, 0)));
         }
     }
 

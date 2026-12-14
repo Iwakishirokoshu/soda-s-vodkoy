@@ -126,10 +126,15 @@ pub const SLOT_DIRECT_BASE: u8 = 128;
 /// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
 pub const MAX_DIRECT_SLOTS: u8 = 16;
 
-/// One resolved descriptor per raw table. All offsets share one packed root word.
+/// One resolved descriptor per raw table.
 pub const SLOT_RAW_BASE: u8 = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS;
 pub const MAX_RAW_SLOTS: u8 = 16;
+/// Two bits per register. Requires a real descriptor for each binding.
 pub const USER_RAW_BIAS: u32 = 0x110;
+/// Full byte offset for register SLOT_RAW_BASE + UserData::slot. All offsets
+/// of the stage must fit in the constant rows already needed for packed mode.
+pub const USER_RAW_FULL: u32 = 0x120;
+pub const MAX_FULL_RAW_SLOTS: usize = 4;
 const _: () = assert!(MAX_RAW_SLOTS * 2 == 32);
 
 /// A statically addressed raw SRV in the same resolved heap as the list path.

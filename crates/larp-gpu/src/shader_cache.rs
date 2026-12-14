@@ -469,28 +469,49 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
-    use larp_shader::emit::{TableSrv, MAX_RAW_SLOTS, is_raw_table_slot};
+    use larp_shader::emit::{
+        TableSrv, MAX_RAW_SLOTS, MAX_FULL_RAW_SLOTS, SLOT_RAW_BASE, USER_RAW_BIAS, USER_RAW_FULL, is_raw_table_slot,
+    };
     let n = r.word()? as usize;
     if n > usize::from(MAX_RAW_SLOTS) || n != root_srvs.iter().filter(|&&s| is_raw_table_slot(s)).count() {
+        return None;
+    }
+    // One packed word or a dense, register-indexed set of full offsets.
+    // Validate before the hot path indexes its fixed-size scratch array.
+    let mut packed = false;
+    let mut offsets = 0u32;
+    for u in &user_data {
+        match u.root {
+            RootType::Other(USER_RAW_BIAS) => {
+                if packed || u.slot != 0 || u.dword != 0 {
+                    return None;
+                }
+                packed = true;
+            }
+            RootType::Other(USER_RAW_FULL) => {
+                if usize::from(u.slot) >= MAX_FULL_RAW_SLOTS || u.dword != 0 || offsets & (1 << u.slot) != 0 {
+                    return None;
+                }
+                offsets |= 1 << u.slot;
+            }
+            _ => {}
+        }
+    }
+    if packed && (n == 0 || offsets != 0) || !packed && offsets != (1 << n) - 1 {
         return None;
     }
     let mut table_srvs = Vec::<TableSrv>::with_capacity(n);
     for _ in 0..n {
         let [register, slot, shape, uint] = <[u8; 4]>::try_from(r.take(4)?).ok()?;
         let entry = r.word()?;
-        if !is_raw_table_slot(register) || !root_srvs.contains(&register)
+        if !is_raw_table_slot(register) || usize::from(register - SLOT_RAW_BASE) >= n || !root_srvs.contains(&register)
             || table_srvs.iter().any(|t| t.register == register)
             || shape != 11 || uint != 0
-            || !slot_views.iter().any(|&(s, e)| s == slot && (e == entry || e == larp_shader::emit::EVERY_ENTRY))
+            || (packed && !slot_views.iter().any(|&(s, e)| s == slot && (e == entry || e == larp_shader::emit::EVERY_ENTRY)))
         {
             return None;
         }
         table_srvs.push(TableSrv { register, slot, entry });
-    }
-    if !table_srvs.is_empty()
-        && user_data.iter().filter(|u| u.root == RootType::Other(larp_shader::emit::USER_RAW_BIAS)).count() != 1
-    {
-        return None;
     }
     r.0.is_empty().then_some(HostShader {
         stage,
@@ -547,6 +568,24 @@ fn raw_table_bindings_round_trip_with_their_bias_sources() {
         TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5 },
         TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7 },
     ];
+    let mut full = shader.clone();
+    full.slot_views.clear();
+    assert!(decode(&encode(&full)).is_none()); // Packed needs real views.
+    full.user_data = (0..2).map(|k| UserData {
+        index: 4 + u32::from(k), root: RootType::Other(larp_shader::emit::USER_RAW_FULL), slot: k, dword: 0,
+    }).collect();
+    assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
+    full.slot_views.push((2, 5)); // Another use independently requires a descriptor.
+    assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
+    full.user_data.push(shader.user_data[0].clone());
+    assert!(decode(&encode(&full)).is_none());
+    full.user_data.pop();
+    for invalid in [0, 2, 4, u8::MAX] {
+        full.user_data[1].slot = invalid;
+        assert!(decode(&encode(&full)).is_none());
+    }
+    full.user_data.pop();
+    assert!(decode(&encode(&full)).is_none());
     let mut bytes = encode(&shader);
     assert_eq!(decode(&bytes), Some(shader));
     let n = bytes.len();

@@ -161,6 +161,25 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
                     keep = keep.saturating_sub((over as usize).div_ceil(2));
                     continue;
                 }
+                // Choose only after retries and budget trimming. For a single
+                // selected view the full word already replaced the packed word
+                // during lowering. Only retry if the remaining offsets all fit.
+                if l.can_expand_bias() {
+                    let kills = LIVE_QUADS.replace([0; 2]);
+                    direct.full_bias = true;
+                    let trial = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct)
+                        .run(gather_constants);
+                    if let Ok(full) = trial {
+                        if direct.clash.take().is_none()
+                            && full.table_srvs == l.table_srvs
+                            && full.user_len().next_multiple_of(4) == l.user_len().next_multiple_of(4)
+                            && root_dwords(&full) == root_dwords(&l)
+                        {
+                            return Ok(full);
+                        }
+                    }
+                    LIVE_QUADS.set(kills);
+                }
                 return Ok(l);
             }
             Err(Stop::Retry(more)) => {
@@ -194,6 +213,7 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static FORCE_PACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: a view [`lower`] tries first as if [`direct_candidates`] had found it.
     pub(super) static FORCED_DIRECT: std::cell::Cell<Option<((u8, u32), u32, u32)>> = const { std::cell::Cell::new(None) };
 }
@@ -203,8 +223,44 @@ thread_local! {
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
 struct Direct {
     table_limit: usize,
+    full_bias: bool,
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
+}
+
+impl Lowered {
+    fn user_len(&self) -> u32 {
+        self.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0)
+    }
+
+    fn can_expand_bias(&self) -> bool {
+        #[cfg(test)]
+        if FORCE_PACKED.get() {
+            return false;
+        }
+        let count = self.table_srvs.len();
+        (1..=super::MAX_FULL_RAW_SLOTS).contains(&count)
+            && self.user_data.iter().any(|u| u.root == RootType::Other(super::USER_RAW_BIAS))
+            && fits_bias(self.user_len(), count)
+    }
+}
+
+// One word is already included in used. Padding in the last row is the
+// only space we may spend, even if the root signature has spare DWORDs.
+fn fits_bias(used: u32, count: usize) -> bool {
+    used != 0 && count != 0 && count - 1 <= (used.next_multiple_of(4) - used) as usize
+}
+
+#[test]
+fn raw_bias_uses_only_last_row_padding() {
+    for used in 1u32..=64 {
+        for count in 1usize..=16 {
+            assert_eq!(fits_bias(used, count),
+                (used + count as u32 - 1).div_ceil(4) == used.div_ceil(4));
+        }
+    }
+    assert!(!fits_bias(0, 1));
+    assert!(!fits_bias(4, 0));
 }
 
 impl Direct {
@@ -218,7 +274,7 @@ impl Direct {
                 ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
             })
             .collect();
-        Direct { table_limit: 0, places, clash: std::cell::Cell::new(None) }
+        Direct { table_limit: 0, full_bias: false, places, clash: std::cell::Cell::new(None) }
     }
 }
 
