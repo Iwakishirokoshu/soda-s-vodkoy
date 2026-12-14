@@ -86,6 +86,7 @@ pub struct LaunchOptions {
     pub kept_mips_mb: Option<u64>,
     pub ultimate_edition: bool,
     pub vice_city_pack: bool,
+    pub fg_backend: String,
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
@@ -126,6 +127,7 @@ impl Default for LaunchOptions {
             kept_mips_mb: None,
             ultimate_edition: false,
             vice_city_pack: false,
+            fg_backend: "auto".into(),
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
@@ -250,6 +252,11 @@ impl Config {
                     config.launch.subrender_workers = clamped;
                     dirty = true;
                 }
+                // Older Vodka profiles can request an unavailable shader pass.
+                if config.launch.prepare_mode == "balanced" {
+                    config.launch.prepare_mode = "full".into();
+                    dirty = true;
+                }
                 if config.launch.rt != "hardware" {
                     config.launch.rt = "hardware".into();
                     dirty = true;
@@ -303,6 +310,10 @@ impl Config {
                             .any(|choice| choice.text == options.resolution)
                 }),
             "Choose a supported resolution"
+        );
+        ensure!(
+            matches!(options.fg_backend.as_str(), "auto" | "ngx" | "streamline"),
+            "Choose a supported DLSS-G backend"
         );
         ensure!(
             matches!(

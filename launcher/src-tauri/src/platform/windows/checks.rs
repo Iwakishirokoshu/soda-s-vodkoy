@@ -204,7 +204,7 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
     crate::instance::probe(exe.parent()?, || {
         let code = command(exe)
             .current_dir(root)
-            .arg("nv-profile")
+            .args(["nv-profile", "--check"])
             .status()
             .ok()?
             .code();

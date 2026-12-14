@@ -80,7 +80,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "console": "series-s", "resolution": "default", "skipIntro": true,
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "ultimateEdition": false, "viceCityPack": false,
-            "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
+            "fgBackend": "auto", "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 8, "lazyPipelines": false, "prepareMode": "full",
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true,
             "gameLanguage": "auto", "ultrawide": false, "disableNativeMods": false,
@@ -117,7 +117,7 @@ fn initial_paths_distinguish_working_directory_portable_and_base() {
                 }
             );
 
-            fs::write(install.join("vodka-portable.txt"), "").unwrap();
+            fs::write(install.join("soda-portable.txt"), "").unwrap();
             assert!(portable_directory(&install));
             assert!(!use_legacy_directory(&install, false));
             fs::create_dir(install.join("cache")).unwrap();
@@ -204,7 +204,7 @@ fn migration_prefers_legacy_sibling_and_persists_repairs() {
     fs::write(old.join("larp.exe"), "").unwrap();
     fs::write(root.join("larp.exe"), "").unwrap();
     let mut paths = Paths {
-        larp_exe: old.join("LARP.EXE"),
+        larp_exe: old.join("VODKA.EXE"),
         ..Paths::default()
     };
     assert!(config::migrate_core_exe(&mut paths, Some(root)));

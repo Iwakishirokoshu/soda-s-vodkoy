@@ -17,24 +17,10 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "nvngx_dlssnr.dll",
         ),
         (
-            "dlss-int8",
-            "dlss-int8",
-            "pinned",
-            "dlssg_sm86.dll dlssg_sm86/backend/sm86_backend.dll dlssg_sm86/kernels/fg_kernels.dll \
-          dlssg_sm86/runtime/nvngx_dlssg.dll dlssg_sm86/sr/nvngx_dlss.dll dlssg_sm86/sr/sr_kernels.dll \
-          dlssg_sm86/rr/nvngx_dlssd.dll dlssg_sm86/rr/rr_kernels.dll THIRD_PARTY_NOTICES.txt",
-        ),
-        (
             "fsr",
             "fsr",
             "files",
             "amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
-        ),
-        (
-            "xess",
-            "xess",
-            "pinned",
-            "libxess.dll libxess_fg.dll libxell.dll LICENSE.txt",
         ),
         (
             "streamline",
@@ -51,7 +37,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
         to_value(list(Some(temp.path()))).unwrap()
     );
     assert_eq!(missing.len(), expected.len());
-    assert_eq!(PACKAGES.len(), expected.len());
+    assert_eq!(PACKAGES.iter().filter(|p| crate::platform::runtime_allowed(p.id)).count(), expected.len());
     let valid_hash = |s: &str| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit());
     for (item, (id, folder, policy, names)) in missing.iter().zip(expected) {
         assert_eq!((item.id, item.folder), (id, folder));
@@ -111,9 +97,8 @@ fn nr_packages_are_explicit_only_and_pin_distinct_members() {
         let fixture = NamedTempFile::new_in(&dir).unwrap();
         commit(&dir, vec![(&package.members[0], fixture)]).unwrap();
     }
-    let int8 = lookup("dlss-int8").unwrap();
-    assert_eq!(int8.download_limit(), MAX_DOWNLOAD);
-    assert_eq!(int8.members[0].size_limit(), MAX_MEMBER);
+    assert!(lookup("dlss-int8").is_err());
+    assert!(lookup("xess").is_err());
 }
 
 #[cfg(windows)]

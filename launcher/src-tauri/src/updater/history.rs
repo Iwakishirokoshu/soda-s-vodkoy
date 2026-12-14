@@ -166,11 +166,15 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
+    stamp_with_prefix(exe, b"VODKA-BUILD-ID:")
+}
+
+pub(super) fn stamp_with_prefix<'a>(exe: &'a [u8], prefix: &[u8]) -> Result<&'a [u8]> {
     ensure!(exe.starts_with(b"MZ"), "Not a VODKA executable");
     let mut stamp = None;
-    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {
+    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == prefix[0]) {
         let Some(id) = exe[offset..]
-            .strip_prefix(b"VODKA-BUILD-ID:")
+            .strip_prefix(prefix)
             .and_then(|tail| tail.get(..28))
         else {
             continue;

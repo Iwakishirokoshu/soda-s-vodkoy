@@ -109,7 +109,7 @@ function selectedRuntimes() {
   return runtimePlan(state.packages, state.hardware, {
     upscaler: settingValue('upscaler'), generator: settingValue('frame_generator'),
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
-    int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
+    int8: false, unlocker: state.config.launch.useMfgUnlocker,
   }, state.boot?.platform?.agility)
 }
 
@@ -226,24 +226,24 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: t(friendlyDescriptions.neural_rendering) }
     }
     if (!['default', 'dlss', 'fsr', 'dittosr'].includes(up)) {
-      return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+      return { disabled: true, offHint: t('Choose DLSS, FSR or DittoSR to adjust this.') }
     }
     if (key !== 'neural_rendering' && !enabled) return { disabled: true }
   }
-  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
+  if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker', 'fgBackend'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
-    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or DittoSR to adjust this.') }
   }
   if (key === 'dlssPreset' || key === 'ray_reconstruction' || key === 'dlssInt8') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
+    if (up !== 'dlss' && up !== 'default') {
       return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto.') }
     }
   }
   if (key === 'upscaler_sharpener') {
-    if (up === 'off' || up === 'fsr' || up === 'xess') {
-      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto (FSR/XeSS handle sharpening).') }
+    if (up !== 'dlss' && up !== 'default') {
+      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS or Auto (FSR/DittoSR handle sharpening).') }
     }
     const sharp = settingValue('upscaler_sharpening')
     if (sharp === 'off') {
@@ -251,10 +251,12 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
     }
   }
   if (key === 'frame_generator') {
-    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, or XeSS.') }
+    if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to choose DLSS, FSR, MVFG or DittoSR.') }
     // Resolve Auto at click time so the generator and multiplier share one save.
     if (state.hardwarePending) return { disabled: true, offHint: t('Detecting…') }
   }
+  if (key === 'fgBackend' && gen !== 'default' && gen !== 'dlss') return { disabled: true }
+  if ((key === 'useMfgUnlocker' || key === 'mfgUnlocker') && state.config.launch.fgBackend === 'ngx') return { disabled: true }
   if (key === 'useMfgUnlocker') {
     if (fgOff) return { disabled: true, offHint: t('Turn on Frame Generation above to use MFG-Unlocker.') }
     if (gen !== 'dlss' && gen !== 'default') return { disabled: true, offHint: t('Only used with DLSS Frame Generation.') }

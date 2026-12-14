@@ -5,7 +5,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
-import { launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
+import { segmentedTitleControls, launchFields, pathFields, percentageKeys, percentageSlider } from '../src/controls.ts'
 import { setLanguage, t } from '../src/i18n.ts'
 import {
   actionContexts, bindingChanged, bindingConflicts, bindingDefaults, defaultKeys, resetBinding,
@@ -192,4 +192,12 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.deepEqual(calls, [{ frame_rate: 'default' }, 'config'])
   assert.deepEqual(changed(), ['bindings', 'bvh_quality', 'invertY', 'neural_rendering_intensity'])
   assert.equal(state.config.launch.console, 'series-s')
+})
+
+test('SV.5 exposes only supported frame caps, preparation modes and launch fields', () => {
+  assert.deepEqual(segmentedTitleControls.frame_rate.map(x => x.value), ['default', '30', '40', '60'])
+  assert.deepEqual(launchFields.find(x => x.key === 'prepareMode').choices.map(([id]) => id), ['full', 'fast'])
+  for (const key of ['hidePipelineBanner', 'ultimateEdition', 'viceCityPack', 'dlssInt8', 'ultrawide', 'lazyPipelines']) {
+    assert.equal(launchFields.some(x => x.key === key), false, key)
+  }
 })

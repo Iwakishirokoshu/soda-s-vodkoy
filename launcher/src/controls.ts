@@ -92,6 +92,13 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
+    key: 'fgBackend',
+    label: 'DLSS-G backend',
+    description: 'Restart the game after changing this option.',
+    control: 'select',
+    choices: [['auto', 'Auto'], ['streamline', 'Streamline'], ['ngx', 'NGX']],
+  },
+  {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS frame generation on RTX 20, 30 and 40 series cards.',
@@ -103,12 +110,7 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Press F9 to show FPS, frame time and video memory use.',
     control: 'toggle',
   },
-  {
-    key: 'hidePipelineBanner',
-    label: 'Hide compilation progress',
-    description: 'Hides the progress bar. Compilation continues in the background.',
-    control: 'toggle',
-  },
+
   {
     key: 'dsInput',
     label: 'PlayStation input',
@@ -159,12 +161,7 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Connect by USB for detailed vibration effects.',
     control: 'toggle',
   },
-  {
-    key: 'ultrawide',
-    label: 'Ultrawide',
-    description: '',
-    control: 'toggle',
-  },
+
   {
     key: 'allowTearing',
     label: 'Allow tearing',
@@ -226,7 +223,7 @@ export const launchFields: LaunchFieldMeta[] = [
   {
     key: 'prepareMode',
     label: 'Shader preparation',
-    description: 'Full prepares the most before play. Balanced uses your play history. Fast saves time but may cause more stutter in new areas.',
+    description: 'Full prepares the most before play. Fast saves time but may cause more stutter in new areas.',
     control: 'select',
     choices: [['full', 'Full'], ['fast', 'Fast']],
   },
@@ -236,12 +233,7 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Save extra details in launcher.log after a GPU crash. May reduce performance.',
     control: 'toggle',
   },
-  {
-    key: 'lazyPipelines',
-    label: 'Lazy Pipeline Compilation',
-    description: 'Loads faster but new areas may stutter the first time.',
-    control: 'toggle',
-  },
+
   {
     key: 'subrenderWorkers',
     label: 'Rendering threads',
@@ -254,23 +246,9 @@ export const launchFields: LaunchFieldMeta[] = [
     label: 'DLSS model preset',
     description: 'Changes how DLSS rebuilds the image. Leave on Auto if unsure.',
     control: 'select',
-    choices: [['default', 'Default (K)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
+    choices: [['default', 'Default (M)'], ...pairChoices('M', 'L', 'K', 'J', 'E', 'D', 'C', 'B', 'A')],
   },
-  {
-    key: 'dlssInt8',
-    label: 'DLSS INT8 Acceleration (RTX 20/30)',
-    description: 'Speeds up DLSS on RTX 20 and 30 series cards. Replaces the frame generation unlocker when active.',
-    control: 'select',
-    choices: [
-      ['off', 'Off (Stock FP16)'],
-      ['auto-precision', 'Auto · Precision (INT8)'],
-      ['auto-performance', 'Auto · Performance (INT8 2:4)'],
-      ['m-int8', 'Preset M · Precision (INT8)'],
-      ['m-perf', 'Preset M · Performance (INT8 2:4)'],
-      ['l-int8', 'Preset L · Precision (INT8)'],
-      ['l-perf', 'Preset L · Performance (INT8 2:4)'],
-    ],
-  },
+
   {
     key: 'mipBias',
     label: 'Texture Mip Bias',
@@ -320,18 +298,8 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Leave blank to use the built-in file.',
     control: 'dll',
   },
-  {
-    key: 'ultimateEdition',
-    label: 'Ultimate Edition',
-    description: 'Enable if you own this edition.',
-    control: 'toggle',
-  },
-  {
-    key: 'viceCityPack',
-    label: 'Vice City Pack',
-    description: 'Enable if you own this pack.',
-    control: 'toggle',
-  },
+
+
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
@@ -464,7 +432,6 @@ export const keybindGroups: KeybindGroupMeta[] = [
 export const graphicsTabFields: string[] = [
   'console',
   'resolution',
-  'ultrawide',
   'allowTearing',
   'vsync',
   'frame_rate',
@@ -473,7 +440,6 @@ export const graphicsTabFields: string[] = [
   'hud_placement',
   'hud_scale',
   'perfOverlay',
-  'hidePipelineBanner',
 ]
 
 /** Controller settings. */
@@ -500,6 +466,7 @@ export const upscalingTabFields: string[] = [
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
+  'fgBackend',
   'useMfgUnlocker',
   'reflex',
 ]
@@ -512,11 +479,9 @@ export const gameTabPathKeys: (keyof Paths)[] = ['gameDir', 'larpExe', 'dataDir'
 export const advancedEngineFields: string[] = [
   'nvapi_cvv',
   'dlssPreset',
-  'dlssInt8',
   'upscaler_sharpener',
   'asyncCompute',
   'prepareMode',
-  'lazyPipelines',
   'gpuCrashDiagnostics',
   'subrenderWorkers',
   'mipBias',
@@ -531,7 +496,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['mfgUnlocker']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {
@@ -599,7 +564,6 @@ export const segmentedTitleControls: Record<string, SegmentedOption[]> = {
   ],
   frame_rate: [
     { value: 'default', label: 'Auto' },
-    { value: '20', label: '20' },
     { value: '30', label: '30' },
     { value: '40', label: '40' },
     { value: '60', label: '60' },

@@ -74,6 +74,7 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_MNK_BINDINGS",
     "LARP_OVERLAY_THEME",
     "LARP_XESS_FG",
+    "LARP_MFG_UNLOCKER_DLL",
     "LARP_MFG_UNLOCKER",
     "LARP_DLSS_PRESET",
     "LARP_DLSS_INT8",
@@ -308,11 +309,31 @@ pub(super) fn build(
     } else {
         Values::new()
     };
+    let dlss_fg = matches!(saved_settings.get("frame_generator").map(String::as_str), None | Some("dlss"));
+    if kind == Kind::Play && dlss_fg {
+        // Streamline must own the swap chain from startup. Pointing to the
+        // DLL folder alone leaves Soda on its separate NGX presentation path.
+        let enabled = matches!(saved_settings.get("frame_generation").map(String::as_str),
+            Some("2x" | "3x" | "4x" | "5x" | "6x"));
+        let ready = streamline_dir.as_ref().is_some_and(|dir| {
+            ["sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll",
+             "sl.pcl.dll", "nvngx_dlssg.dll"].iter().all(|file| dir.join(file).is_file())
+        });
+        match launch.fg_backend.as_str() {
+            "auto" if enabled && ready && std::env::var_os("LARP_FG_BACKEND").is_none() => {
+                child.env("LARP_FG_BACKEND", "streamline");
+            }
+            "streamline" | "ngx" => {
+                child.env("LARP_FG_BACKEND", &launch.fg_backend);
+            }
+            _ => {}
+        }
+    }
     // Only DLSS (or automatic selection on NVIDIA) can use MFG.
-    if matches!(saved_settings.get("frame_generator").map(String::as_str), None | Some("dlss")) {
+    if dlss_fg && launch.fg_backend != "ngx" {
         match resolve_mfg_unlocker(root, &paths.game_dir, launch, streamline_dir.is_some()) {
             Ok(Some(mfg)) => {
-                child.env("LARP_MFG_UNLOCKER", mfg);
+                child.env("LARP_MFG_UNLOCKER_DLL", mfg);
                 if write && kind == Kind::Play {
                     mark_mfg_menu_seen(root);
                 }
@@ -326,16 +347,6 @@ pub(super) fn build(
         let resolution = SETTINGS.iter().find(|def| def.key == "resolution").unwrap();
         child.env(resolution.env.unwrap(), &launch.resolution);
     }
-    if launch.dlss_int8 != "off" {
-        let dir = resolve_runtime_dir(root, &paths.game_dir, "dlss-int8", "dlssg_sm86.dll")
-            .unwrap_or_else(|| root.join("dlss-int8"));
-        child
-            .env("LARP_DLSS_INT8", &launch.dlss_int8)
-            .env("LARP_DLSS_INT8_DIR", dir);
-    }
-    child
-        .env("LARP_RT", "hardware")
-        .env("LARP_ULTRAWIDE", if launch.ultrawide { "1" } else { "0" });
     // Optional mods never block shader preparation or Play. A missing
     // custom folder is reported in Mods and can be cleared there.
     if kind == Kind::Play || !crate::platform::WRAPPED {
@@ -375,33 +386,15 @@ pub(super) fn build(
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
     }
-    let owned = [
-        (launch.ultimate_edition, "9PN4LLBR8RCH"),
-        (launch.vice_city_pack, "9PLVSSH8849X"),
-    ]
-    .into_iter()
-    .filter_map(|(owned, id)| owned.then_some(id))
-    .collect::<Vec<_>>();
-    if !owned.is_empty() {
-        child.env("LARP_OWNED", owned.join(","));
-    }
-
     child
         .env(
             "LARP_SUBRENDER_WORKERS",
             launch.subrender_workers.to_string(),
         )
         .env(
-            "LARP_LAZY_PIPELINES",
-            if launch.lazy_pipelines { "1" } else { "0" },
-        )
-        .env(
             "LARP_PERF_OVERLAY",
             if launch.perf_overlay { "1" } else { "0" },
         );
-    if launch.hide_pipeline_banner {
-        child.env("LARP_HIDE_PIPELINE_BANNER", "1");
-    }
     if !launch.game_language.is_empty() && launch.game_language != "auto" {
         child.env("LARP_GAME_LANGUAGE", &launch.game_language);
     }
@@ -411,9 +404,7 @@ pub(super) fn build(
     if launch.vsync {
         child.env("LARP_VSYNC", "1");
     }
-    if !launch.async_compute {
-        child.env("LARP_ASYNC_COMPUTE", "0");
-    }
+    child.env("LARP_ASYNC_COMPUTE", if launch.async_compute { "1" } else { "0" });
     if launch.weather_fix {
         child.env("LARP_WEATHER_FIX", "1");
     }

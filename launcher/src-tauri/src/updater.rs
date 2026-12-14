@@ -35,7 +35,7 @@ pub(crate) fn installed_build_id(path: &Path) -> Option<String> {
     if bytes.len() as u64 != meta.len() {
         return None;
     }
-    let stamp = history::build_stamp(&bytes).ok()?;
+    let stamp = history::stamp_with_prefix(&bytes, b"SODA-BUILD-ID:").ok()?;
     Some(std::str::from_utf8(stamp).ok()?.trim_end_matches(';').to_owned())
 }
 
@@ -1335,8 +1335,8 @@ mod tests {
     fn promoted_sidecars_install_restore_on_failure_and_retire_on_downgrade() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let stem = "shader-replace/2dc364df5d3278b8.compute";
-        let sidecars = ["cbvs", "srvs", "tsrvs", "tuavs"].map(|ext| format!("{stem}.{ext}"));
+        let stem = "shader-replace/002e93a6cc2aa355.compute";
+        let sidecars = ["views", "interface"].map(|ext| format!("{stem}.{ext}"));
         let package = |promoted: bool| {
             let mut zip = zip::ZipWriter::new(tempfile::tempfile().unwrap());
             let mut add = |name: &str| {
@@ -1379,7 +1379,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let shaders = dir.path().join("shader-replace");
         fs::create_dir(&shaders).unwrap();
-        let retired = ["adc5c689b0552cc2.mesh.dxil", "adc5c689b0552cc2.mesh.views", "adc5c689b0552cc2.mesh.interface"];
+        let retired = ["002e93a6cc2aa355.compute.dxil", "002e93a6cc2aa355.compute.views", "002e93a6cc2aa355.compute.interface"];
         let custom = ["notes.txt", "custom.dxil", "0123456789abcdef.pixel.dxil.bak", "not-a-valid-hash.pixel.dxil"];
         for name in retired.into_iter().chain(custom) {
             fs::write(shaders.join(name), b"old").unwrap();

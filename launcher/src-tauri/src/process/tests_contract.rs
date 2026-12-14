@@ -52,8 +52,6 @@ fn shared() -> Env {
     env.extend([
         ("LARP_DLSS_PATH", "@/dlss"),
         ("LARP_FSR_PATH", "@/fsr"),
-        ("LARP_RT", "hardware"),
-        ("LARP_ULTRAWIDE", "0"),
         ("LARP_XESS_PATH", "@/xess"),
     ]);
     env
@@ -63,7 +61,7 @@ fn play() -> Env {
     let mut env = shared();
     env.extend([
         ("LARP_DS_TRIGGER_STRENGTH", "strong"),
-        ("LARP_LAZY_PIPELINES", "0"),
+        ("LARP_ASYNC_COMPUTE", "1"),
         ("LARP_MNK_BINDINGS", "@/game $ 雪/bindings.ini"),
         ("LARP_OVERLAY_THEME", "ember"),
         ("LARP_PERF_OVERLAY", "0"),
@@ -190,24 +188,21 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
     let mut expected = shared();
     expected.extend([
         ("LARP_D3D12_DRED", "1"),
-        ("LARP_DLSS_INT8", "m-int8"),
-        ("LARP_DLSS_INT8_DIR", "@/game $ 雪/bin/dlss-int8"),
         ("LARP_DS_SDL", "1"),
         ("LARP_DUALSENSE", "auto"),
         ("LARP_FSR_PATH", "@/game $ 雪/bin/fsr"),
-        ("LARP_MFG_UNLOCKER", "@/game $ 雪/bin/mfg/MFGUnlocker.dll"),
+        ("LARP_MFG_UNLOCKER_DLL", "@/game $ 雪/bin/mfg/MFGUnlocker.dll"),
         ("LARP_MIP_BIAS", "-0.5"),
         ("LARP_NO_MODS", "1"),
         ("LARP_RESOLUTION", "2560x1440"),
         ("LARP_STREAMLINE_DIR", "@/game $ 雪/bin/streamline"),
-        ("LARP_ULTRAWIDE", "1"),
         ("LARP_XESS_PATH", "@/game $ 雪/bin/xess"),
     ]);
     assert_command(
         &action(&config, root, Kind::Shaders, false),
         root,
         &[
-            "prepare-shaders",
+            "translate",
             "@/game $ 雪",
             "--prepare-mode",
             "balanced",
@@ -225,13 +220,10 @@ fn configured_play_and_balanced_have_distinct_environment_contracts() {
         ("LARP_DS_TRIGGERS", "0"),
         ("LARP_DS_TRIGGER_STRENGTH", "weak"),
         ("LARP_GAME_LANGUAGE", "pt-BR"),
-        ("LARP_HIDE_PIPELINE_BANNER", "1"),
         ("LARP_KEPT_MIPS_MB", "512"),
-        ("LARP_LAZY_PIPELINES", "1"),
         ("LARP_MNK_BINDINGS", "@/custom.ini"),
         ("LARP_NO_TEARING", "1"),
         ("LARP_OVERLAY_THEME", "ember;accent=#abcdef"),
-        ("LARP_OWNED", "9PN4LLBR8RCH,9PLVSSH8849X"),
         ("LARP_PERF_OVERLAY", "1"),
         ("LARP_SUBRENDER_WORKERS", "5"),
         ("LARP_VSYNC", "1"),
@@ -266,15 +258,15 @@ fn prepare_and_legacy_translate_argv_and_environment() {
         (
             "full",
             false,
-            &["prepare-shaders", "@/game $ 雪", "--pipelines"][..],
+            &["translate", "@/game $ 雪", "--pipelines"][..],
             basic(),
         ),
-        ("fast", false, &["prepare-shaders", "@/game $ 雪"], basic()),
+        ("fast", false, &["translate", "@/game $ 雪"], basic()),
         (
             "balanced",
             false,
             &[
-                "prepare-shaders",
+                "translate",
                 "@/game $ 雪",
                 "--prepare-mode",
                 "balanced",
@@ -305,7 +297,7 @@ fn prepare_and_legacy_translate_argv_and_environment() {
         &warp,
         root,
         &[
-            "prepare-shaders",
+            "translate",
             "@/game $ 雪",
             "--prepare-mode",
             "balanced",
@@ -440,7 +432,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
     assert_command(
         &action(&config, root, Kind::Profile, false),
         root,
-        &["nvprofile"],
+        &["nv-profile"],
         Env::from([("LARP_LOG", "info"), ("NO_COLOR", "1")]),
     );
     assert!(!config.paths.cache_dir.exists());
@@ -449,7 +441,7 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
         assert!(nvprofile_probe(name, exe, root).is_none());
     }
     let probe = nvprofile_probe(Some("nViDiA GeForce"), exe, root).unwrap();
-    assert_command(&probe, root, &["nvprofile"], Env::new());
+    assert_command(&probe, root, &["nv-profile"], Env::new());
     assert_eq!(probe.get_envs().count(), 0);
     assert!(nvprofile_probe(Some("NVIDIA"), &root.join("missing.exe"), root).is_none());
 }
@@ -457,14 +449,12 @@ fn explicit_profile_and_play_probe_have_different_guards_and_environments() {
 // Independent snapshot, including launch settings supplied by the shared title schema.
 const MANAGED: &str = "
     LOG GAME_DIR CACHE_DIR SHADER_REPLACE DATA_DIR DLSS_PATH FSR_PATH XESS_PATH
-    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER DLSS_PRESET
+    STREAMLINE_DIR MNK_BINDINGS OVERLAY_THEME XESS_FG MFG_UNLOCKER MFG_UNLOCKER_DLL DLSS_PRESET
     DLSS_INT8 DLSS_INT8_DIR OWNED RT SUBRENDER_WORKERS LAZY_PIPELINES PERF_OVERLAY
     HIDE_PIPELINE_BANNER GAME_LANGUAGE ULTRAWIDE MODS_DIR NO_TEARING VSYNC ASYNC_COMPUTE
     WEATHER_FIX DS_TRIGGERS DS_HAPTICS DS_TRIGGER_STRENGTH DS_LIGHTBAR MIP_BIAS
-    KEPT_MIPS_MB DSTORAGE_CACHE_GB RESOLUTION DISPLAY_MODE HDR FRAME_RATE UPSCALER
-    UPSCALER_SCALE SHARPENING SHARPENER RR FRAME_GENERATION FRAME_GENERATOR REFLEX
-    TEXTURE_DETAIL DEPTH_OF_FIELD FIRST_PERSON VIGNETTE AIM_VIGNETTE DARK_EDGES
-    HEAT_HAZE DRAW_SCALE CROWD_DENSITY TRAFFIC_DENSITY PANEL_SCALE";
+    KEPT_MIPS_MB DSTORAGE_CACHE_GB
+    LANGUAGE RESOLUTION FRAME_RATE UPSCALER UPSCALER_SCALE SHARPENING HUD_PLACEMENT HUD_SCALE RR EXPOSURE FRAME_GENERATION FRAME_GENERATOR REFLEX TEXTURE_DETAIL CVV FIRST_PERSON";
 
 #[test]
 fn every_action_removes_stale_managed_values_and_inherits_user_overrides() {

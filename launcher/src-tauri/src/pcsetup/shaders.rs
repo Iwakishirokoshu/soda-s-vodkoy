@@ -202,8 +202,8 @@ mod tests {
         for name in RELEASE_SHADERS {
             fs::write(dir.join(name), b"fixture").unwrap();
         }
-        for ext in ["cbvs", "srvs", "tsrvs", "tuavs"] {
-            let name = format!("2dc364df5d3278b8.compute.{ext}");
+        for ext in ["views", "interface"] {
+            let name = format!("002e93a6cc2aa355.compute.{ext}");
             assert!(release_shader_name(&name));
             assert!(!release_shader_name(&format!("{name}.bak")));
             let foreign = dir.join(format!("0123456789abcdef.compute.{ext}"));
@@ -227,9 +227,7 @@ mod tests {
         let mut config = Config::default();
         config.paths.shader_replace.clear();
         assert!(!RELEASE_SHADERS.is_empty());
-        assert!(!RELEASE_SHADERS.contains(&"64ea0f3428db6a24.pixel.dxil"));
-        assert!(SHIPPED_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
-        assert!(!RELEASE_SHADERS.contains(&"6697dff15287e544.compute.dxil"));
+        assert_eq!(RELEASE_SHADERS, SHIPPED_SHADERS);
         for name in RELEASE_SHADERS {
             fs::write(dir.join(name), b"fixture").unwrap();
         }

@@ -179,7 +179,7 @@ fn shader_preparation_forwards_the_profile_without_creating_it() {
             child_env(&child, "LARP_DATA_DIR"),
             Some(cfg.paths.data_dir.as_os_str())
         );
-        assert_eq!(child_env(&child, "LARP_RT").is_some(), shared);
+        assert_eq!(child_env(&child, "LARP_FSR_PATH").is_some(), shared);
         assert_eq!(child_env(&child, "LARP_DLSS_PATH").is_some(), shared);
     }
     assert!(!cfg.paths.data_dir.exists());
@@ -206,8 +206,6 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
     check(
         &cfg,
         &[
-            "LARP_RT",
-            "LARP_ULTRAWIDE",
             "LARP_DLSS_PATH",
             "LARP_FSR_PATH",
             "LARP_XESS_PATH",
@@ -236,12 +234,9 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
         &cfg,
         &[
             "LARP_STREAMLINE_DIR",
-            "LARP_MFG_UNLOCKER",
+            "LARP_MFG_UNLOCKER_DLL",
             "LARP_XESS_PATH",
-            "LARP_DLSS_INT8",
-            "LARP_DLSS_INT8_DIR",
             "LARP_RESOLUTION",
-            "LARP_ULTRAWIDE",
             "LARP_MIP_BIAS",
             "LARP_MODS_DIR",
             "LARP_DUALSENSE",
@@ -262,7 +257,7 @@ fn balanced_respects_mvfg_and_tolerates_missing_play_only_files() {
     fs::create_dir(root.join("streamline")).unwrap();
     fs::write(root.join("streamline/sl.interposer.dll"), b"marker").unwrap();
     let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
-    assert!(child_env(&prep, "LARP_MFG_UNLOCKER").is_none());
+    assert!(child_env(&prep, "LARP_MFG_UNLOCKER_DLL").is_none());
     assert!(prepare_command(&cfg, root, Kind::Play).is_err());
 
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
@@ -272,7 +267,7 @@ fn balanced_respects_mvfg_and_tolerates_missing_play_only_files() {
     fs::write(&ini, saved).unwrap();
     for kind in [Kind::Shaders, Kind::Play] {
         let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
-        assert!(child_env(&child, "LARP_MFG_UNLOCKER").is_none());
+        assert!(child_env(&child, "LARP_MFG_UNLOCKER_DLL").is_none());
         assert_eq!(
             child_env(&child, NATIVE_MODS_OVERRIDE),
             Some(std::ffi::OsStr::new("1"))
@@ -378,7 +373,7 @@ fn play_and_the_keybinds_tab_use_the_same_default_bindings_file() {
 }
 
 #[test]
-fn play_sets_dlss_int8_environment_only_when_enabled() {
+fn legacy_int8_preferences_are_not_forwarded() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("launcher");
     let game = temp.path().join("game");
@@ -404,15 +399,9 @@ fn play_sets_dlss_int8_environment_only_when_enabled() {
 
     config.launch.dlss_int8 = "m-int8".into();
     let child = prepare_command(&config, &root, Kind::Play).unwrap();
-    let env: std::collections::HashMap<_, _> = child.get_envs().collect();
-    assert_eq!(
-        env[std::ffi::OsStr::new("LARP_DLSS_INT8")],
-        Some(std::ffi::OsStr::new("m-int8"))
-    );
-    assert_eq!(
-        env[std::ffi::OsStr::new("LARP_DLSS_INT8_DIR")],
-        Some(runtime.as_os_str())
-    );
+    assert!(child.get_envs().all(|(key, value)| {
+        !key.to_string_lossy().starts_with("LARP_DLSS_INT8") || value.is_none()
+    }));
 }
 
 #[test]
@@ -467,7 +456,7 @@ fn mfg_unlocker_auto_resolves_and_requires_streamline() {
 }
 
 /// These overrides pass through unless the user explicitly selects a mode.
-const OPTIONAL_OVERRIDES: &[&str] = &["LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
+const OPTIONAL_OVERRIDES: &[&str] = &["LARP_FG_BACKEND", "LARP_D3D12_DRED", "LARP_DUALSENSE", "LARP_DS_SDL"];
 
 /// Every `"LARP_*"` key literal in `prepare_command`'s source, so a key added there later
 /// without adding it to [`MANAGED_LARP_ENV_KEYS`] fails this test.
@@ -503,7 +492,6 @@ fn every_key_prepare_command_sets_is_managed() {
     for key in [
         "LARP_LOG",
         "LARP_GAME_DIR",
-        "LARP_RT",
         "LARP_NO_TEARING",
         "LARP_DLSS_PATH",
         "LARP_XESS_PATH",
@@ -715,7 +703,7 @@ fn unreadable_mfg_settings_are_left_alone() {
     assert!(
         child
             .get_envs()
-            .any(|(key, value)| key == "LARP_MFG_UNLOCKER" && value.is_some())
+            .any(|(key, value)| key == "LARP_MFG_UNLOCKER_DLL" && value.is_some())
     );
     assert_eq!(fs::read(&ini).unwrap(), ansi);
 
@@ -748,4 +736,35 @@ fn powershell_quoting_doubles_every_quote_powershell_reads_as_one() {
         ps_single_quote("\u{2018}a\u{201A}b\u{201B}"),
         "'\u{2018}\u{2018}a\u{201A}\u{201A}b\u{201B}\u{201B}'"
     );
+}
+
+#[test]
+fn dlss_3x_uses_complete_streamline_without_an_unlocker() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut cfg = shader_config(root);
+    cfg.launch.use_mfg_unlocker = false;
+    let ini = cfg.paths.data_dir.join("7952987A/settings.ini");
+    fs::create_dir_all(ini.parent().unwrap()).unwrap();
+    fs::write(&ini, "frame_generation = 3x\nframe_generator = dlss\n").unwrap();
+    let dir = root.join("streamline");
+    fs::create_dir(&dir).unwrap();
+    let backend = |c: &Config| {
+        let cmd = prepare_command(c, root, Kind::Play).unwrap();
+        assert!(child_env(&cmd, "LARP_MFG_UNLOCKER_DLL").is_none());
+        child_env(&cmd, "LARP_FG_BACKEND").map(|s| s.to_string_lossy().into_owned())
+    };
+    for name in ["sl.interposer.dll", "sl.common.dll", "sl.dlss_g.dll", "sl.reflex.dll", "sl.pcl.dll"] {
+        fs::write(dir.join(name), b"fixture").unwrap();
+    }
+    assert_eq!(backend(&cfg), None);
+    fs::write(dir.join("nvngx_dlssg.dll"), b"fixture").unwrap();
+    assert_eq!(backend(&cfg).as_deref(), Some("streamline"));
+    cfg.launch.fg_backend = "ngx".into();
+    assert_eq!(backend(&cfg).as_deref(), Some("ngx"));
+    cfg.launch.fg_backend = "auto".into();
+    for text in ["frame_generation = 2x\nframe_generator = fsr", "frame_generation = off"] {
+        fs::write(&ini, text).unwrap();
+        assert_eq!(backend(&cfg), None);
+    }
 }

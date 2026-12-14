@@ -260,7 +260,7 @@ test('DLSS choices preserve model letters, precision and sparsity in every langu
   const technical = label => (label.match(/(?<!\p{L})(?:[A-Z]|FP16|INT8|2:4)(?!\p{L})/gu) ?? []).sort()
   for (const code of languages) {
     await setLanguage(code, null)
-    for (const key of ['dlssInt8', 'dlssPreset']) {
+    for (const key of ['dlssPreset']) {
       const { choices } = launchFields.find(field => field.key === key)
       for (const [, label] of choices) assert.deepEqual(technical(t(label)), technical(label), code + ' ' + label)
     }
@@ -579,12 +579,12 @@ test('save import results and option changes render localized, escaped labels', 
     icons: {}, saveSources: [{ label: 'Backup', dataDir: path, slots: 1 }], setupResults, setupBusy: false,
     saveConfig: async text => { notice = text }, refreshSettingsViewPreservingFocus() {},
   })
-  const field = launchFields.find(f => f.key === 'dlssInt8')
-  const preset = field.choices.find(([id]) => id === 'm-perf')[1]
+  const field = launchFields.find(f => f.key === 'dlssPreset')
+  const preset = field.choices.find(([id]) => id === 'M')[1]
   for (const code of languages) {
     await setLanguage(code, null)
-    setLaunchOptionValue('dlssInt8', 'm-perf')
-    assert.equal(config.launch.dlssInt8, 'm-perf')
+    setLaunchOptionValue('dlssPreset', 'M')
+    assert.equal(config.launch.dlssPreset, 'M')
     assert.equal(notice, t(field.label) + ': ' + t(preset), code)
     const imported = t('Imported {0} save files.', '3')
     for (const [raw, expected] of [

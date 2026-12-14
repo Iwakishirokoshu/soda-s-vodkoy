@@ -20,14 +20,9 @@ function renderUpscalingPreset(): string {
 
 function renderDlssRuntimeCallouts(): string {
   if (!state.runtimesChecked) return ''
-  const dlssAvailable = !getFieldDimState('dlssInt8').disabled
-  const fg = settingValue('frame_generation')
-  const fgActive = fg !== 'default' && fg !== 'off'
-  const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
+  const dlssAvailable = !getFieldDimState('dlssPreset').disabled
   const features = [
-    { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
-    { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off', id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },
   ]
   const unavailable = !state.config.paths.larpExe
   const disabled = unavailable || state.runtimeBusy || isBusyProcess() || state.updateInstalling

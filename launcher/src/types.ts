@@ -43,6 +43,7 @@ export interface LaunchOptions {
   keptMipsMb: number | null
   ultimateEdition: boolean
   viceCityPack: boolean
+  fgBackend: 'auto' | 'streamline' | 'ngx'
   dlssPreset: string
   dlssInt8: string
   rt: string

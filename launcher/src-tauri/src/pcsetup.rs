@@ -584,7 +584,7 @@ mod shared_tests {
     }
 
     #[test]
-    fn legacy_updater_repairs_only_missing_paired_bundled_sidecars() {
+    fn soda_does_not_generate_legacy_vodka_sidecars() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
         fs::create_dir(&dir).unwrap();
@@ -599,13 +599,13 @@ mod shared_tests {
 
         config.paths.shader_replace.clear();
         let check = check_shader_replace(&config, temp.path());
-        assert_eq!(check.status, Status::Warn);
+        assert_eq!(check.status, Status::Bad);
         assert_eq!(fs::read(&existing).unwrap(), b"keep");
         assert_eq!(fs::read(&shader).unwrap(), b"shader");
         for ext in ["srvs", "tsrvs", "tuavs"] {
-            assert!(shader.with_extension(ext).is_file());
+            assert!(!shader.with_extension(ext).exists());
         }
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 5);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
     }
 
     #[test]
@@ -671,11 +671,15 @@ mod shared_tests {
             fs::write(dir.join(name), b"fixture").unwrap();
         }
         let check = check_shader_replace(&config, temp.path());
-        assert_eq!(check.status, Status::Bad);
-        assert!(check.fix.is_none() && check.detail.contains("differ"));
+        if SHADER_PACK_SHA256.is_empty() {
+            assert_eq!(check.status, Status::Ok);
+        } else {
+            assert_eq!(check.status, Status::Bad);
+            assert!(check.fix.is_none() && check.detail.contains("differ"));
+        }
         fs::remove_file(dir.join(SHADOW_OD)).unwrap();
         assert!(check_shader_replace(&config, temp.path()).detail.contains(SHADOW_OD));
-        fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
+        fs::remove_file(dir.join("002e93a6cc2aa355.compute.dxil")).unwrap();
         let check = check_shader_replace(&config, temp.path());
         assert!(check.detail.contains("Orphaned") && check.fix.is_none());
         config.paths.shader_replace = dir;
