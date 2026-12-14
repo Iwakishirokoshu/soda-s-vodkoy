@@ -496,6 +496,74 @@ pub extern "C" fn _register_thread_local_exe_atexit_callback(_callback: usize) {
 const ERROR_MOD_NOT_FOUND: u32 = 126;
 const ERROR_PROC_NOT_FOUND: u32 = 127;
 
+/// Validates a BCP-47 locale override from `LARP_GAME_LANGUAGE` (e.g. `"es-MX"`,
+/// `"zh-CN"`, `"fr-FR"`). Returns `None` for empty / `"auto"` / `"default"` / `"system"`.
+fn parse_game_language(raw: Option<&str>) -> Option<String> {
+    let tag = raw?.trim();
+    if tag.is_empty()
+        || tag.eq_ignore_ascii_case("auto")
+        || tag.eq_ignore_ascii_case("default")
+        || tag.eq_ignore_ascii_case("system")
+    {
+        return None;
+    }
+    if tag.len() <= 32
+        && tag
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        Some(tag.replace('_', "-"))
+    } else {
+        tracing::warn!(value = tag, "LARP_GAME_LANGUAGE: invalid locale tag, ignoring");
+        None
+    }
+}
+
+/// Configured in-game language override from `LARP_GAME_LANGUAGE`, if any.
+pub(crate) fn game_language_override() -> Option<&'static str> {
+    static LANG: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    LANG.get_or_init(|| {
+        let parsed = parse_game_language(std::env::var("LARP_GAME_LANGUAGE").ok().as_deref());
+        if let Some(ref locale) = parsed {
+            tracing::info!(locale = %locale, "game language: overriding system locale (LARP_GAME_LANGUAGE)");
+        }
+        parsed
+    })
+    .as_deref()
+}
+
+/// Writes `locale` as NUL-terminated UTF-16 into `out[..cap]`, returning the
+/// number of UTF-16 code units written (including NUL) or `0` on insufficient buffer.
+fn write_locale_wide(locale: &str, out: *mut u16, cap: i32) -> i32 {
+    let wide: Vec<u16> = locale.encode_utf16().chain(Some(0)).collect();
+    if out.is_null() || cap <= 0 || (cap as usize) < wide.len() {
+        return 0;
+    }
+    // SAFETY: caller supplied `out` writable for `cap` UTF-16 code units.
+    unsafe {
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), out, wide.len());
+    }
+    wide.len() as i32
+}
+
+/// `int GetUserDefaultLocaleName(LPWSTR lpLocaleName, int cchLocaleName)`:
+/// GTA VI calls this at startup (followed by `LocaleNameToLCID`) to choose its
+/// in-game text/subtitle language. Overrides with `LARP_GAME_LANGUAGE` when set.
+pub extern "system" fn GetUserDefaultLocaleName(out: *mut u16, cap: i32) -> i32 {
+    if let Some(locale) = game_language_override() {
+        let written = write_locale_wide(locale, out, cap);
+        if written == 0 {
+            host::set_last_error(ERROR_INSUFFICIENT_BUFFER);
+        }
+        return written;
+    }
+    host!(
+        "kernelbase.dll",
+        "GetUserDefaultLocaleName": extern "system" fn(*mut u16, i32) -> i32
+    )(out, cap)
+}
+
+
 pub(crate) fn module() -> HleModule {
     HleModule {
         name: "kernel",
@@ -513,6 +581,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(GetModuleHandleA),
             hle_export!(GetModuleFileNameW),
             hle_export!(GetModuleFileNameA),
+            hle_export!(GetUserDefaultLocaleName),
             hle_export!(LoadLibraryExA),
             hle_export!(LoadLibraryExW),
             hle_export!(LoadLibraryA),
@@ -685,5 +754,32 @@ mod tests {
             wide_to_code_page("C:\\Larp\\café.exe", 1252),
             b"C:\\Larp\\caf\xe9.exe"
         );
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::*;
+    #[test]
+    fn game_language_override_accepts_bcp47_and_ignores_auto_or_invalid() {
+        assert_eq!(parse_game_language(None), None);
+        assert_eq!(parse_game_language(Some("")), None);
+        assert_eq!(parse_game_language(Some("auto")), None);
+        assert_eq!(parse_game_language(Some("Default")), None);
+        assert_eq!(parse_game_language(Some("system")), None);
+        assert_eq!(parse_game_language(Some("es-MX")).as_deref(), Some("es-MX"));
+        assert_eq!(parse_game_language(Some(" zh_CN ")).as_deref(), Some("zh-CN"));
+        assert_eq!(parse_game_language(Some("bad locale!")), None);
+    }
+
+    #[test]
+    fn locale_wide_writes_nul_terminated_utf16_and_checks_capacity() {
+        let mut buf = [0u16; 16];
+        let len = write_locale_wide("fr-FR", buf.as_mut_ptr(), buf.len() as i32);
+        assert_eq!(len, 6);
+        assert_eq!(String::from_utf16_lossy(&buf[..5]), "fr-FR");
+        assert_eq!(buf[5], 0);
+        assert_eq!(write_locale_wide("fr-FR", buf.as_mut_ptr(), 5), 0);
+        assert_eq!(write_locale_wide("fr-FR", std::ptr::null_mut(), 16), 0);
     }
 }

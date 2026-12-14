@@ -646,7 +646,7 @@ impl Host {
                 let probe = streamline && queue_probe::enabled();
                 let before = if probe { crate::queue::system_timestamp() } else { 0 };
                 let called = std::time::Instant::now();
-                let result = p.swap_chain.Present(0, present_flags());
+                let result = p.swap_chain.Present(present_interval(), present_flags());
                 let elapsed = called.elapsed();
                 let qpc_end = if diagnostics || probe { crate::queue::system_timestamp() } else { 0 };
                 crate::reflex::parallel_present_end(reflex_frame);

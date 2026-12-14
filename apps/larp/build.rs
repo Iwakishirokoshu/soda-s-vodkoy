@@ -71,6 +71,8 @@ mod dxc_path;
 use shader_sources::source_files;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=VODKA_BUILD_ID");
+    println!("cargo:rustc-env=VODKA_BUILD_ID={}", std::env::var("VODKA_BUILD_ID").unwrap_or_else(|_| "dev".into()));
     println!("cargo:rerun-if-changed=build.rs");
     source_commit();
     if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {

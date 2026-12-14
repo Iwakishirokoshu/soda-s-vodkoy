@@ -368,7 +368,11 @@ pub fn load_mods() {
     if std::env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1") {
         return;
     }
+    // The launcher validates this directory before passing it to the core.
     let mut dirs = Vec::new();
+    if let Some(dir) = std::env::var_os("LARP_MODS_DIR").map(PathBuf::from).filter(|p| p.is_absolute()) {
+        dirs.push(dir);
+    }
     if let Ok(exe) = std::env::current_exe() {
         if let Some(bin_dir) = exe.parent() {
             if let Some(root) = bin_dir.parent() {

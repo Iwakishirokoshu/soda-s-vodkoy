@@ -190,6 +190,7 @@ pub(crate) fn why_missing(upscaler: u32) -> Option<&'static str> {
 /// grid: [`render_size`]); from any thread, taken at the title's frame
 /// reset.
 pub fn ask_scale(scale: f64) {
+    crate::mip_bias::set_scale(Some(scale as f32));
     ASKED_SCALE.store((scale as f32).to_bits(), Relaxed);
 }
 

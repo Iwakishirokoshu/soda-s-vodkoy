@@ -22,6 +22,7 @@ mod run;
 mod shader;
 mod startup_report;
 mod subrender;
+mod weather;
 mod translate;
 mod ziplogs;
 
@@ -182,6 +183,9 @@ enum Command {
     /// 1024 or 2048 MiB to prevent `0x887A0005` Device Lost crashes.
     #[cfg(windows)]
     NvProfile {
+        /// Exit with status 2 for the default or a small shader heap (launcher diagnostics).
+        #[arg(long, conflicts_with_all = ["mb", "remove", "exes"])]
+        check: bool,
         /// Set the shader heap to 1024 or 2048 MiB (requires Administrator).
         #[arg(long, value_name = "MB")]
         mb: Option<u32>,
@@ -229,6 +233,7 @@ fn soda_defaults() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 fn main() -> Result<()> {
+    std::hint::black_box(concat!("SODA-BUILD-ID:", env!("VODKA_BUILD_ID"), ";"));
     // Install once before any cached feature checks or shader and pipeline keys.
     for (name, value) in soda_defaults() {
         if std::env::var_os(name).is_none() {
@@ -332,7 +337,15 @@ fn main() -> Result<()> {
         Command::ZipLogs { play_log } => ziplogs::run(play_log.as_deref()),
         Command::StartupReport { log } => startup_report::run(log),
         #[cfg(windows)]
-        Command::NvProfile { mb, remove, exes } => {
+        Command::NvProfile { mb, remove, exes, check } => {
+            if check {
+                let (bytes, _) = nvprofile::startup_heap(nvprofile::own_path())
+                    .ok_or_else(|| anyhow::anyhow!("NVIDIA heap unavailable"))?;
+                if bytes.unwrap_or(512 << 20) <= 512 << 20 {
+                    std::process::exit(2);
+                }
+                return Ok(());
+            }
             if remove {
                 nvprofile::remove()
             } else if let Some(mb) = mb {

@@ -6,9 +6,12 @@ $repo = Split-Path -Parent $PSScriptRoot
 $profile = if ($DevBuild) { 'debug' } else { 'release' }
 $flags = @('build', '--locked')
 if (!$DevBuild) { $flags += '--release' }
+$oldBuild = $env:VODKA_BUILD_ID
 $oldShaders = $env:SODA_SHADER_DIR
 Push-Location $repo
 try {
+    $commit = git rev-parse --short=12 HEAD
+    if ($commit -match '^[0-9a-f]{12}$') { $env:VODKA_BUILD_ID = "$commit-$(Get-Date -Format yyyyMMddHHmmss)" }
     $core = Join-Path $repo 'target'
     $ui = Join-Path $repo 'launcher/src-tauri/target'
     cargo @flags --target-dir $core -p larp --bin larp
@@ -33,6 +36,7 @@ try {
     Compress-Archive -LiteralPath $bin.FullName -DestinationPath (Join-Path $core "soda-launcher-$profile.zip") -Force
     Write-Host "Built $out and target/soda-launcher-$profile.zip"
 } finally {
+    $env:VODKA_BUILD_ID = $oldBuild
     $env:SODA_SHADER_DIR = $oldShaders
     Pop-Location
 }

@@ -277,6 +277,24 @@ extern "system" fn enumerate(
     S_OK
 }
 
+/// `XPackageGetUserLocale(size_t localeSize, char* locale)`: returns the
+/// overridden game locale (`LARP_GAME_LANGUAGE`) or the host Windows user locale.
+extern "system" fn user_locale(_: This, size: usize, out: *mut c_char) -> HRESULT {
+    let locale = if let Some(override_locale) = super::kernel::game_language_override() {
+        override_locale.to_owned()
+    } else {
+        let mut buf = [0u16; 85];
+        let len = super::kernel::GetUserDefaultLocaleName(buf.as_mut_ptr(), buf.len() as i32);
+        if len > 1 {
+            String::from_utf16_lossy(&buf[..(len as usize - 1)])
+        } else {
+            "en-US".to_owned()
+        }
+    };
+    put_string(&locale, size, out.cast::<u8>(), std::ptr::null_mut())
+}
+
+
 static VTABLE: Methods<40> = Methods([
     missing::<0> as *const (),
     add_ref as *const (),
@@ -289,7 +307,7 @@ static VTABLE: Methods<40> = Methods([
     missing::<8> as *const (),          // 0x40 update a monitor
     register_progress as *const (),     // 0x48
     missing::<10> as *const (),         // 0x50 unregister it
-    missing::<11> as *const (),         // 0x58 user locale
+    user_locale as *const (),           // 0x58 user locale
     find_availability as *const (),     // 0x60
     missing::<13> as *const (),         // 0x68 enumerate chunk availability
     change_order as *const (),          // 0x70
