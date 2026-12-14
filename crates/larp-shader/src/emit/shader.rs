@@ -126,6 +126,17 @@ pub const SLOT_DIRECT_BASE: u8 = 128;
 /// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
 pub const MAX_DIRECT_SLOTS: u8 = 16;
 
+/// Fixed read-only raw views, each a one-descriptor SRV table. The user
+/// dword Other(USER_RAW_BIAS + k) names the source (table slot, entry) for
+/// t(SLOT_RAW_BASE + k) and carries the byte bias of that exact descriptor.
+pub const SLOT_RAW_BASE: u8 = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS;
+pub const MAX_RAW_SLOTS: u8 = 16;
+pub const USER_RAW_BIAS: u32 = 0x110;
+
+pub const fn is_raw_table_slot(slot: u8) -> bool {
+    slot >= SLOT_RAW_BASE && slot < SLOT_RAW_BASE + MAX_RAW_SLOTS
+}
+
 /// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
 pub const fn is_direct_constant_slot(slot: u8) -> bool {
     slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS

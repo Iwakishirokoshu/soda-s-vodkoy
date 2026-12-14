@@ -375,6 +375,15 @@ pub(crate) struct Input {
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
 
+/// A one-view table addressing an existing raw SRV from the stage's
+/// resolved list. The corresponding user word carries its byte offset.
+pub(crate) struct RawTable {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) param: u32,
+    pub(crate) bias: u32,
+}
+
 /// One stage of a host pipeline and where its bindings go.
 pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
@@ -383,6 +392,7 @@ pub(crate) struct Stage {
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     pub(crate) root_srvs: Vec<(u8, u32)>,
+    pub(crate) raw_tables: Vec<RawTable>,
     /// Root UAVs: one-view tables.
     pub(crate) root_uavs: Vec<(u8, u32)>,
     /// The program walks structures by the sites table
@@ -570,7 +580,9 @@ impl Plan {
         Plan {
             group_base,
             direct_by_slot,
-            lists: host.root_srvs.contains(&SLOT_TABLES),
+            // Even a stage whose last table load disappeared needs the
+            // normal lifetime, refresh and binding checks of the list.
+            lists: host.root_srvs.iter().any(|&s| s == SLOT_TABLES || larp_shader::emit::is_raw_table_slot(s)),
             packed_shifts: !t.replaced,
             memory: host.root_srvs.contains(&SLOT_MEMORY),
             structures: host.root_srvs.iter().any(|&s| sites::is_rtas_slot(s)),
@@ -1341,7 +1353,7 @@ fn bindings(
     constants_first: bool,
 ) -> Option<(Vec<D3D12_ROOT_PARAMETER1>, Vec<Box<D3D12_DESCRIPTOR_RANGE1>>, Vec<Stage>)> {
     let made = bindings_as(stages, &vec![false; stages.len()], constants_first)?;
-    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty()).collect();
+    let promoted: Vec<bool> = made.2.iter().map(|s| !s.plan.direct.is_empty() || !s.raw_tables.is_empty()).collect();
     if root_dwords(&made.0) <= 64 || !promoted.contains(&true) {
         return Some(made);
     }
@@ -1349,8 +1361,8 @@ fn bindings(
     // number that says whether a cheaper overflow than the lists is worth having).
     static FALLBACKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let n = FALLBACKS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
-    let direct: usize = made.2.iter().map(|s| s.plan.direct.len()).sum();
-    tracing::debug!(dwords = root_dwords(&made.0), direct, pipelines = n, "host root signature: past 64 dwords, constant views read through the lists");
+    let direct: usize = made.2.iter().map(|s| s.plan.direct.len() + s.raw_tables.len()).sum();
+    tracing::debug!(dwords = root_dwords(&made.0), direct, pipelines = n, "host root signature: past 64 dwords, views read through the lists");
     bindings_as(stages, &promoted, constants_first).or(Some(made))
 }
 
@@ -1384,6 +1396,7 @@ fn bindings_as(
             user_data: user_data.get(index).copied().flatten(),
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            raw_tables: Vec::new(),
             root_uavs: Vec::new(),
             walks_listed: !t.root_srvs.iter().any(|&s| larp_shader::emit::sites::is_rtas_slot(s))
                 && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
@@ -1425,12 +1438,13 @@ fn bindings_as(
                 // (`crate::draw`), and ours (the tables of strides and
                 // of raw view shifts, the directory of title memory by
                 // address and its fault notes, ray tracing's).
+                let raw = kind == D3D12_ROOT_PARAMETER_TYPE_SRV && larp_shader::emit::is_raw_table_slot(slot);
                 let tabled = if uav {
                     !(slot == larp_shader::emit::SLOT_FAULTS
                         || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                         || crate::rt::is_positions_slot(slot))
                 } else {
-                    kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES
+                    raw || (kind == D3D12_ROOT_PARAMETER_TYPE_SRV && slot == larp_shader::emit::SLOT_TABLES)
                 };
                 if tabled {
                     ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
@@ -1447,7 +1461,14 @@ fn bindings_as(
                         OffsetInDescriptorsFromTableStart: 0,
                     }));
                     let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
-                    out.push((slot, params.len() as u32));
+                    let param = params.len() as u32;
+                    if raw {
+                        let code = larp_shader::emit::USER_RAW_BIAS + u32::from(slot - larp_shader::emit::SLOT_RAW_BASE);
+                        let u = t.user_data.iter().find(|u| u.root == larp_shader::RootType::Other(code))?;
+                        stage.raw_tables.push(RawTable { slot: u.slot, entry: u.dword, param, bias: u.index });
+                    } else {
+                        out.push((slot, param));
+                    }
                     params.push(D3D12_ROOT_PARAMETER1 {
                         ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
                         Anonymous: D3D12_ROOT_PARAMETER1_0 {
@@ -1474,6 +1495,8 @@ fn bindings_as(
                 });
             }
         }
+        // The placed lists below are in table-slot order too.
+        stage.raw_tables.sort_unstable_by_key(|r| r.slot);
         bound.push(stage);
     }
     Some((params, ranges, bound))
@@ -1923,6 +1946,31 @@ mod direct_tests {
     use larp_shader::{ResourceType, UsedResource};
 
     #[test]
+    fn raw_srv_uses_the_resolved_table_and_one_descriptor_range() {
+        use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_BIAS, UserData};
+        let mut host = larp_shader::emit::host::stub_ps();
+        host.root_srvs = vec![SLOT_RAW_BASE];
+        host.user_data = vec![UserData {
+            index: 0, root: larp_shader::RootType::Other(USER_RAW_BIAS), slot: 2, dword: 5,
+        }];
+        let bound = host.root_dwords_bound();
+        let shader = stage_of(host);
+        for hoist in [false, true] {
+            let (params, ranges, stages) = bindings(&[(&shader, D3D12_SHADER_VISIBILITY_PIXEL, false)], hoist).unwrap();
+            assert_eq!(bound, 5);
+            assert_eq!(root_dwords(&params), bound);
+            assert_eq!(ranges.len(), 1);
+            assert_eq!(ranges[0].RangeType, D3D12_DESCRIPTOR_RANGE_TYPE_SRV);
+            assert_eq!(ranges[0].BaseShaderRegister, u32::from(SLOT_RAW_BASE));
+            assert_eq!(ranges[0].NumDescriptors, 1);
+            let st = &stages[0];
+            assert!(st.plan.lists && st.root_srvs.is_empty());
+            let raw = &st.raw_tables[0];
+            assert_eq!((raw.slot, raw.entry, raw.bias, raw.param), (2, 5, 0, 1));
+        }
+    }
+
+    #[test]
     fn root_dwords_count_constants_tables_and_root_views() {
         let param = |kind, values| D3D12_ROOT_PARAMETER1 {
             ParameterType: kind,
@@ -2070,6 +2118,18 @@ mod direct_tests {
             bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).expect("translated");
         assert_eq!(root_dwords(&params), 32 + 30);
         assert!(!bound[1].lists && bound[1].plan.direct.len() == 15);
+
+        // A raw table, even without any direct constants, must take the
+        // list-only fallback when the other stage uses up the budget.
+        let mut raw = user_data(4);
+        raw.user_data[0].root = larp_shader::RootType::Other(larp_shader::emit::USER_RAW_BIAS);
+        raw.root_srvs = vec![larp_shader::emit::SLOT_RAW_BASE];
+        let ps = shader("pixel", raw, user_data(4));
+        let vs = shader("vertex", user_data(60), larp_shader::emit::host::stub_ps());
+        let (params, _ranges, bound) =
+            bindings(&[(&vs, D3D12_SHADER_VISIBILITY_VERTEX, false), (&ps, D3D12_SHADER_VISIBILITY_PIXEL, false)], false).unwrap();
+        assert_eq!(root_dwords(&params), 64);
+        assert!(bound[1].lists && bound[1].raw_tables.is_empty());
     }
 
     /// A stage as `bindings` takes it, translated as `host` (no lists variant).

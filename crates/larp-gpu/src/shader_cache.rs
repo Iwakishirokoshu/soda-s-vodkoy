@@ -505,6 +505,20 @@ fn direct_constants_read_back_as_written() {
 
 #[cfg(test)]
 #[test]
+fn raw_table_bindings_round_trip_with_their_bias_sources() {
+    use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_BIAS};
+    let mut shader = larp_shader::emit::host::stub_ps();
+    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1];
+    shader.user_data = vec![
+        UserData { index: 4, root: RootType::Other(USER_RAW_BIAS), slot: 2, dword: 5 },
+        UserData { index: 5, root: RootType::Other(USER_RAW_BIAS + 1), slot: 1, dword: 7 },
+    ];
+    let bytes = encode(&shader);
+    assert_eq!(decode(&bytes), Some(shader));
+}
+
+#[cfg(test)]
+#[test]
 fn w32_barrier_opt_cache_key_matches_on_wave64_and_splits_on_wave32() {
     use std::ffi::OsString;
 

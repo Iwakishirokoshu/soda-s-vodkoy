@@ -128,10 +128,13 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
+    // Keep the list-only ABI for replacements and for PSO budget fallback.
+    let mut raw_limit = if LISTS.get() { 0 } else { usize::from(super::MAX_RAW_SLOTS) };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        let direct = Direct::of(&candidates[..keep]);
+        let mut direct = Direct::of(&candidates[..keep]);
+        direct.raw_limit = raw_limit;
         let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run(gather_constants);
         // A view the code reads otherwise after all: read through the lists, from the start.
         if let Some(place) = direct.clash.take() {
@@ -142,6 +145,15 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
         match result {
             Ok(l) => {
                 let over = root_dwords(&l).saturating_sub(direct_budget(parts.native.stage));
+                if over > 0 && raw_limit != 0 {
+                    let raw = l.root_srvs.iter().filter(|&&s| super::is_raw_table_slot(s)).count();
+                    if raw != 0 {
+                        // Give up new bindings before disturbing existing direct constants.
+                        // A table costs one DWORD plus its bias in the rounded user block.
+                        raw_limit = raw.saturating_sub((over as usize).div_ceil(2));
+                        continue;
+                    }
+                }
                 if over > 0 && !l.direct_constants.is_empty() {
                     // Each view given up frees two dwords (less if the lists or its table's
                     // user data come back: then the next attempt gives up more).
@@ -189,6 +201,7 @@ thread_local! {
 /// ([`super::DirectConstant`]), by place (root parameter, entry); and the first one it found
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
 struct Direct {
+    raw_limit: usize,
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
 }
@@ -204,7 +217,7 @@ impl Direct {
                 ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
             })
             .collect();
-        Direct { places, clash: std::cell::Cell::new(None) }
+        Direct { raw_limit: 0, places, clash: std::cell::Cell::new(None) }
     }
 }
 
@@ -688,6 +701,8 @@ struct Lower<'a> {
     params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// (table slot, entry) to (handle, byte bias), both defined at entry.
+    raw_tables: Vec<((u8, u32), (V, V))>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -3617,6 +3632,7 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            raw_tables: Vec::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -9268,9 +9284,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-            let h = self.handle(site, src, false, (11, 0))?;
-            // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let (h, shift) = match self.raw_table(src, kind) {
+                Some((h, bias)) => (h, Some(bias)),
+                None => (self.handle(site, src, false, (11, 0))?, self.view_shift(src)?),
+            };
             let mut k = 0;
             while k < count {
                 let n = (count - k).min(4);
@@ -10213,6 +10230,42 @@ impl<'a> Lower<'a> {
         };
         self.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
+    }
+
+    /// Only a literal table entry used as a read-only raw SRV. Bind the
+    /// already resolved descriptor, keeping its bounds (unlike a root SRV).
+    /// The full byte bias also covers bytes carried in the heap view.
+    fn raw_table(&mut self, src: &Source, used: Option<&UsedResource>) -> Option<(V, V)> {
+        if self.direct.raw_limit == 0 {
+            return None;
+        }
+        let Source::Loaded { load, .. } = src else { return None };
+        let (slot, word) = self.table_place(src)?;
+        let u = used?;
+        if self.x.res.waterfall.loads.contains(load)
+            || u.kind != ResourceType::Srv || u.root != RootType::Table || u.dwords != 4
+            || u.slot != slot || word != u.table_offset_dwords || word % 8 != 0
+            || self.direct.places.contains_key(&(slot, word / 8))
+        {
+            return None;
+        }
+        let key = (slot, word / 8);
+        if let Some(&(_, pair)) = self.raw_tables.iter().find(|r| r.0 == key) {
+            return Some(pair);
+        }
+        let k = self.raw_tables.len();
+        if k >= self.direct.raw_limit {
+            return None;
+        }
+        let h = self.s.root_srv_handle(super::SLOT_RAW_BASE + k as u8);
+        let bias = self.host_word(RootType::Other(super::USER_RAW_BIAS + k as u32), slot, key.1);
+        // The heap view is capped at CONSTANTS_REACH and aligned to 16,
+        // other biases are 0/4/8/12. Keep that proof for checked offsets.
+        const _: () = assert!(super::CONSTANTS_REACH < 1 << 31);
+        let mask = self.s.m.i32(0x7fff_fffc);
+        let bias = self.s.m.bin(self.s.entry, Bin::And, bias, mask);
+        self.raw_tables.push((key, (h, bias)));
+        Some((h, bias))
     }
 
     /// The heap slot of the view handle with `props` that `index`, the
@@ -15036,12 +15089,17 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
-        {
+        let raw = (!typed || format.is_some()) && index.is_none();
+        let promoted = if raw && !uav { self.raw_table(src, used) } else { None };
+        if let Some((_, bias)) = promoted {
+            off = self.shifted(off, bias);
+        } else if raw && let Some(shift) = self.view_shift(src)? {
             off = self.shifted(off, shift);
         }
+        let raw_handle = |l: &mut Self| match promoted {
+            Some((h, _)) => Ok(h),
+            None => l.handle(site, src, false, (11 | u, 0)),
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -15053,7 +15111,7 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -15300,7 +15358,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -15344,7 +15402,7 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = raw_handle(self)?;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",

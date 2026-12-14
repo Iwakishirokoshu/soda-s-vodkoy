@@ -1505,6 +1505,18 @@ struct Entry {
     own: Own,
 }
 
+/// Mirror the list packing and the shader's in_heap/listed_shift for
+/// one resolved, unpacked word. A heap offset is not a two-bit bias.
+fn raw_table_view(word: u32, shifts: Option<&[std::sync::atomic::AtomicU8]>) -> (u32, u32) {
+    if word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+        return (larp_shader::emit::heap_view_slot(), word << 4);
+    }
+    let slot = word & larp_shader::emit::TABLE_SLOT_MASK;
+    let bias = shifts.and_then(|s| s.get(slot as usize))
+        .map_or(0, |s| u32::from(s.load(Ordering::Relaxed)) & 12);
+    (slot, bias)
+}
+
 /// Where a table's list is, for [`State::built_mut`]: in the root slot,
 /// or the state's for a persistent table.
 #[derive(Clone, Copy)]
@@ -4789,6 +4801,10 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
+                        // Set alongside the descriptor below from the same word.
+                        if kind.wrapping_sub(larp_shader::emit::USER_RAW_BIAS) < u32::from(larp_shader::emit::MAX_RAW_SLOTS) {
+                            continue;
+                        }
                         values[u.index as usize] =
                             self.host_word(compute, kind, u.slot, u.dword, memory.as_ref());
                         continue;
@@ -4802,6 +4818,40 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
+                }
+                if !stage.raw_tables.is_empty() {
+                    // table_lists succeeded above and kept the bound view heap.
+                    // Resolve from *its* words (including per-stage substitutions),
+                    // never from title descriptors which could have changed since.
+                    let heap = crate::descriptor::heap(self.heaps[0] as This);
+                    let Some(host) = heap.host() else {
+                        self.scratch.made = made;
+                        return false;
+                    };
+                    let shifts = host.shifts_held();
+                    let null = host.title_null();
+                    let limit = larp_shader::emit::view_heap_limit();
+                    let cap = if limit == 0 { u32::MAX } else { limit };
+                    let mut placed = self.scratch.starts.as_slice();
+                    for raw in &stage.raw_tables {
+                        while placed.first().is_some_and(|p| p.slot < raw.slot) {
+                            placed = &placed[1..];
+                        }
+                        let word = placed.first().filter(|p| p.slot == raw.slot).and_then(|p| {
+                            let words = match p.source {
+                                Source::Table(at) => &self.built_ref(compute, at).words[..],
+                                Source::Own(at) => &self.scratch.words[at..at + p.len],
+                            };
+                            words.get(raw.entry as usize).copied()
+                        }).unwrap_or(null);
+                        let (slot, bias) = raw_table_view(word, shifts);
+                        values[raw.bias as usize] = bias;
+                        let slot = if slot == null || slot >= cap { host.raw_null() } else { slot };
+                        let handle = host.gpu_handle(slot);
+                        // SAFETY: a volatile one-SRV table in the current heap,
+                        // with exactly the slot that the list makes live.
+                        unsafe { self.sent.set(list, compute, raw.param, Arg::Table, handle.ptr) };
+                    }
                 }
                 // SAFETY: an open list; `values_buf` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
@@ -10078,6 +10128,25 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    #[test]
+    fn raw_table_binding_matches_the_actual_list_decoder() {
+        use std::sync::atomic::AtomicU8;
+        let shifts = [0, 4, 8, 12].map(AtomicU8::new);
+        let words = [0, 1, 2, 3, 5, larp_shader::emit::BYTES_IN_HEAP | 0x0123_4567];
+        let mut packed = [0u32; 6];
+        // SAFETY: the two six-word arrays are disjoint.
+        unsafe { write_table_words(packed.as_mut_ptr(), &words, Some(&shifts), true) };
+        for (word, entry) in words.into_iter().zip(packed) {
+            let expected = if entry >> 31 != 0 {
+                (larp_shader::emit::heap_view_slot(), entry << 4)
+            } else {
+                (entry & larp_shader::emit::TABLE_SLOT_MASK, (entry >> 27) & 12)
+            };
+            assert_eq!(raw_table_view(word, Some(&shifts)), expected);
+        }
+        assert_eq!(raw_table_view(3, None), (3, 0));
     }
 
     #[test]

@@ -551,8 +551,10 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            // The last single is the permanent null raw SRV. The generic
+            // title null is a Texture2D and cannot back a raw table.
+            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed || at == SINGLES - 1).collect())),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed + 1)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -582,6 +584,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            h.null_raw_at(h.raw_null());
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1163,6 +1166,11 @@ impl HostHeap {
         range[0].store(from, Release);
         range[1].store(from + len, Release);
         within(from, from + len)
+    }
+
+    /// Never handed out by dynamic(). Bound only on view heaps.
+    pub(crate) fn raw_null(&self) -> u32 {
+        self.dynamic_base + SINGLES - 1
     }
 
     /// The null slot that ends the title's slots in a view heap, what a

@@ -2532,6 +2532,10 @@ mod gpu {
     #[test]
     fn table_bound_raw_views_omit_slot_shifts_while_heap_views_keep_it() {
         let table_shader = build_table_copy_cs();
+        let fallback = lower::with_lists(build_table_copy_cs);
+        assert!(fallback.root_srvs.contains(&super::super::SLOT_TABLES));
+        assert!(fallback.root_srvs.iter().all(|&s| !super::super::is_raw_table_slot(s)));
+        assert!(table_shader.root_srvs.contains(&super::super::SLOT_RAW_BASE));
         assert!(table_shader.root_srvs.contains(&super::super::SLOT_TABLES));
         assert!(
             !table_shader.root_srvs.contains(&super::super::SLOT_SHIFTS),
@@ -2689,11 +2693,29 @@ mod gpu {
                     (1, s) if s == super::super::SLOT_TABLES => {
                         list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress());
                     }
+                    (1, super::super::SLOT_RAW_BASE) => {
+                        let word = table_words[1];
+                        let slot = if word & super::super::BYTES_IN_HEAP != 0 {
+                            heap_slot
+                        } else {
+                            word & super::super::TABLE_SLOT_MASK
+                        };
+                        let mut handle = heap.GetGPUDescriptorHandleForHeapStart();
+                        handle.ptr += u64::from(slot) * step as u64;
+                        list.SetComputeRootDescriptorTable(param, handle);
+                    }
                     other => return Err(format!("unexpected root view {other:?}")),
                 }
             }
             let dwords = shader.user_data_dwords().max(1) as usize;
-            let ud = vec![0u32; dwords];
+            let mut ud = vec![0u32; dwords];
+            for u in &shader.user_data {
+                if u.root == RootType::Other(super::super::USER_RAW_BIAS) {
+                    assert_eq!((u.slot, u.dword), (1, 1));
+                    let word = table_words[1];
+                    ud[u.index as usize] = if word >> 31 != 0 { word << 4 } else { (word >> 27) & 12 };
+                }
+            }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
             list.Dispatch(1, 1, 1);
             list.ResourceBarrier(&[transition(
@@ -2762,13 +2784,16 @@ mod gpu {
                 }
             };
             clear_debug_messages(&host);
-            for (label, table_words, expected) in cases {
-                match run_packed_shift_copy(&host, &shader, &src_words, &heap_words, table_words) {
-                    Ok(got) if got != expected => {
-                        wrong.push(format!("{backend} {label}: got {got:#x?}, want {expected:#x?}"));
+            let fallback = lower::with_lists(build_table_copy_cs);
+            for (mode, test) in [("raw", &shader), ("lists", &fallback)] {
+                for (label, table_words, expected) in cases {
+                    match run_packed_shift_copy(&host, test, &src_words, &heap_words, table_words) {
+                        Ok(got) if got != expected => {
+                            wrong.push(format!("{backend} {mode} {label}: got {got:#x?}, want {expected:#x?}"));
+                        }
+                        Ok(_) => {}
+                        Err(e) => wrong.push(format!("{backend} {mode} {label}: {e}")),
                     }
-                    Ok(_) => {}
-                    Err(e) => wrong.push(format!("{backend} {label}: {e}")),
                 }
             }
             let messages = match debug_messages(&host) {
@@ -3092,6 +3117,11 @@ mod gpu {
                         0 => list.SetComputeRootConstantBufferView(param, zero_va),
                         1 if slot == super::super::SLOT_TABLES => {
                             list.SetComputeRootShaderResourceView(param, lists.GetGPUVirtualAddress())
+                        }
+                        1 if slot == super::super::SLOT_RAW_BASE => {
+                            let mut handle = heap.GetGPUDescriptorHandleForHeapStart();
+                            handle.ptr += 2 * step as u64;
+                            list.SetComputeRootDescriptorTable(param, handle);
                         }
                         1 => list.SetComputeRootShaderResourceView(param, zero_va),
                         _ => unreachable!(),
