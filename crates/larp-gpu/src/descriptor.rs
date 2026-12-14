@@ -801,6 +801,17 @@ fn placed_words(shape: u32, address: u64) -> [u32; 2] {
     kind_words(PLACED, u64::from(shape) << PLACED_ADDRESS_BITS | address)
 }
 
+/// A placed buffer SRV's immutable shape, without rebuilding a View.
+pub(super) fn placed_buffer_srv(record: &Record) -> Option<(u64, &'static [u32; 10])> {
+    let base = placed_address(record.i, record.generation)?;
+    let shape = payload(record.i, record.generation) >> PLACED_ADDRESS_BITS;
+    let (unordered, resource, rest) = shape_at(shape as usize)?;
+    if *unordered || resource[0] != 1 {
+        return None;
+    }
+    Some((base, rest[..10].try_into().ok()?))
+}
+
 /// The view of placed memory [`placed_words`] named, or of a mip handle
 /// [`mip_words`] named.
 fn placed_of(i: u32, generation: u32) -> Option<View> {

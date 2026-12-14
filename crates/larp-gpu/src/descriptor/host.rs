@@ -1577,22 +1577,20 @@ impl HostHeap {
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                },
-            },
-        };
+        let desc = raw_srv_desc(offset / 4, elements);
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Same normalized raw descriptor and list ownership as make_held.
+    /// The caller has already checked the complete window against the copy.
+    pub(crate) fn make_fed_held(&self, index: u32, srv: FedSrv) -> Option<ID3D12Resource> {
+        let host = host()?;
+        let desc = raw_srv_desc(srv.copy.offset(srv.address) / 4, srv.len / 4);
+        crate::byteviews::srv(&host.device, &srv.copy.buffer, &desc, 4, self.cpu(index));
+        self.set_shift(index, 0);
+        Some(srv.copy.buffer.clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -3089,6 +3087,90 @@ fn buffer_srv(
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
 }
 
+fn raw_srv_desc(first: u64, elements: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: elements,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    }
+}
+
+/// The one fed resource, with a proven, zero-shift raw SRV. No slot is
+/// cached: every bind still takes its own slot and holds the resource.
+#[derive(Clone, Copy)]
+pub(crate) struct FedSrv {
+    copy: &'static std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u32,
+}
+
+/// Match the original shape to the raw window buffer_srv_on would make.
+/// Reject clipped ranges, malformed raw strides and any shifted start.
+fn matches_fed_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, base: u64, offset: u64, len: u32, width: u64) -> bool {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || len == 0 || !len.is_multiple_of(4)
+        || !offset.is_multiple_of(16) || offset.checked_add(u64::from(len)).is_none_or(|end| end > width)
+    {
+        return false;
+    }
+    // SAFETY: the dimension selects the buffer member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let stride = if desc.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags == D3D12_BUFFER_SRV_FLAG_RAW && b.StructureByteStride == 0 {
+        4
+    } else if desc.Format == DXGI_FORMAT_UNKNOWN && b.Flags == D3D12_BUFFER_SRV_FLAG_NONE && b.StructureByteStride != 0 {
+        b.StructureByteStride
+    } else {
+        return false;
+    };
+    raw_window(base, b.FirstElement, b.NumElements, stride) == Some((offset / 4, len / 4, 0))
+}
+
+fn fed_word_matches(word: u32, offset: u64, len: u32) -> bool {
+    offset.is_multiple_of(16)
+        && offset.checked_add(u64::from(len)).is_some_and(|end| end <= larp_shader::emit::CONSTANTS_REACH)
+        && word == (larp_shader::emit::BYTES_IN_HEAP | (offset / 16) as u32)
+}
+
+impl FedSrv {
+    pub(crate) fn resolve(words: [u64; 4], word: u32) -> Option<Self> {
+        // Keep the full diagnostic build on its original per-View probes.
+        if cfg!(feature = "diagnostics") {
+            return None;
+        }
+        let super::DecodedRecord::Staged(r) = super::record_from_words(words)? else { return None };
+        let (address, len) = super::stage::carried_bytes(&r)?;
+        let copy = crate::heapfeed::copy_holding(address, u64::from(len))?;
+        let offset = copy.offset(address);
+        if !copy.only_held() || !fed_word_matches(word, offset, len) {
+            return None;
+        }
+        let (base, shape) = super::placed_buffer_srv(&r)?;
+        if !crate::heapfeed::holds(base, 1)
+            || !matches_fed_srv(&srv_desc(shape), copy.offset(base), offset, len, copy.host_shape().0)
+        {
+            return None;
+        }
+        Some(Self { copy, address, len })
+    }
+
+    pub(crate) fn range(self) -> (u64, u32) {
+        (self.address, self.len)
+    }
+
+    pub(crate) fn hold(self, list: &crate::host::HostList) {
+        use crate::askwhy::{Ask, Who};
+        let len = u64::from(self.len);
+        self.copy.owned_use(list, self.address, len, Ask::sized(Who::TableSrv, len));
+    }
+}
+
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
 pub(super) enum NotFed {
     /// Typed: the title gave it a format.
@@ -4492,6 +4574,64 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fed_srv_matches_normalized_buffer_view_and_exact_end() {
+        // Check the window, clipping and final descriptor independently of
+        // the copy and D3D12 device. Include non-zero FirstElement and base.
+        for (base, first, stride, count) in [(0, 0, 4, 1), (16, 4, 4, 3), (4, 1, 12, 4), (0, 2, 24, 7), (0, 1, 2048, 1)] {
+            let mut original = raw_srv_desc(first, count);
+            if stride != 4 {
+                original.Format = DXGI_FORMAT_UNKNOWN;
+                original.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: first, NumElements: count, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                };
+            }
+            original.Shader4ComponentMapping = 0;
+            let offset = base + first * u64::from(stride);
+            let len = count * stride;
+            let end = offset + u64::from(len);
+            assert!(matches_fed_srv(&original, base, offset, len, end));
+            assert!(!matches_fed_srv(&original, base, offset, len, end - 1));
+            assert!(!matches_fed_srv(&original, base, offset, len + 4, end + 4));
+            assert!(!matches_fed_srv(&original, base, offset + 16, len, end + 16));
+            let (start, n, shift) = raw_window(base, first, count, stride).unwrap();
+            let fast = raw_srv_desc(offset / 4, len / 4);
+            assert_eq!(fast.Format, DXGI_FORMAT_R32_TYPELESS);
+            assert_eq!(fast.ViewDimension, original.ViewDimension);
+            assert_eq!(fast.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            // SAFETY: this is a buffer SRV.
+            let b = unsafe { fast.Anonymous.Buffer };
+            assert_eq!((b.FirstElement, b.NumElements, shift), (start, elements_inside(start, n, 4, end), 0));
+            assert_eq!(b.StructureByteStride, 0);
+            assert_eq!(b.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+            assert!(buffer_srv_view_ok(fast.Format, &b, end));
+        }
+    }
+
+    #[test]
+    fn fed_srv_rejects_stale_words_shifted_typed_and_malformed_views() {
+        use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_REACH};
+        assert!(fed_word_matches(BYTES_IN_HEAP | 1, 16, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | 1, 32, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | 1, 17, 4));
+        assert!(!fed_word_matches(1, 16, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | (CONSTANTS_REACH / 16) as u32, CONSTANTS_REACH, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP, u64::MAX - 15, 16));
+        let raw = raw_srv_desc(0, 1);
+        assert!(!matches_fed_srv(&raw, 4, 4, 4, 256));
+        assert!(!matches_fed_srv(&raw, 0, 0, 0, 256));
+        assert!(!matches_fed_srv(&raw, 0, 0, 3, 256));
+        let mut changed = raw;
+        changed.Format = DXGI_FORMAT_R32_FLOAT;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+        changed = raw;
+        changed.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+        changed = raw;
+        changed.Anonymous.Buffer.StructureByteStride = 16;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+    }
 
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {

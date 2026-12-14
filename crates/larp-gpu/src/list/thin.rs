@@ -290,6 +290,7 @@ struct Inner {
     /// That list was closed by the stream.
     closed: bool,
     ready: crate::submit_trace::Ready,
+    views: Option<crate::submit_trace::detail::SrvCounts>,
     costs: Option<Box<record::Data>>,
 }
 
@@ -390,6 +391,12 @@ impl Recording {
             let run = |words: &[u64]| translate(back, words, &self.abandoned);
             let closed = if crate::cardzones::on() || phases.first.is_some() || !phases.changes.is_empty() { phases.replay(&chunk, run) } else { run(&chunk) };
             let costs = scope.and_then(|scope| scope.finish(TRANSLATOR.get()));
+            // The translator still exclusively owns this back. Read the
+            // sample before publishing readiness, never after early submit.
+            let mut views = None;
+            if closed && super::host_list(back).is_some_and(|h| crate::submit_trace::detail::sample_views(h.id())) {
+                super::with_state_raw(back, false, |_, state| views = state.take_view_counts());
+            }
             let mut inner = held(&self.inner);
             inner.costs = costs;
             inner.kept.push(chunk);
@@ -397,6 +404,7 @@ impl Recording {
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                inner.views = views;
                 inner.ready = crate::submit_trace::closed();
                 self.done.store(true, Release);
                 drop(inner);
@@ -577,22 +585,23 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
     crate::submit_trace::finish_end();
 
     let mut report = record::Batch::begin();
-    let made: Vec<_> = slots.into_iter().filter_map(|slot| match slot {
+    let made: Vec<_> = slots.into_iter().enumerate().filter_map(|(index, slot)| match slot {
         SubmittedList::Direct(list) => {
             if let Some(b) = &mut report { b.push(None, None); }
             crate::submit_trace::slot(None, 0);
             Some(list)
         }
         SubmittedList::Deferred(recording, info) => {
-            let (back, ready, costs) = {
+            let (back, ready, costs, views) = {
                 let mut inner = held(&recording.inner);
                 let costs = if report.is_some() { inner.costs.take() } else { None };
-                (inner.back as This, inner.ready, costs)
+                (inner.back as This, inner.ready, costs, inner.views.take())
             };
             if back.is_null() {
                 return None;
             }
             if let Some(b) = &mut report { b.push(Some(ready), costs); }
+            if let Some(sample) = views { sample.report(index); }
             crate::submit_trace::slot(Some(ready), info.mask);
             Some(back)
         }

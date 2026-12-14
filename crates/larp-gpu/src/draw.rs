@@ -936,6 +936,38 @@ mod resolved_check {
     }
 }
 
+/// Only one fed resource exists throughout the run. Every admitted SRV
+/// has the same format, flags, mapping and zero shift. Within this scope
+/// address AND length thus identify its entire normalized descriptor.
+#[derive(Default)]
+struct ViewSample {
+    scope: (u64, u64, u64, usize),
+    seen: std::collections::HashSet<(u64, u32)>,
+    counts: crate::submit_trace::detail::SrvCounts,
+}
+
+impl ViewSample {
+    fn begin(&mut self, list: u64, part: u64, serial: u64, heap: usize) {
+        let scope = (list, part, serial, heap);
+        if scope != self.scope {
+            self.seen.clear();
+            self.scope = scope;
+        }
+    }
+
+    fn note(&mut self, range: Option<(u64, u32)>) {
+        self.counts.calls += 1;
+        if let Some(key) = range {
+            self.counts.fast += 1;
+            if !self.seen.insert(key) {
+                self.counts.repeats += 1;
+            }
+        }
+    }
+}
+
+type Viewed = (u32, ResourceType, [u64; 4]);
+
 /// The temporaries of a bind, kept with the list's state so that a bind
 /// allocates none (a run's profile: heap allocation 6% of the recording
 /// threads' samples). Each is emptied where it is filled; what one holds
@@ -959,14 +991,16 @@ struct Scratch {
     words: Vec<u32>,
     starts: Vec<Placed>,
     selected: Vec<u32>,
-    viewed: Vec<(u32, ResourceType)>,
+    viewed: Vec<Viewed>,
+    view_sample: Option<Box<ViewSample>>,
     kinds: Vec<Option<ResourceType>>,
 }
 
 impl Scratch {
     fn clear(&mut self) {
         use crate::host::Reuse;
-        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, kinds } = self;
+        let Scratch { values, made, addresses, constants, rtvs, words, starts, selected, viewed, view_sample, kinds } = self;
+        *view_sample = None;
         values.reuse();
         made.reuse();
         addresses.reuse();
@@ -1042,6 +1076,7 @@ impl State {
         }
         crate::host::Reuse::reuse(&mut self.persistent);
         self.singles.1.clear();
+        self.scratch.view_sample = None;
         self.table_slab.clear();
         self.list_views.clear();
         self.tables_gone = true;
@@ -4264,6 +4299,7 @@ impl State {
         self.mark_used();
         crate::cardzones::own(list, crate::cardzones::START);
         self.part += 1;
+        self.scratch.view_sample = None;
         for block in &mut self.upload_blocks {
             block.copy = None;
         }
@@ -7004,7 +7040,7 @@ impl State {
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
-            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Viewed>,
             &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -7024,7 +7060,7 @@ impl State {
             &mut Vec<u32>,
             &mut Vec<Placed>,
             &mut Vec<u32>,
-            &mut Vec<(u32, ResourceType)>,
+            &mut Vec<Viewed>,
             &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
@@ -7177,10 +7213,8 @@ impl State {
                             (table_plan.every_slot || slot) && reads.has(u32::from(k))
                         })
                         .filter_map(|&k| {
-                            Some((
-                                u32::from(k),
-                                entry_kind(*built.entries.get(usize::from(*built.at.get(k as usize)?).checked_sub(1)?)?),
-                            ))
+                            let i = usize::from(*built.at.get(k as usize)?).checked_sub(1)?;
+                            Some((u32::from(k), entry_kind(*built.entries.get(i)?), built.records.get(i).copied().unwrap_or_default()))
                         }),
                 );
             }
@@ -7224,8 +7258,15 @@ impl State {
                 if table_plan.every_slot {
                     crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, viewed.len() as u64);
                 }
-                for &(k, kind) in viewed.iter() {
-                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind)?;
+                if !viewed.is_empty() && crate::submit_trace::detail::sample_views(list.id()) {
+                    self.scratch.view_sample.get_or_insert_with(Default::default)
+                        .begin(list.id(), self.part, self.live.serial(), heap_key);
+                }
+                for &(k, kind, record) in viewed.iter() {
+                    // Same snapshot as the byte word. A twin replacement must
+                    // never be mistaken for an offset into the fed heap.
+                    let word = words.get(start + k as usize).copied().unwrap_or_default();
+                    let word = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, (record, word))?;
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
                     }
@@ -8146,6 +8187,10 @@ impl State {
         }
     }
 
+    pub(crate) fn take_view_counts(&mut self) -> Option<crate::submit_trace::detail::SrvCounts> {
+        self.scratch.view_sample.take().map(|sample| sample.counts)
+    }
+
     /// A list's entry for the view whose record is at `handle`, made in a
     /// single slot of the stage's own list, for a stage whose program takes
     /// as a slot alone an entry named by its bytes' place ([`bytes_word`],
@@ -8160,12 +8205,32 @@ impl State {
         heap_key: usize,
         handle: u64,
         kind: ResourceType,
+        snapshot: ([u64; 4], u32),
     ) -> Option<u32> {
         let _cost = record::span(RecordPart::View);
+        let mut allocated = None;
+        if kind == ResourceType::Srv
+            && let Some(srv) = crate::descriptor::host::FedSrv::resolve(snapshot.0, snapshot.1)
+        {
+            let index = self.single(heap_key, host)?;
+            if let Some(resource) = host.make_fed_held(index, srv) {
+                self.held.push(HeldResource(resource));
+                srv.hold(list);
+                if let Some(sample) = &mut self.scratch.view_sample {
+                    sample.note(Some(srv.range()));
+                }
+                crate::tablefill::add(crate::tablefill::N::ByteViews, 1);
+                return Some(index);
+            }
+            allocated = Some(index);
+        }
+        if let Some(sample) = &mut self.scratch.view_sample {
+            sample.note(None);
+        }
         let Some(view) = crate::descriptor::view(handle) else {
             return Some(host.title_null());
         };
-        let index = self.single(heap_key, host)?;
+        let index = allocated.or_else(|| self.single(heap_key, host))?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
@@ -10073,6 +10138,32 @@ mod slot_table_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn view_sample_counts_only_identical_fed_srv_in_one_scope() {
+        let mut sample = ViewSample::default();
+        for (id, part, serial, heap) in [(1, 0, 3, 5), (1, 0, 3, 6), (1, 0, 4, 6), (1, 1, 4, 6), (2, 1, 4, 6)] {
+            sample.begin(id, part, serial, heap);
+            sample.note(Some((16, 16)));
+            sample.note(Some((16, 32)));
+            sample.note(Some((32, 16)));
+            sample.note(None);
+            sample.begin(id, part, serial, heap);
+            sample.note(Some((16, 16)));
+        }
+        let mut state = State::default();
+        state.scratch.view_sample = Some(Box::new(sample));
+        let c = state.take_view_counts().unwrap();
+        assert_eq!((c.calls, c.fast, c.repeats), (25, 20, 5));
+        assert!(state.take_view_counts().is_none());
+        state.scratch.view_sample = Some(Box::default());
+        state.clear_for_recycle();
+        state.reset(std::ptr::null());
+        assert!(state.take_view_counts().is_none());
+        state.scratch.view_sample = Some(Box::default());
+        state.tables_done();
+        assert!(state.take_view_counts().is_none());
+    }
 
     #[test]
     fn recorded_commands_include_exited_threads_and_shared_slot() {

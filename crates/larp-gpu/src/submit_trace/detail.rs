@@ -411,7 +411,32 @@ pub(crate) fn early_limit(mut fields: [u64; 26]) {
     }
 }
 
+/// Sample whole lists independently of the more expensive record trace.
+/// Mix the monotonically assigned host ID to avoid a fixed stride per frame.
+#[inline]
+pub(crate) fn sample_views(list: u64) -> bool {
+    OUT.get().is_some() && list.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59 == 0
+}
+
+#[derive(Default, Clone, Copy)]
+pub(crate) struct SrvCounts {
+    pub calls: u32,
+    pub fast: u32,
+    pub repeats: u32,
+}
+
+impl SrvCounts {
+    pub(crate) fn report(self, slot: usize) {
+        if let Some(out) = OUT.get() {
+            publish(out, Event::Detail(Row::SrvViews([
+                issuer(), slot as u64, self.calls.into(), self.fast.into(), self.repeats.into(),
+            ])));
+        }
+    }
+}
+
 pub(super) enum Row {
+    SrvViews([u64; 5]),
     EarlyLimit([u64; 26]),
     HeapViews([u64; 26]),
     Open([u64; 15]),
@@ -478,6 +503,7 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::SrvViews(v) => line(w, 'Q', &v),
             Self::EarlyLimit(v) => line(w, 'E', &v),
             Self::HeapViews(v) => line(w, 'W', &v),
             Self::Open(v) => line(w, 'O', &v),
