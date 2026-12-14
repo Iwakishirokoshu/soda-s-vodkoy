@@ -194,6 +194,56 @@ pub(super) fn bound_meshlet_bias() -> bool {
     )
 }
 
+/// Containers checked with the full offsets spread across live constant
+/// rows. Keep this per wave size: row loads and address guards can differ.
+/// The compute programs below benefit on both widths.
+pub(super) fn raw_bias_in_rows() -> bool {
+    let h = current_hash();
+    if matches!(
+        h,
+        0x17af_15c4_015c_b4b6
+            | 0x9f01_7d90_1137_7efa
+            | 0x0452_fc2d_2e2f_c4c3
+            | 0x87bf_9e3f_2bf2_f052
+            | 0x3a79_195f_06d3_ed85
+            | 0x1284_24b3_011d_ae43
+            | 0xc47e_03e0_e394_6741
+            | 0x5b6e_ed17_c131_f881
+            | 0x7168_dd78_1ca7_efb9
+            | 0x6338_1c32_50b2_87fa
+            | 0x7188_3e40_620a_567a
+            | 0xd3e5_b737_ea7c_c150
+    ) {
+        return true;
+    }
+    if super::host_uses_wave32() {
+        matches!(
+            h,
+            0x8246_1328_4237_47a6
+                | 0x78e9_20c1_ec40_a35d
+                | 0x5d62_7391_703f_cb4c
+                | 0x3c5c_65da_75c5_a0ad
+                | 0xdb87_5f50_a166_bd91
+                | 0x4174_6154_e104_5330
+                | 0x5f25_faf6_6b64_1443
+                | 0xf9fd_1dbc_92f3_28cf
+                | 0xbad2_9c92_addf_a881
+                | 0xc881_e543_ae1c_b529
+                | 0x3a08_7a87_f2a2_ad3c
+                | 0x9dba_6712_6e05_1d99
+                | 0x7115_e46a_79c7_8f98
+                | 0xb3ba_0ef9_ee35_2720
+                | 0x659f_e9ca_e59d_bd88
+                | 0x4e35_b816_f2f9_1d68
+                | 0x41a3_abc0_10f0_e04d
+                | 0x3084_ebdc_38f9_b9ec
+                | 0xb375_6505_5f2f_7d3b
+        )
+    } else {
+        matches!(h, 0xa67d_0bcd_e30c_ead3 | 0x0229_2650_8d7a_a8ba)
+    }
+}
+
 /// Five vehicle mesh programs checked on 32-lane hosts. Use the complete
 /// container key, since other uses of the same code can have different layouts.
 pub(super) fn vehicle_mesh() -> bool {

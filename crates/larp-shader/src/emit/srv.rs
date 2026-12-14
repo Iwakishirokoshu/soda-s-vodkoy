@@ -139,15 +139,26 @@ impl Lower<'_> {
         let h = self.s.root_srv_handle(register);
         // A singleton takes exactly one word either way. For multiple
         // views lower_program checks the final packed layout first.
-        let full = self.direct.full_bias || self.selected.len() == 1;
+        let full = self.direct.full_bias.is_some() || self.selected.len() == 1;
         #[cfg(test)]
         let full = full && !FORCE_PACKED.get();
         let bias = if full {
             // Accept the heap marker. Other uses of this entry still record
             // their own slot requirements (including dynamically indexed ones).
-            let offset = self.host_word(RootType::Other(super::super::USER_RAW_FULL), k as u8, 0);
+            let root = RootType::Other(super::super::USER_RAW_FULL);
+            let rows = match self.direct.full_bias {
+                Some(BiasLayout::Rows(indices)) => Some(indices),
+                _ => None,
+            };
+            let offset = if let Some(index) = rows.and_then(|indices| indices.get(k).copied()) {
+                // BiasLayout::preserves verifies the completed trial before use.
+                self.user_reads.entry(index).or_insert(UserData { index, root, slot: k as u8, dword: 0 });
+                self.user_at(index)
+            } else {
+                self.host_word(root, k as u8, 0)
+            };
             const _: () = assert!(super::super::CONSTANTS_REACH < 1 << 31);
-            if super::super::by_hash::bound_meshlet_bias() {
+            if rows.is_some() || super::super::by_hash::bound_meshlet_bias() {
                 // raw_table_view supplies 0/4/8/12 or a 16-byte aligned
                 // offset into HostHeap::heap_view, capped at CONSTANTS_REACH.
                 // Expose that bound to max_u32_bound before adding load offsets.

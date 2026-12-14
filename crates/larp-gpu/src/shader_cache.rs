@@ -575,6 +575,13 @@ fn raw_table_bindings_round_trip_with_their_bias_sources() {
         index: 4 + u32::from(k), root: RootType::Other(larp_shader::emit::USER_RAW_FULL), slot: k, dword: 0,
     }).collect();
     assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
+    // The full offsets can be in earlier live rows, out of register order.
+    let mut sparse = full.clone();
+    sparse.user_data[0].index = 14;
+    sparse.user_data[1].index = 9;
+    sparse.user_data.push(UserData { index: 8, root: RootType::Table, slot: 2, dword: 0 });
+    sparse.user_data.sort_by_key(|u| u.index);
+    assert_eq!(decode(&encode(&sparse)).as_ref(), Some(&sparse));
     full.slot_views.push((2, 5)); // Another use independently requires a descriptor.
     assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
     full.user_data.push(shader.user_data[0].clone());

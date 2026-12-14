@@ -164,9 +164,9 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
                 // Choose only after retries and budget trimming. For a single
                 // selected view the full word already replaced the packed word
                 // during lowering. Only retry if the remaining offsets all fit.
-                if l.can_expand_bias() {
+                if let Some(layout) = l.bias_layout() {
                     let kills = LIVE_QUADS.replace([0; 2]);
-                    direct.full_bias = true;
+                    direct.full_bias = Some(layout);
                     let trial = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct)
                         .run(gather_constants);
                     if let Ok(full) = trial {
@@ -174,6 +174,7 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
                             && full.table_srvs == l.table_srvs
                             && full.user_len().next_multiple_of(4) == l.user_len().next_multiple_of(4)
                             && root_dwords(&full) == root_dwords(&l)
+                            && layout.preserves(&l, &full)
                         {
                             return Ok(full);
                         }
@@ -223,7 +224,7 @@ thread_local! {
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
 struct Direct {
     table_limit: usize,
-    full_bias: bool,
+    full_bias: Option<BiasLayout>,
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
 }
@@ -233,22 +234,112 @@ impl Lowered {
         self.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0)
     }
 
-    fn can_expand_bias(&self) -> bool {
+    fn bias_layout(&self) -> Option<BiasLayout> {
         #[cfg(test)]
         if FORCE_PACKED.get() {
-            return false;
+            return None;
         }
         let count = self.table_srvs.len();
-        (1..=super::MAX_FULL_RAW_SLOTS).contains(&count)
-            && self.user_data.iter().any(|u| u.root == RootType::Other(super::USER_RAW_BIAS))
-            && fits_bias(self.user_len(), count)
+        if !(1..=super::MAX_FULL_RAW_SLOTS).contains(&count) {
+            return None;
+        }
+        let packed = self.user_data.iter().find(|u| u.root == RootType::Other(super::USER_RAW_BIAS))?;
+        if fits_bias(self.user_len(), count) {
+            return Some(BiasLayout::Tail);
+        }
+        if !super::by_hash::raw_bias_in_rows() {
+            return None;
+        }
+        row_bias_indices(&self.user_data, packed.index, count).map(BiasLayout::Rows)
     }
 }
 
-// One word is already included in used. Padding in the last row is the
-// only space we may spend, even if the root signature has spare DWORDs.
+#[derive(Clone, Copy)]
+enum BiasLayout {
+    Tail,
+    Rows([u32; super::MAX_FULL_RAW_SLOTS]),
+}
+
+impl BiasLayout {
+    fn preserves(self, packed: &Lowered, full: &Lowered) -> bool {
+        let Self::Rows(indices) = self else { return true };
+        let count = packed.table_srvs.len();
+        // Reject the trial if another read claimed a hole or if assigning
+        // the offsets displaced a host-generated word, even within a row.
+        full.user_data.len() == packed.user_data.len() + count - 1
+            && packed.user_data.iter().all(|u| {
+                u.root == RootType::Other(super::USER_RAW_BIAS) || full.user_data.contains(u)
+            })
+            && indices[..count].iter().enumerate().all(|(k, &index)| {
+                full.user_data.contains(&UserData {
+                    index,
+                    slot: k as u8,
+                    root: RootType::Other(super::USER_RAW_FULL),
+                    dword: 0,
+                })
+            })
+            && packed.direct_constants == full.direct_constants
+            && packed.root_srvs == full.root_srvs
+            && packed.root_cbvs == full.root_cbvs
+            && packed.root_uavs == full.root_uavs
+    }
+}
+
+// Reuse the packed word for register zero. Prefer the last live row,
+// then earlier live rows in reverse order. Never open an unused row.
+fn row_bias_indices(
+    data: &[UserData],
+    packed: u32,
+    count: usize,
+) -> Option<[u32; super::MAX_FULL_RAW_SLOTS]> {
+    if !(2..=super::MAX_FULL_RAW_SLOTS).contains(&count) {
+        return None;
+    }
+    let mut indices = [0; super::MAX_FULL_RAW_SLOTS];
+    indices[0] = packed;
+    let mut next = 1;
+    let rows = data.iter().map(|u| u.index / 4).max()?;
+    for row in (0..=rows).rev() {
+        if !data.iter().any(|u| u.index / 4 == row) {
+            continue;
+        }
+        for lane in 0..4 {
+            let index = row * 4 + lane;
+            if !data.iter().any(|u| u.index == index) {
+                indices[next] = index;
+                next += 1;
+                if next == count {
+                    return Some(indices);
+                }
+            }
+        }
+    }
+    None
+}
+
+// Default layout: one word is already included in used. Append the
+// remaining offsets only if the final row has sufficient padding.
 fn fits_bias(used: u32, count: usize) -> bool {
     used != 0 && count != 0 && count - 1 <= (used.next_multiple_of(4) - used) as usize
+}
+
+#[test]
+fn raw_bias_reuses_only_live_rows_and_never_partially_expands() {
+    let fields = |indices: &[u32], packed| {
+        indices.iter().map(|&index| UserData {
+            index,
+            slot: 0,
+            root: if index == packed { RootType::Other(super::USER_RAW_BIAS) } else { RootType::Constants },
+            dword: 0,
+        }).collect::<Vec<_>>()
+    };
+    let octa = fields(&[8, 9, 13, 14], 14);
+    assert_eq!(row_bias_indices(&octa, 14, 3), Some([14, 12, 15, 0]));
+    let sparse = fields(&[4, 5, 6, 12, 14], 14);
+    assert_eq!(row_bias_indices(&sparse, 14, 4), Some([14, 13, 15, 7]));
+    assert_eq!(row_bias_indices(&sparse, 14, 5), None);
+    let short = fields(&[4, 5, 6, 7, 12, 13, 14], 14);
+    assert_eq!(row_bias_indices(&short, 14, 3), None);
 }
 
 #[test]
@@ -274,7 +365,7 @@ impl Direct {
                 ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
             })
             .collect();
-        Direct { table_limit: 0, full_bias: false, places, clash: std::cell::Cell::new(None) }
+        Direct { table_limit: 0, full_bias: None, places, clash: std::cell::Cell::new(None) }
     }
 }
 
