@@ -423,6 +423,7 @@ mod gpu {
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
             direct_constants: l.direct_constants,
+            table_srvs: l.table_srvs,
         };
         if let Ok(mut v) = validator::Validator::load(validator::Validator::default_path().as_deref()) {
             let mut copy = shader.dxil.clone();
@@ -2657,9 +2658,17 @@ mod gpu {
                     },
                 },
             };
+            // Same materialisation as stage_lists_inner for a slot_view:
+            // a real descriptor based at the offset, not a truncated bias.
+            let mut heap_srv = raw_srv;
+            if !shader.table_srvs.is_empty() && table_words[1] & super::super::BYTES_IN_HEAP != 0 {
+                let base = (table_words[1] << 4) / 4;
+                heap_srv.Anonymous.Buffer.FirstElement = u64::from(base);
+                heap_srv.Anonymous.Buffer.NumElements = 16 - base;
+            }
             device.CreateShaderResourceView(
                 &heap_buf,
-                Some(&raw_srv),
+                Some(&heap_srv),
                 D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu.ptr + heap_slot as usize * step },
             );
             device.CreateShaderResourceView(
@@ -2711,9 +2720,11 @@ mod gpu {
             let mut ud = vec![0u32; dwords];
             for u in &shader.user_data {
                 if u.root == RootType::Other(super::super::USER_RAW_BIAS) {
-                    assert_eq!((u.slot, u.dword), (1, 1));
+                    assert!(shader.slot_views.contains(&(1, 1)));
+                    let t = &shader.table_srvs[0];
+                    assert_eq!((t.slot, t.entry, t.shape), (1, 1, 11));
                     let word = table_words[1];
-                    ud[u.index as usize] = if word >> 31 != 0 { word << 4 } else { (word >> 27) & 12 };
+                    ud[u.index as usize] = if word >> 31 != 0 { 0 } else { (word >> 29) & 3 };
                 }
             }
             list.SetComputeRoot32BitConstants(0, ud.len() as u32, ud.as_ptr().cast(), 0);
@@ -2981,6 +2992,7 @@ mod gpu {
             half_accesses: l.half_accesses,
             lds_meetings: l.lds_meetings,
             direct_constants: l.direct_constants,
+            table_srvs: l.table_srvs,
             constant_reads: l.constant_reads,
             slot_views: l.slot_views,
         };

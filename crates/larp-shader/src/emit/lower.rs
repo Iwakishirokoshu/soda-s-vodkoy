@@ -34,6 +34,9 @@ mod halves;
 #[path = "lower/perm.rs"]
 mod perm;
 
+#[path = "srv.rs"]
+mod srv;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -80,6 +83,7 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::direct_constants`].
     pub direct_constants: Vec<super::DirectConstant>,
+    pub table_srvs: Vec<super::TableSrv>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -129,12 +133,12 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
     // Keep the list-only ABI for replacements and for PSO budget fallback.
-    let mut raw_limit = if LISTS.get() { 0 } else { usize::from(super::MAX_RAW_SLOTS) };
+    let mut table_limit = if LISTS.get() { 0 } else { direct_budget(parts.native.stage) as usize };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
         let mut direct = Direct::of(&candidates[..keep]);
-        direct.raw_limit = raw_limit;
+        direct.table_limit = table_limit;
         let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run(gather_constants);
         // A view the code reads otherwise after all: read through the lists, from the start.
         if let Some(place) = direct.clash.take() {
@@ -145,14 +149,11 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
         match result {
             Ok(l) => {
                 let over = root_dwords(&l).saturating_sub(direct_budget(parts.native.stage));
-                if over > 0 && raw_limit != 0 {
-                    let raw = l.root_srvs.iter().filter(|&&s| super::is_raw_table_slot(s)).count();
-                    if raw != 0 {
-                        // Give up new bindings before disturbing existing direct constants.
-                        // A table costs one DWORD plus its bias in the rounded user block.
-                        raw_limit = raw.saturating_sub((over as usize).div_ceil(2));
-                        continue;
-                    }
+                if over > 0 && !l.table_srvs.is_empty() {
+                    // One DWORD per table. Dropping the last raw view can also
+                    // release the shared bias word. Recheck the actual layout.
+                    table_limit = l.table_srvs.len().saturating_sub(over as usize);
+                    continue;
                 }
                 if over > 0 && !l.direct_constants.is_empty() {
                     // Each view given up frees two dwords (less if the lists or its table's
@@ -201,7 +202,7 @@ thread_local! {
 /// ([`super::DirectConstant`]), by place (root parameter, entry); and the first one it found
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
 struct Direct {
-    raw_limit: usize,
+    table_limit: usize,
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
 }
@@ -217,7 +218,7 @@ impl Direct {
                 ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
             })
             .collect();
-        Direct { raw_limit: 0, places, clash: std::cell::Cell::new(None) }
+        Direct { table_limit: 0, places, clash: std::cell::Cell::new(None) }
     }
 }
 
@@ -304,7 +305,11 @@ fn root_dwords(l: &Lowered) -> u32 {
 /// The most root signature dwords ([`root_dwords`]) a program may reach with views read
 /// through root SRVs of their own ([`super::DIRECT_BUDGET_GRAPHICS`], [`super::DIRECT_BUDGET_COMPUTE`]).
 fn direct_budget(stage: HwStage) -> u32 {
-    if stage == HwStage::Cs { super::DIRECT_BUDGET_COMPUTE } else { super::DIRECT_BUDGET_GRAPHICS }
+    match stage {
+        HwStage::Cs => super::DIRECT_BUDGET_COMPUTE,
+        HwStage::Ps => super::DIRECT_BUDGET_PIXEL,
+        _ => super::DIRECT_BUDGET_GRAPHICS,
+    }
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
@@ -701,6 +706,8 @@ struct Lower<'a> {
     params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Selected DXIL shape at each fixed (table slot, entry).
+    selected: BTreeMap<(u8, u32), u8>,
     /// (table slot, entry) to (handle, byte bias), both defined at entry.
     raw_tables: Vec<((u8, u32), (V, V))>,
     /// Table places the code moves halves through
@@ -3632,6 +3639,7 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            selected: BTreeMap::new(),
             raw_tables: Vec::new(),
             half_views: Default::default(),
             half_accesses: 0,
@@ -4314,6 +4322,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.select_tables(&order);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -4468,6 +4477,7 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        let table_srvs = self.s.table_srvs.clone();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish_with_gather_constants(gather_constants)
@@ -4488,6 +4498,7 @@ impl<'a> Lower<'a> {
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             direct_constants,
+            table_srvs,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -10037,6 +10048,9 @@ impl<'a> Lower<'a> {
     ) -> Result<V, Why> {
         match src {
             Source::Loaded { load, first } => {
+                if !sampler && let Some(h) = self.typed_table(src, props) {
+                    return Ok(h);
+                }
                 let key = (self.cur, *load, *first, sampler, props);
                 if let Some(&h) = self.handles.get(&key) {
                     return Ok(h);
@@ -10230,42 +10244,6 @@ impl<'a> Lower<'a> {
         };
         self.joined_alike_memo.borrow_mut().insert(key, ans);
         ans
-    }
-
-    /// Only a literal table entry used as a read-only raw SRV. Bind the
-    /// already resolved descriptor, keeping its bounds (unlike a root SRV).
-    /// The full byte bias also covers bytes carried in the heap view.
-    fn raw_table(&mut self, src: &Source, used: Option<&UsedResource>) -> Option<(V, V)> {
-        if self.direct.raw_limit == 0 {
-            return None;
-        }
-        let Source::Loaded { load, .. } = src else { return None };
-        let (slot, word) = self.table_place(src)?;
-        let u = used?;
-        if self.x.res.waterfall.loads.contains(load)
-            || u.kind != ResourceType::Srv || u.root != RootType::Table || u.dwords != 4
-            || u.slot != slot || word != u.table_offset_dwords || word % 8 != 0
-            || self.direct.places.contains_key(&(slot, word / 8))
-        {
-            return None;
-        }
-        let key = (slot, word / 8);
-        if let Some(&(_, pair)) = self.raw_tables.iter().find(|r| r.0 == key) {
-            return Some(pair);
-        }
-        let k = self.raw_tables.len();
-        if k >= self.direct.raw_limit {
-            return None;
-        }
-        let h = self.s.root_srv_handle(super::SLOT_RAW_BASE + k as u8);
-        let bias = self.host_word(RootType::Other(super::USER_RAW_BIAS + k as u32), slot, key.1);
-        // The heap view is capped at CONSTANTS_REACH and aligned to 16,
-        // other biases are 0/4/8/12. Keep that proof for checked offsets.
-        const _: () = assert!(super::CONSTANTS_REACH < 1 << 31);
-        let mask = self.s.m.i32(0x7fff_fffc);
-        let bias = self.s.m.bin(self.s.entry, Bin::And, bias, mask);
-        self.raw_tables.push((key, (h, bias)));
-        Some((h, bias))
     }
 
     /// The heap slot of the view handle with `props` that `index`, the

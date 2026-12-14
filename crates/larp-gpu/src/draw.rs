@@ -1505,6 +1505,11 @@ struct Entry {
     own: Own,
 }
 
+fn pack_bias(register: u8, bias: u32) -> u32 {
+    debug_assert!(larp_shader::emit::is_raw_table_slot(register) && bias & !12 == 0);
+    (bias >> 2) << (2 * (register - larp_shader::emit::SLOT_RAW_BASE))
+}
+
 /// Mirror the list packing and the shader's in_heap/listed_shift for
 /// one resolved, unpacked word. A heap offset is not a two-bit bias.
 fn raw_table_view(word: u32, shifts: Option<&[std::sync::atomic::AtomicU8]>) -> (u32, u32) {
@@ -4789,6 +4794,51 @@ impl State {
             } else {
                 None
             };
+            let mut packed = 0;
+            if !stage.table_srvs.is_empty() {
+                // table_lists succeeded above and kept the bound view heap.
+                // Resolve from *its* words (including per-stage substitutions),
+                // never from title descriptors which could have changed since.
+                let heap = crate::descriptor::heap(self.heaps[0] as This);
+                let Some(host) = heap.host() else {
+                    self.scratch.made = made;
+                    return false;
+                };
+                let shifts = host.shifts_held();
+                let null = host.title_null();
+                let limit = larp_shader::emit::view_heap_limit();
+                let cap = if limit == 0 { u32::MAX } else { limit };
+                let mut placed = self.scratch.starts.as_slice();
+                for binding in &stage.table_srvs {
+                    let srv = binding.source;
+                    while placed.first().is_some_and(|p| p.slot < srv.slot) {
+                        placed = &placed[1..];
+                    }
+                    let word = placed.first().filter(|p| p.slot == srv.slot).and_then(|p| {
+                        let words = match p.source {
+                            Source::Table(at) => &self.built_ref(compute, at).words[..],
+                            Source::Own(at) => &self.scratch.words[at..at + p.len],
+                        };
+                        words.get(srv.entry as usize).copied()
+                    }).unwrap_or(null);
+                    // slot_views requires a real descriptor before packing.
+                    // A heap marker here cannot be represented by two bits.
+                    let index = word & larp_shader::emit::TABLE_SLOT_MASK;
+                    let slot = if index == null || index >= cap || word & larp_shader::emit::BYTES_IN_HEAP != 0 {
+                        host.srv_null(srv.shape, srv.uint)
+                    } else {
+                        if srv.shape == 11 {
+                            let (_, bias) = raw_table_view(word, shifts);
+                            packed |= pack_bias(srv.register, bias);
+                        }
+                        index
+                    };
+                    let handle = host.gpu_handle(slot);
+                    // SAFETY: a volatile one-SRV table in the current heap,
+                    // with exactly the slot that the list makes live.
+                    unsafe { self.sent.set(list, compute, binding.param, Arg::Table, handle.ptr) };
+                }
+            }
             if let Some((param, dwords)) = stage.user_data {
                 let mut values_buf = UserDataValues::take(dwords as usize, &mut self.scratch.values);
                 let values = values_buf.as_mut_slice();
@@ -4801,8 +4851,8 @@ impl State {
                         continue;
                     }
                     if let RootType::Other(kind) = u.root {
-                        // Set alongside the descriptor below from the same word.
-                        if kind.wrapping_sub(larp_shader::emit::USER_RAW_BIAS) < u32::from(larp_shader::emit::MAX_RAW_SLOTS) {
+                        if kind == larp_shader::emit::USER_RAW_BIAS {
+                            values[u.index as usize] = packed;
                             continue;
                         }
                         values[u.index as usize] =
@@ -4818,40 +4868,6 @@ impl State {
                         Some(&(_, offset)) => offset,
                         None => self.user_value(compute, u.slot, u.root, u.dword),
                     };
-                }
-                if !stage.raw_tables.is_empty() {
-                    // table_lists succeeded above and kept the bound view heap.
-                    // Resolve from *its* words (including per-stage substitutions),
-                    // never from title descriptors which could have changed since.
-                    let heap = crate::descriptor::heap(self.heaps[0] as This);
-                    let Some(host) = heap.host() else {
-                        self.scratch.made = made;
-                        return false;
-                    };
-                    let shifts = host.shifts_held();
-                    let null = host.title_null();
-                    let limit = larp_shader::emit::view_heap_limit();
-                    let cap = if limit == 0 { u32::MAX } else { limit };
-                    let mut placed = self.scratch.starts.as_slice();
-                    for raw in &stage.raw_tables {
-                        while placed.first().is_some_and(|p| p.slot < raw.slot) {
-                            placed = &placed[1..];
-                        }
-                        let word = placed.first().filter(|p| p.slot == raw.slot).and_then(|p| {
-                            let words = match p.source {
-                                Source::Table(at) => &self.built_ref(compute, at).words[..],
-                                Source::Own(at) => &self.scratch.words[at..at + p.len],
-                            };
-                            words.get(raw.entry as usize).copied()
-                        }).unwrap_or(null);
-                        let (slot, bias) = raw_table_view(word, shifts);
-                        values[raw.bias as usize] = bias;
-                        let slot = if slot == null || slot >= cap { host.raw_null() } else { slot };
-                        let handle = host.gpu_handle(slot);
-                        // SAFETY: a volatile one-SRV table in the current heap,
-                        // with exactly the slot that the list makes live.
-                        unsafe { self.sent.set(list, compute, raw.param, Arg::Table, handle.ptr) };
-                    }
                 }
                 // SAFETY: an open list; `values_buf` covers the parameter.
                 unsafe { self.sent.constants(list, compute, param, values_buf.as_slice()) };
@@ -10128,6 +10144,20 @@ mod tests {
         );
         // A well-formed draw keeps passing: no behavior change in range.
         assert!(vertices_fit(100, 300, 16, 6400));
+    }
+
+    #[test]
+    fn all_raw_bias_fields_round_trip_independently() {
+        use larp_shader::emit::{MAX_RAW_SLOTS, SLOT_RAW_BASE};
+        for phase in 0..4 {
+            let mut word = 0;
+            for k in (0..MAX_RAW_SLOTS).rev() {
+                word |= pack_bias(SLOT_RAW_BASE + k, ((u32::from(k) + phase) & 3) * 4);
+            }
+            for k in 0..MAX_RAW_SLOTS {
+                assert_eq!((word >> (2 * k)) & 3, (u32::from(k) + phase) & 3);
+            }
+        }
     }
 
     #[test]

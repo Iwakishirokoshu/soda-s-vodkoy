@@ -343,6 +343,8 @@ pub(crate) fn probe_view_limit() {
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
 const SINGLES: u32 = 1 << 17;
+// One raw null at the end and two banks of typed nulls indexed by DXIL shape.
+const SRV_NULLS: u32 = 1 + 2 * 10;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
@@ -551,10 +553,9 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            // The last single is the permanent null raw SRV. The generic
-            // title null is a Texture2D and cannot back a raw table.
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed || at == SINGLES - 1).collect())),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed + 1)),
+            // Null tables must match the declared view dimension and component type.
+            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed || at >= SINGLES - SRV_NULLS).collect())),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed + SRV_NULLS)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -585,6 +586,7 @@ impl HostHeap {
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
             h.null_raw_at(h.raw_null());
+            h.init_typed_nulls();
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1171,6 +1173,41 @@ impl HostHeap {
     /// Never handed out by dynamic(). Bound only on view heaps.
     pub(crate) fn raw_null(&self) -> u32 {
         self.dynamic_base + SINGLES - 1
+    }
+
+    pub(crate) fn srv_null(&self, shape: u8, uint: bool) -> u32 {
+        if shape == 11 {
+            self.raw_null()
+        } else {
+            self.raw_null() - u32::from(shape) - 10 * u32::from(uint)
+        }
+    }
+
+    fn init_typed_nulls(&self) {
+        let Some(host) = host() else { return };
+        for (shape, dim) in [
+            (1, D3D12_SRV_DIMENSION_TEXTURE1D), (2, D3D12_SRV_DIMENSION_TEXTURE2D),
+            (4, D3D12_SRV_DIMENSION_TEXTURE3D), (5, D3D12_SRV_DIMENSION_TEXTURECUBE),
+            (6, D3D12_SRV_DIMENSION_TEXTURE1DARRAY), (7, D3D12_SRV_DIMENSION_TEXTURE2DARRAY),
+            (10, D3D12_SRV_DIMENSION_BUFFER),
+        ] {
+            let mut desc = if shape == 10 {
+                let mut d = null_buffer_view_desc();
+                d.Anonymous.Buffer.Flags = D3D12_BUFFER_SRV_FLAG_NONE;
+                d
+            } else {
+                let mut words = [0; 10];
+                words[1] = dim.0 as u32;
+                null_like_desc(&words).expect("known SRV dimension")
+            };
+            for uint in [false, true] {
+                desc.Format = if uint { DXGI_FORMAT_R32_UINT } else { DXGI_FORMAT_R32_FLOAT };
+                let at = self.cpu(self.srv_null(shape, uint));
+                // SAFETY: a reserved descriptor and a valid explicit null SRV.
+                unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+                crate::shows::wrote(at, None, "null");
+            }
+        }
     }
 
     /// The null slot that ends the title's slots in a view heap, what a

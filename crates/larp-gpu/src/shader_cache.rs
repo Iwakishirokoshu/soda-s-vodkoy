@@ -187,7 +187,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
         // `direct_constants`.
-        3
+        // Version 3 carried per-view biases without table metadata.
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -249,7 +250,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -366,6 +367,11 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_srvs.len() as u32);
+    for t in &s.table_srvs {
+        out.extend_from_slice(&[t.register, t.slot, t.shape, u8::from(t.uint)]);
+        word(&mut out, t.entry);
+    }
     out
 }
 
@@ -462,6 +468,30 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
+    use larp_shader::emit::{TableSrv, is_raw_table_slot, is_table_srv_slot};
+    let n = r.word()? as usize;
+    if n > 64 || n != root_srvs.iter().filter(|&&s| is_table_srv_slot(s)).count() {
+        return None;
+    }
+    let mut table_srvs = Vec::<TableSrv>::with_capacity(n);
+    for _ in 0..n {
+        let [register, slot, shape, uint] = <[u8; 4]>::try_from(r.take(4)?).ok()?;
+        let entry = r.word()?;
+        if !is_table_srv_slot(register) || !root_srvs.contains(&register)
+            || table_srvs.iter().any(|t| t.register == register)
+            || !matches!(shape, 1 | 2 | 4 | 5 | 6 | 7 | 10 | 11)
+            || is_raw_table_slot(register) != (shape == 11) || uint > 1 || (shape == 11 && uint != 0)
+            || !slot_views.iter().any(|&(s, e)| s == slot && (e == entry || e == larp_shader::emit::EVERY_ENTRY))
+        {
+            return None;
+        }
+        table_srvs.push(TableSrv { register, slot, entry, shape, uint: uint != 0 });
+    }
+    if table_srvs.iter().any(|t| t.shape == 11)
+        && user_data.iter().filter(|u| u.root == RootType::Other(larp_shader::emit::USER_RAW_BIAS)).count() != 1
+    {
+        return None;
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -478,6 +508,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
         direct_constants,
+        table_srvs,
     })
 }
 
@@ -508,13 +539,20 @@ fn direct_constants_read_back_as_written() {
 fn raw_table_bindings_round_trip_with_their_bias_sources() {
     use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_BIAS};
     let mut shader = larp_shader::emit::host::stub_ps();
-    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1];
-    shader.user_data = vec![
-        UserData { index: 4, root: RootType::Other(USER_RAW_BIAS), slot: 2, dword: 5 },
-        UserData { index: 5, root: RootType::Other(USER_RAW_BIAS + 1), slot: 1, dword: 7 },
+    use larp_shader::emit::{TableSrv, SLOT_TYPED_BASE};
+    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1, SLOT_TYPED_BASE];
+    shader.user_data = vec![UserData { index: 4, root: RootType::Other(USER_RAW_BIAS), slot: 0, dword: 0 }];
+    shader.slot_views = vec![(2, 5), (1, 7), (0, 3)];
+    shader.table_srvs = vec![
+        TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5, shape: 11, uint: false },
+        TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7, shape: 11, uint: false },
+        TableSrv { register: SLOT_TYPED_BASE, slot: 0, entry: 3, shape: 2, uint: true },
     ];
     let bytes = encode(&shader);
-    assert_eq!(decode(&bytes), Some(shader));
+    assert_eq!(decode(&bytes), Some(shader.clone()));
+    assert!(decode(&bytes[..bytes.len() - 1]).is_none());
+    shader.table_srvs[2].shape = 11;
+    assert!(decode(&encode(&shader)).is_none());
 }
 
 #[cfg(test)]
@@ -619,6 +657,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
             user_data: Vec::new(),
             direct_constants: Vec::new(),
+            table_srvs: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),
