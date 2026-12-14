@@ -1,3 +1,11 @@
+# Soda × Vodka
+
+**[Сборка и установка лаунчера с DLSS 5 на Windows](docs/soda-launcher-ru.md)** · [Исходники лаунчера](launcher) · [Скрипт сборки](tools/build-soda-launcher.ps1)
+
+This fork adds a Windows launcher and experimental neural rendering to Soda. Build with `./tools/build-soda-launcher.ps1` in PowerShell. Extract `target/soda-launcher-release.zip` into the `Larp` directory of a matching Windows FULL installation and run `bin/Soda-Launcher.exe`. The original Soda releases linked below provide the base installation only.
+
+## Upstream Soda documentation
+
 # soda
 
 **soda** is a fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer. It runs on Windows x64 and has experimental [Linux and SteamOS support through Proton](#linux-and-steamos). It focuses on higher rendered frame rates, steadier frame times and image quality on NVIDIA RTX hardware.

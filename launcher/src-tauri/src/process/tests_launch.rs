@@ -252,7 +252,7 @@ fn balanced_matches_play_manifest_inputs_without_play_side_effects() {
 }
 
 #[test]
-fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
+fn balanced_respects_mvfg_and_tolerates_missing_play_only_files() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let mut cfg = shader_config(root);
@@ -268,7 +268,7 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
     let ini = settings::path(&cfg.paths.data_dir);
     fs::create_dir_all(ini.parent().unwrap()).unwrap();
-    let saved = b"frame_generator=xess\nframe_generation=2x\n";
+    let saved = b"frame_generator=mvfg\nframe_generation=2x\n";
     fs::write(&ini, saved).unwrap();
     for kind in [Kind::Shaders, Kind::Play] {
         let child = prepare_command_for_adapter(&cfg, root, kind, None).unwrap();
@@ -505,7 +505,7 @@ fn every_key_prepare_command_sets_is_managed() {
         "LARP_GAME_DIR",
         "LARP_RT",
         "LARP_NO_TEARING",
-        "LARP_XESS_FG",
+        "LARP_DLSS_PATH",
         "LARP_XESS_PATH",
     ] {
         assert!(
