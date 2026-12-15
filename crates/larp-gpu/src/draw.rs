@@ -28,6 +28,7 @@ use crate::list::DriverCall;
 use crate::pipeline::host::HostPipeline;
 use crate::tablefill::Described;
 
+mod packing;
 #[cfg(test)]
 mod placed_reuse_tests;
 mod watch;
@@ -970,6 +971,7 @@ struct ViewSample {
     scope: (u64, u64, u64, u64),
     seen: std::collections::HashSet<(u64, u32)>,
     counts: crate::submit_trace::detail::SrvCounts,
+    packing: packing::Sample,
 }
 
 impl ViewSample {
@@ -977,6 +979,7 @@ impl ViewSample {
         let scope = (list, part, serial, heap);
         if scope != self.scope {
             self.seen.clear();
+            self.packing.clear();
             self.scope = scope;
         }
     }
@@ -1282,6 +1285,9 @@ struct Built {
     /// unpacked words (`!plan.packed_shifts`) fall back to `Source::Own` when
     /// this is set.
     has_shift: bool,
+    /// Heap generation when put() computed has_shift for these words.
+    /// Zero means no proof for skipping the stage's own packing pass.
+    packed_generation: u64,
     /// A transient table's, for a build from the list of the fill before
     /// at this root slot ([`State::stand`]): whether a list stood here when
     /// the fill now bound was bound ([`State::set_table`]), the layout the
@@ -1438,6 +1444,7 @@ impl Built {
         self.prior = false;
         self.owed = 0;
         self.has_shift = false;
+        self.packed_generation = 0;
         self.lasts_mask = 0;
         reuse_built_vec(&mut self.entries);
         reuse_built_vec(&mut self.owing);
@@ -4027,6 +4034,7 @@ impl State {
             self.fed_slots.clear();
             if let Some(sample) = &mut self.scratch.view_sample {
                 sample.seen.clear();
+                sample.packing.clear();
             }
         }
     }
@@ -7136,6 +7144,12 @@ impl State {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
         let inspect_tables = crate::submit_trace::detail::sample_views(list.id());
+        if inspect_tables {
+            let sample = self.scratch.view_sample.get_or_insert_with(Default::default);
+            sample.begin(list.id(), self.part, live, host.slot_generation);
+            sample.packing.begin(compute);
+        }
+        let mut clean_own = true;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7268,6 +7282,10 @@ impl State {
                     );
                 }
                 let forced = !twins.is_empty() || reach as usize > len || (!plan.packed_shifts && built.has_shift);
+                let special = forced || viewed.is_empty() || table_plan.every_slot || !table_plan.indexed.is_empty()
+                    || !table_plan.halves.is_empty() || !table_plan.half_dwords.is_empty();
+                let mut part = packing::Part::new(built, host.slot_generation, special);
+                let sample_base = inspect_tables.then(|| (built.chunk, built.offset, built.writes));
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -7300,17 +7318,14 @@ impl State {
                 if !viewed.is_empty() {
                     let id = list.id();
                     self.fed_slots.begin(id, self.part, live, host.slot_generation);
-                    if inspect_tables {
-                        self.scratch.view_sample.get_or_insert_with(Default::default)
-                            .begin(id, self.part, live, host.slot_generation);
-                    }
                 }
                 let mut created = 0;
                 for &(k, kind, record) in viewed.iter() {
                     // Same snapshot as the byte word. A twin replacement must
                     // never be mistaken for an offset into the fed heap.
                     let word = words.get(start + k as usize).copied().unwrap_or_default();
-                    let (word, made) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, (record, word))?;
+                    let (word, made, fed) = self.view_entry(list, host, heap_key, table + u64::from(k) * 32, kind, (record, word))?;
+                    part.fed &= fed;
                     created += u64::from(made);
                     if let Some(w) = words.get_mut(start + k as usize) {
                         *w = word;
@@ -7322,9 +7337,12 @@ impl State {
                         crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, created);
                     }
                 }
+                clean_own &= part.clean();
                 if let Some((fast, reused)) = sample_start
+                    && let Some(base) = sample_base
                     && let Some(sample) = &mut self.scratch.view_sample
                 {
+                    sample.packing.part(part, slot, base, len, viewed);
                     // Binding evidence only. Packed metadata cannot exclude
                     // an additional reader of the same slot in the shader.
                     let explicit = viewed.iter().all(|&(k, ..)| {
@@ -7365,7 +7383,17 @@ impl State {
         }
         // The stage's own lists, together.
         if !words.is_empty() {
-            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts)?;
+            // All Own tables share this put. Do not relax packing of the
+            // bases in stand() or of any subsequent cross-chunk copies.
+            clean_own &= !lone;
+            if inspect_tables && !lone && let Some(sample) = &mut self.scratch.view_sample {
+                let tables = sample.counts.tables.get_or_insert_with(Default::default);
+                clean_own = sample.packing.verify(
+                    &mut tables.1, words, host.shifts_held().filter(|_| plan.packed_shifts),
+                    clean_own, &self.table_slab, starts,
+                );
+            }
+            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts && !clean_own)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
@@ -7436,6 +7464,9 @@ impl State {
             }
         };
         if !lone {
+            if inspect_tables && clean_own && !words.is_empty() && let Some(sample) = &mut self.scratch.view_sample {
+                sample.packing.published(starts, &self.table_slab);
+            }
             made.extend(starts.iter().map(|p| (p.slot, (p.offset * 8) as u32)));
         }
         Some(host.gpu_handle(view))
@@ -7640,6 +7671,7 @@ impl State {
             }
             if changed {
                 (built.chunk, built.offset, built.has_shift) = self.put(list, heap_key, host, &built.words, true)?;
+                built.packed_generation = host.slot_generation;
             }
             (built.part, built.list, built.live, built.heap, built.writes) =
                 (self.part, list.id(), self.live.serial(), heap_key, writes);
@@ -7691,6 +7723,7 @@ impl State {
                     return None;
                 };
                 (built.chunk, built.offset, built.has_shift) = place;
+                built.packed_generation = host.slot_generation;
             }
             built.counts = now;
             return Some(());
@@ -8274,7 +8307,8 @@ impl State {
     /// `slot_views`); the view's
     /// memory made readable as `kind`, the layout's class of the entry. The
     /// null slot where the record names no view; None if no single slot is
-    /// free. The second result counts only newly made descriptors.
+    /// free. The second result counts newly made descriptors. Only the
+    /// third proves this is an immutable zero-shift FED slot.
     fn view_entry(
         &mut self,
         list: &HostList,
@@ -8283,7 +8317,7 @@ impl State {
         handle: u64,
         kind: ResourceType,
         snapshot: ([u64; 4], u32),
-    ) -> Option<(u32, bool)> {
+    ) -> Option<(u32, bool, bool)> {
         let _cost = record::span(RecordPart::View);
         let mut allocated = None;
         if kind == ResourceType::Srv
@@ -8302,7 +8336,7 @@ impl State {
                 if let Some(sample) = &mut self.scratch.view_sample {
                     sample.note(Some(srv.range()), !made);
                 }
-                return Some((index, made));
+                return Some((index, made, true));
             }
             // No slot at all, or the host declined the fast descriptor.
             // In the latter case the old path can fill this same slot.
@@ -8312,14 +8346,14 @@ impl State {
             sample.note(None, false);
         }
         let Some(view) = crate::descriptor::view(handle) else {
-            return Some((host.title_null(), false));
+            return Some((host.title_null(), false, false));
         };
         let index = allocated.or_else(|| self.single(heap_key, host))?;
         if let Some(resource) = host.make_held(index, &view) {
             self.held.push(HeldResource(resource));
         }
         readable(list, kind, &view, None, Some(&mut self.tex_reads), true);
-        Some((index, true))
+        Some((index, true, false))
     }
 
     /// A list's entry for `view`, at a place the shader moves halves

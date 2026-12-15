@@ -259,8 +259,50 @@ impl Drop for Feed {
     }
 }
 
+/// Per sampled list. A span is a whole contiguous Source::Own write.
 #[derive(Clone, Copy, Default)]
-pub(crate) struct Tables(pub [u32; 18]);
+pub(crate) struct Packing {
+    pub spans: u32,
+    pub words: u32,
+    pub plain_words: u32,
+    pub shift_words: u32,
+    pub generation_words: u32,
+    pub special_words: u32,
+    pub fallback_words: u32,
+    pub mixed_words: u32,
+    pub verified: u32,
+    pub mismatch: u32,
+    pub skipped: u32,
+    pub skipped_words: u32,
+    pub equal: u32,
+    pub equal_words: u32,
+    pub exact: u32,
+    pub exact_words: u32,
+    pub short: u32,
+    pub short_words: u32,
+    pub ready: u32,
+    pub ready_words: u32,
+}
+
+impl Packing {
+    fn report(self, issuer: u64, slot: usize) {
+        if self.spans != 0 {
+            emit(Row::Packing([
+                issuer, slot as u64,
+                self.spans.into(), self.words.into(), self.plain_words.into(),
+                self.shift_words.into(), self.generation_words.into(), self.special_words.into(),
+                self.fallback_words.into(), self.mixed_words.into(), self.verified.into(),
+                self.mismatch.into(), self.skipped.into(), self.skipped_words.into(),
+                self.equal.into(), self.equal_words.into(), self.exact.into(),
+                self.exact_words.into(), self.short.into(), self.short_words.into(),
+                self.ready.into(), self.ready_words.into(),
+            ]));
+        }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Tables(pub [u32; 18], pub Packing);
 impl Tables {
     pub(crate) fn note(
         &mut self,
@@ -328,6 +370,7 @@ impl Tables {
             *v = k.into();
         }
         emit(Row::TableProbe(row));
+        self.1.report(issuer, slot);
     }
 }
 

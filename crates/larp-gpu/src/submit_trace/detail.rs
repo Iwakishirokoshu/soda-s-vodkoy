@@ -447,6 +447,7 @@ pub(super) enum Row {
     CopyProbe([u64; 25]),
     DecodeProbe([u64; 13]),
     TableProbe([u64; 20]),
+    Packing([u64; 22]),
     StepProbe([u64; 24]),
     FeedProbe([u64; 5]),
     MixedProbe([u64; 12]),
@@ -477,6 +478,7 @@ pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#c\tgroup\tbefore\tbetween\tafter\tdirect\tthrough\tfailed\ttexture\towned_upload\tupload_via\towned_readback\tb2t\tt2b\tdirect_bytes\tthrough_bytes\tfed_src\tfed_dst\treadback_src\treadback_dst\tobject_src\tobject_dst\tbuffer_only_lists\tmixed_lists\tbuffer_only_ops\ttexture_only_lists")?;
     writeln!(w, "#b\tgroup\tbatches\ttemp\tkept\trepeat_temp\trepeat_kept\toutput_bytes\trepeat_bytes\tcross_kind\treused\tkept_failed\ttemp_failed\trehydrate")?;
     writeln!(w, "#d\tissuer\tslot0\tcopied\twords\twith_views\tview_words\tview_only\tview_only_words\tevery\tindexed\thalf\tbound_fed\tbound_words\tstatic_fed\tstatic_words\tstatic_entries\thits_only\thit_words\tone_view\tone_words")?;
+    writeln!(w, "#p\tissuer\tslot0\tspans\twords\tplain_words\tshift_words\tgeneration_words\tspecial_words\tfallback_words\tmixed_words\tverified\tmismatch\tskipped\tskipped_words\tequal\tequal_words\texact\texact_words\tshort\tshort_words\tready\tready_words")?;
     writeln!(w, "#s\tgroup\tplan\tblocked\tdeferred\tprelude\tlayouts\tcopyback\tlists\tcopy\tfill\trefresh\texact\trun\thost\thost_read\tgpu_write\tlists_refresh\tlists_gpu_write\tlists_deferred\tlists_layout\tlists_prelude\twait_read\twait_stale\treaders")?;
     writeln!(w, "#h\tgroup\tlock\toverlap\tunfinished\tattempts")?;
     writeln!(w, "#m\tgroup\tscatter\tprepared\tbad_scatter\ttaken\ttaken_conflict\theap\tdistinct_heap_dst\theap_src_is_dst\theap_src_shared\tother\tdma_conflict")?;
@@ -527,6 +529,7 @@ impl Row {
             Self::CopyProbe(v) => line(w, 'c', &v),
             Self::DecodeProbe(v) => line(w, 'b', &v),
             Self::TableProbe(v) => line(w, 'd', &v),
+            Self::Packing(v) => line(w, 'p', &v),
             Self::StepProbe(v) => line(w, 's', &v),
             Self::FeedProbe(v) => line(w, 'h', &v),
             Self::MixedProbe(v) => line(w, 'm', &v),
@@ -610,16 +613,17 @@ mod tests {
         header(&mut bytes, 10_000_000).unwrap();
         for row in [
             Row::CopyProbe([71; 25]), Row::DecodeProbe([71; 13]), Row::TableProbe([71; 20]),
+            Row::Packing([71; 22]),
             Row::StepProbe([71; 24]), Row::FeedProbe([71; 5]), Row::MixedProbe([71; 12]),
         ] {
             row.write(&mut bytes).unwrap();
         }
         let text = String::from_utf8(bytes).unwrap();
-        for tag in ['c', 'b', 'd', 's', 'h', 'm'] {
+        for tag in ['c', 'b', 'd', 'p', 's', 'h', 'm'] {
             let schema = text.lines().find(|line| line.starts_with(&format!("#{tag}\t"))).unwrap();
             let data = text.lines().find(|line| line.starts_with(&format!("{tag}\t71\t"))).unwrap();
             assert_eq!(schema.split('\t').count(), data.split('\t').count());
-            assert_eq!(schema.split('\t').nth(1), Some(if tag == 'd' { "issuer" } else { "group" }));
+            assert_eq!(schema.split('\t').nth(1), Some(if matches!(tag, 'd' | 'p') { "issuer" } else { "group" }));
         }
     }
 
