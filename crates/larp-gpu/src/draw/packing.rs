@@ -1,7 +1,7 @@
-//! The stage's own tables form one upload. Only omit shift packing for
-//! complete tables whose words are known to have zero alignment shifts.
+//! The stage's own tables form a single upload. Keep the original write if
+//! even one table has a word whose packed shift we cannot prove to be zero.
 use super::{Built, Placed, Source, TableSlab, Viewed, write_table_words};
-use crate::submit_trace::probe::{Packing, Segments};
+use crate::submit_trace::probe::Packing;
 use std::sync::atomic::AtomicU8;
 
 #[derive(Clone, Copy)]
@@ -33,61 +33,6 @@ impl Part {
     }
 }
 
-// Coalesce contiguous clean pieces, even if a resident table sits
-// between them in the binding order. Only Own consumes words here.
-#[inline]
-fn runs(starts: &[Placed]) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-    let mut pieces = starts
-        .iter()
-        .filter_map(|p| match p.source {
-            Source::Own(at) if p.plain => Some(at..at + p.len),
-            _ => None,
-        })
-        .peekable();
-    std::iter::from_fn(move || {
-        let mut run = pieces.next()?;
-        while let Some(next) = pieces.next_if(|next| run.end == next.start) {
-            run.end = next.end;
-        }
-        Some(run)
-    })
-}
-
-pub(super) const MIN_WORDS: usize = 32;
-
-/// Write the same combined allocation in order. Short clean runs stay
-/// in the surrounding packed range. No write targets a previous allocation.
-///
-/// # Safety
-/// As for write_table_words: dst has raw.len() writable, disjoint words.
-/// starts describes the current raw data in ascending Own order.
-#[inline]
-pub(super) unsafe fn write_mixed(
-    dst: *mut u32,
-    raw: &[u32],
-    shifts: &[AtomicU8],
-    starts: &[Placed],
-) {
-    let mut at = 0;
-    for run in runs(starts).filter(|r| r.len() >= MIN_WORDS) {
-        let packed = &raw[at..run.start];
-        let plain = &raw[run.clone()];
-        // SAFETY: both slices are in bounds and use matching offsets
-        // in the disjoint output. The two ranges touch but never overlap.
-        unsafe {
-            if !packed.is_empty() {
-                write_table_words(dst.add(at), packed, Some(shifts), true);
-            }
-            std::ptr::copy_nonoverlapping(plain.as_ptr(), dst.add(run.start), plain.len());
-        }
-        at = run.end;
-    }
-    if at < raw.len() {
-        // SAFETY: this is the remaining disjoint suffix.
-        unsafe { write_table_words(dst.add(at), &raw[at..], Some(shifts), true) };
-    }
-}
-
 // Everything below is limited to lists selected by sample_views. Only
 // counts leave the worker. Compare CPU words, never read mapped scratch.
 #[derive(Default, PartialEq)]
@@ -103,7 +48,6 @@ pub(super) struct Sample {
     current: Key,
     previous: Key,
     words: Vec<u32>,
-    segmented: Vec<u32>,
     prior: bool,
     valid: bool,
     slab: (usize, u64, u32),
@@ -217,67 +161,6 @@ impl Sample {
         true
     }
 
-    /// Compare a proposed split with a complete packed CPU write before
-    /// selecting the upload path. Mixed spans never seed the reuse probe.
-    pub(super) fn verify_mixed(
-        &mut self,
-        counts: &mut Segments,
-        raw: &[u32],
-        shifts: &[AtomicU8],
-        starts: &[Placed],
-        clean_words: usize,
-    ) -> bool {
-        counts.mixed += 1;
-        counts.mixed_words += raw.len() as u32;
-        counts.clean_parts += starts.iter().filter(|p| p.plain).count() as u32;
-        counts.clean_words += clean_words as u32;
-        let (mut spans, mut words, mut reads) = (0, 0, 0);
-        for run in runs(starts) {
-            let n = run.len() as u32;
-            counts.runs += 1;
-            let (freq, size) = match n {
-                0..16 => (&mut counts.sub16, &mut counts.sub16_words),
-                16..32 => (&mut counts.n16, &mut counts.w16),
-                32..64 => (&mut counts.n32, &mut counts.w32),
-                64..128 => (&mut counts.n64, &mut counts.w64),
-                _ => (&mut counts.n128, &mut counts.w128),
-            };
-            *freq += 1;
-            *size += n;
-            if run.len() >= MIN_WORDS {
-                spans += 1;
-                words += n;
-                reads += raw[run]
-                    .iter()
-                    .filter(|&&w| {
-                        w & larp_shader::emit::BYTES_IN_HEAP == 0 && (w as usize) < shifts.len()
-                    })
-                    .count() as u32;
-            }
-        }
-        counts.attempted += u32::from(clean_words >= MIN_WORDS);
-        if words == 0 {
-            return false;
-        }
-        counts.verified += 1;
-        self.words.resize(raw.len(), 0);
-        self.segmented.resize(raw.len(), 0);
-        // SAFETY: two disjoint CPU buffers sized for the complete span.
-        unsafe {
-            write_table_words(self.words.as_mut_ptr(), raw, Some(shifts), true);
-            write_mixed(self.segmented.as_mut_ptr(), raw, shifts, starts);
-        }
-        if self.words != self.segmented {
-            counts.mismatch += 1;
-            return false;
-        }
-        counts.saved_spans += 1;
-        counts.saved_runs += spans;
-        counts.saved_words += words;
-        counts.saved_reads += reads;
-        true
-    }
-
     pub(super) fn published(&mut self, starts: &[Placed], slab: &TableSlab) {
         self.valid = true;
         // Count a currently reachable contiguous previous placement only.
@@ -333,7 +216,6 @@ mod tests {
     fn own() -> Placed {
         Placed {
             slot: 0,
-            plain: true,
             source: Source::Own(0),
             len: 3,
             chunk: 12,
@@ -363,7 +245,7 @@ mod tests {
     }
 
     #[test]
-    fn a_single_rejection_disables_whole_span_copy_in_either_order() {
+    fn a_single_rejection_keeps_the_whole_span_packed_in_either_order() {
         let mut s = Sample::default();
         let mut c = Packing::default();
         for bad in [
@@ -443,7 +325,6 @@ mod tests {
             table(s, clean(), base, index);
             let other = Placed {
                 slot: 1,
-                plain: false,
                 source: Source::Table(At::Slot(1)),
                 len: 4,
                 chunk: if away { 90 } else { 12 },
@@ -495,135 +376,5 @@ mod tests {
         }
         assert_eq!((c.equal, c.exact, c.short, c.ready), (2, 2, 0, 0));
         assert_eq!((c.skipped_words, c.exact_words), (24, 12));
-    }
-
-    fn piece(at: usize, len: usize, plain: bool) -> Placed {
-        Placed {
-            source: Source::Own(at),
-            len,
-            plain,
-            ..own()
-        }
-    }
-
-    #[test]
-    fn only_own_words_define_adjacency_and_the_threshold_applies_after_merging() {
-        let starts = [
-            piece(0, 7, false),
-            piece(7, 15, true),
-            Placed {
-                source: Source::Table(At::Slot(1)),
-                len: 150,
-                plain: false,
-                ..own()
-            },
-            piece(22, 17, true),
-            piece(39, 3, false),
-            piece(42, 31, true),
-        ];
-        assert_eq!(runs(&starts).collect::<Vec<_>>(), [7..39, 42..73]);
-        let mut s = Sample::default();
-        let mut c = Segments::default();
-        let mut raw = [0; 73];
-        raw[6] = 1;
-        raw[7] = larp_shader::emit::BYTES_IN_HEAP | 1;
-        raw[8] = u32::MAX >> 3; // no shift entry
-        raw[39] = 2;
-        let shifts = [AtomicU8::new(0), AtomicU8::new(4), AtomicU8::new(12)];
-        assert!(s.verify_mixed(&mut c, &raw, &shifts, &starts, 63));
-        assert_eq!(
-            (c.clean_parts, c.runs, c.n16, c.n32, c.clean_words),
-            (3, 2, 1, 1, 63)
-        );
-        assert_eq!((c.saved_words, c.saved_runs, c.saved_reads), (32, 1, 30));
-        assert_eq!(s.segmented[6], 1 | (4 << 27));
-        assert_eq!(s.segmented[39], 2 | (12 << 27));
-        assert_eq!(s.segmented[7], raw[7]);
-    }
-
-    #[test]
-    fn separate_short_runs_stay_packed_and_count_no_savings() {
-        let starts = [piece(0, 18, true), piece(18, 1, false), piece(19, 18, true)];
-        let mut raw = [0; 37];
-        raw[18] = 1;
-        let shifts = [AtomicU8::new(0), AtomicU8::new(8)];
-        let mut s = Sample::default();
-        let mut c = Segments::default();
-        assert!(!s.verify_mixed(&mut c, &raw, &shifts, &starts, 36));
-        assert_eq!(
-            (c.attempted, c.verified, c.saved_words, c.w16),
-            (1, 0, 0, 36)
-        );
-        let mut dst = [u32::MAX; 37];
-        unsafe { write_mixed(dst.as_mut_ptr(), &raw, &shifts, &starts) };
-        raw[18] |= 8 << 27;
-        assert_eq!(dst, raw);
-    }
-
-    #[test]
-    fn incorrect_clean_certificate_for_one_segment_falls_back_before_upload() {
-        let mut s = Sample::default();
-        let mut c = Segments::default();
-        let mut raw = [0; 68];
-        raw[32] = 1;
-        raw[40] = 1;
-        let starts = [piece(0, 32, true), piece(32, 4, false), piece(36, 32, true)];
-        let shifts = [AtomicU8::new(0), AtomicU8::new(4)];
-        assert!(!s.verify_mixed(&mut c, &raw, &shifts, &starts, 64));
-        assert_eq!(
-            (c.verified, c.mismatch, c.saved_runs, c.saved_words),
-            (1, 1, 0, 0)
-        );
-        assert_ne!(s.words[40], s.segmented[40]);
-        raw[40] = 0;
-        assert!(s.verify_mixed(&mut c, &raw, &shifts, &starts, 64));
-        assert_eq!(
-            (c.verified, c.mismatch, c.saved_runs, c.saved_words),
-            (2, 1, 2, 64)
-        );
-    }
-
-    #[test]
-    fn segmented_writer_matches_full_packing_across_boundaries_and_preserves_guards() {
-        let shifts = [
-            AtomicU8::new(0),
-            AtomicU8::new(4),
-            AtomicU8::new(8),
-            AtomicU8::new(12),
-        ];
-        let sizes = [1, 8, 15, 16, 31, 32, 33, 63, 64, 127, 128, 173];
-        let mut value = 9u32;
-        let mut next = || {
-            value = value.wrapping_mul(1664525).wrapping_add(1013904223);
-            value >> 8
-        };
-        for _ in 0..4096 {
-            let mut raw = Vec::new();
-            let mut starts = Vec::new();
-            for _ in 0..1 + next() % 8 {
-                let plain = next() % 2 == 0;
-                let len = sizes[next() as usize % sizes.len()];
-                starts.push(piece(raw.len(), len, plain));
-                for _ in 0..len {
-                    let x = next();
-                    let word = match x % 7 {
-                        0 => larp_shader::emit::BYTES_IN_HEAP | x,
-                        1 => 1234567,
-                        _ if plain => 0,
-                        _ => x % 4,
-                    };
-                    raw.push(word);
-                }
-            }
-            let mut reference = vec![0; raw.len()];
-            let mut got = vec![u32::MAX; raw.len() + 2];
-            unsafe {
-                write_table_words(reference.as_mut_ptr(), &raw, Some(&shifts), true);
-                write_mixed(got.as_mut_ptr().add(1), &raw, &shifts, &starts);
-            }
-            assert_eq!(got[0], u32::MAX);
-            assert_eq!(got[raw.len() + 1], u32::MAX);
-            assert_eq!(reference, got[1..raw.len() + 1]);
-        }
     }
 }

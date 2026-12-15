@@ -1624,8 +1624,6 @@ enum At {
 /// where they lie.
 struct Placed {
     slot: u8,
-    /// Clean Own table, eligible for a plain copy in the initial upload.
-    plain: bool,
     source: Source,
     len: usize,
     chunk: usize,
@@ -7151,7 +7149,7 @@ impl State {
             sample.begin(list.id(), self.part, live, host.slot_generation);
             sample.packing.begin(compute);
         }
-        let mut clean_words = 0usize;
+        let mut clean_own = true;
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7272,7 +7270,7 @@ impl State {
                 );
             }
             if twins.is_empty() && viewed.is_empty() && reach as usize <= len && (plan.packed_shifts || !built.has_shift) {
-                starts.push(Placed { slot, plain: false, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
+                starts.push(Placed { slot, source: Source::Table(at), len, chunk: built.chunk, offset: built.offset });
             } else {
                 if reach > built.count {
                     once!(
@@ -7339,8 +7337,7 @@ impl State {
                         crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, created);
                     }
                 }
-                let plain = part.clean();
-                clean_words += usize::from(plain) * len;
+                clean_own &= part.clean();
                 if let Some((fast, reused)) = sample_start
                     && let Some(base) = sample_base
                     && let Some(sample) = &mut self.scratch.view_sample
@@ -7357,7 +7354,7 @@ impl State {
                         explicit, !table_plan.indexed.is_empty(), table_plan.every_slot, !table_plan.halves.is_empty(),
                     );
                 }
-                starts.push(Placed { slot, plain, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
+                starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }
             // Diagnostics: the constant views in the heap view this stage
             // reads past their size (`crate::constcheck::read_past`).
@@ -7382,32 +7379,21 @@ impl State {
         let lone = starts.is_empty();
         if lone {
             words.push(host.title_null());
-            starts.push(Placed { slot: 0, plain: false, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
+            starts.push(Placed { slot: 0, source: Source::Own(0), len: 1, chunk: 0, offset: 0 });
         }
-        // Keep all Own tables in one allocation. Only the initial write
-        // changes. stand() and cross-chunk copies keep their original path.
-        let mut clean_own = clean_words == words.len();
+        // The stage's own lists, together.
         if !words.is_empty() {
-            let shifts = host.shifts_held().filter(|_| plan.packed_shifts);
-            let mixed = clean_words != 0 && !clean_own;
-            let mut split = mixed && clean_words >= packing::MIN_WORDS;
+            // All Own tables share this put. Do not relax packing of the
+            // bases in stand() or of any subsequent cross-chunk copies.
+            clean_own &= !lone;
             if inspect_tables && !lone && let Some(sample) = &mut self.scratch.view_sample {
-                let counts = &mut sample.counts.tables.get_or_insert_with(Default::default).1;
-                clean_own = sample.packing.verify(counts, words, shifts, clean_own, &self.table_slab, starts);
-                if mixed && let Some(shifts) = shifts {
-                    split = sample.packing.verify_mixed(&mut counts.segments, words, shifts, starts, clean_words);
-                }
+                let tables = sample.counts.tables.get_or_insert_with(Default::default);
+                clean_own = sample.packing.verify(
+                    &mut tables.1, words, host.shifts_held().filter(|_| plan.packed_shifts),
+                    clean_own, &self.table_slab, starts,
+                );
             }
-            let (chunk, offset, to) = self.place(list, heap_key, host, words.len())?;
-            // SAFETY: the allocation holds words.len() disjoint writable
-            // words. The Own ranges in starts partition that same span.
-            unsafe {
-                if split && let Some(shifts) = shifts {
-                    packing::write_mixed(to, words, shifts, starts);
-                } else {
-                    write_table_words(to, words, shifts, !clean_own);
-                }
-            }
+            let (chunk, offset, _) = self.put(list, heap_key, host, words, plan.packed_shifts && !clean_own)?;
             for p in starts.iter_mut() {
                 if let Source::Own(start) = p.source {
                     (p.chunk, p.offset) = (chunk, offset + start as u64 * 4);
