@@ -1,10 +1,10 @@
 # Soda × Vodka
 
-**[Обновить SV.5 до SV.6](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.4-sv.6/Soda-Vodka-Windows-UPDATE.zip)** — закройте игру и лаунчер, распакуйте содержимое ZIP рядом с `START.cmd` с заменой файлов.
+**[Обновить SV.5 или SV.6 до SV.7](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.4-sv.7/Soda-Vodka-Windows-UPDATE.zip)** — закройте игру и лаунчер, распакуйте содержимое ZIP рядом с `START.cmd` с заменой файлов.
 
-**[Скачать Windows FULL с управлением Vodka и стилями DLSS 5](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.4-sv.6/Soda-Vodka-Windows-FULL.zip)** — распакуйте и запустите `START.cmd`.
+**[Скачать Windows FULL с управлением Vodka и стилями DLSS 5](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.4-sv.7/Soda-Vodka-Windows-FULL.zip)** — распакуйте и запустите `START.cmd`.
 
-**[Kerosene 0.12.0-alpha для сюжетного режима](https://github.com/Iwakishirokoshu/soda-s-vodkoy/releases/download/v1.1.4-sv.6/Soda-Vodka-Kerosene-0.12.0-alpha-RU.zip)** · [Установка и отключение](docs/kerosene-ru.md). Отдельное дополнение для SV.6. В UPDATE уже есть перевод для установленного Kerosene 0.12.0-alpha. Откройте F4 → Settings → Language → Русский и перезапустите игру. Для сборки архива выполните `python tools/package-kerosene.py`.
+**Kerosene 0.12.0-alpha с русским переводом включён в оба архива.** Только для сюжетного режима офлайн. F4 открывает меню. Чтобы отключить его, выключите Kerosene.asi на вкладке «Моды» до запуска игры. [Обновление и отключение](docs/kerosene-ru.md).
 
 **[Сборка и установка лаунчера с DLSS 5 на Windows](docs/soda-launcher-ru.md)** · [Исходники лаунчера](launcher) · [Скрипт сборки](tools/build-soda-launcher.ps1)
 

@@ -1,4 +1,4 @@
-"""Build the optional Kerosene add-on without running upstream installers."""
+"""Build a Windows bundle or a standalone Kerosene add-on without running upstream installers."""
 import argparse
 import hashlib
 import io
@@ -49,7 +49,22 @@ def russian_locale(files):
     return ("\n".join(lines) + "\n").encode("utf-8")
 
 
-def package(raw, output):
+def bundle(base, files):
+    with ZipFile(base) as src:
+        data = {n: src.read(n) for n in src.namelist() if not n.endswith("/")}
+    prefix = "Soda-Vodka/" if "Soda-Vodka/START.cmd" in data else ""
+    if prefix + "bin/larp.exe" not in data:
+        raise ValueError("Expected a Soda x Vodka FULL or UPDATE archive")
+    if prefix:
+        files["bin/mods/Kerosene/settings.ini"] = b"language=ru-RU\r\n"
+    for name, content in files.items():
+        if prefix + name + ".disabled" in data:
+            raise ValueError(f"Disabled copy in base archive: {name}")
+        data[prefix + name] = content
+    return data
+
+
+def package(raw, output, base=None):
     if hashlib.sha256(raw).hexdigest() != SHA256:
         raise ValueError("Unexpected Kerosene archive SHA-256")
     files = {"Kerosene-RU.md": (ROOT / "docs/kerosene-ru.md").read_bytes()}
@@ -70,6 +85,10 @@ def package(raw, output):
         if not files.get("bin/mods/" + name):
             raise ValueError(f"Missing {name}")
     files["bin/mods/Kerosene/locales/ru-RU.ini"] = russian_locale(files)
+    if base:
+        if base.resolve() == output.resolve():
+            raise ValueError("Use a separate output path")
+        files = bundle(base, files)
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "w") as target:
         for name, data in sorted(files.items()):
@@ -82,6 +101,7 @@ def package(raw, output):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", type=Path, help="Bundle with a Soda x Vodka Windows FULL or UPDATE ZIP")
     parser.add_argument("--source", type=Path, help="Use a previously downloaded larp ZIP")
     parser.add_argument("--output", type=Path, default=ROOT / "target" / f"Soda-Vodka-Kerosene-{VERSION}-RU.zip")
     args = parser.parse_args()
@@ -90,4 +110,4 @@ if __name__ == "__main__":
     else:
         with urlopen(URL, timeout=60) as download:
             raw = download.read(8 * 1024 * 1024)
-    package(raw, args.output)
+    package(raw, args.output, args.base)
