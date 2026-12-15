@@ -1498,7 +1498,8 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
     } else {
         list.note_op(|| format!("title copy {src:#x} -> {dst:#x} ({len:#x} bytes) on the card, from a buffer object's copy"));
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    let (before, after) = crate::barriers::scoped_copy::pair(list, host, &from, &to);
+    crate::barriers::wait(list, before);
     // SAFETY: an open list; the ranges lie in the live buffers (checked
     // above), which the list keeps.
     unsafe {
@@ -1518,14 +1519,14 @@ fn copy_owned(list: &crate::host::HostList, dst: u64, src: u64, len: u64) -> boo
             )]);
             crate::barriers::wait(list, crate::barriers::Wait::CopyBetween);
             list.list.CopyBufferRegion(&to.buffer, into, &through, 0, len);
-            list.probes.buffer(true, len, &from, &to);
+            list.probes.buffer(true, len, &from, &to, false);
             list.keep(&through);
         } else {
             list.list.CopyBufferRegion(&to.buffer, into, &from.buffer, at, len);
-            list.probes.buffer(false, len, &from, &to);
+            list.probes.buffer(false, len, &from, &to, before == crate::barriers::Wait::FedBefore);
         }
     }
-    crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
+    crate::barriers::wait(list, after);
     true
 }
 

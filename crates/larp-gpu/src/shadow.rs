@@ -136,6 +136,9 @@ pub(crate) struct Shadow {
     /// ([`Shadow::owned`]). `buffer` is in the card's memory and the only
     /// holder of the bytes; `data` is null and nothing is copied either way.
     owned: bool,
+    /// Host backing of owned_copy only. Unknown for windows, pieces and
+    /// other kinds. The actual placement matters if pool creation failed.
+    isolated: Option<bool>,
     /// Of such a copy: a buffer of the write-combined heap the GPU owns from
     /// its creation to its release (`crate::wcheap`), not the alias pool.
     taken: bool,
@@ -2328,6 +2331,7 @@ impl Shadow {
             window: false,
             mapped: false,
             owned: false,
+            isolated: None,
             taken: false,
             pieces: false,
             fed: false,
@@ -2388,6 +2392,7 @@ impl Shadow {
         // Else placed with other copies (`crate::ownedslab`), zeroed as a
         // committed buffer is.
         let mut slab = None;
+        let isolated = pooled.is_none();
         let pooled = pooled.or_else(|| {
             let (heap, offset, placed) = crate::ownedslab::place(size, crate::ownedslab::CopyKind::Owned)?;
             let buffer = host()?
@@ -2416,6 +2421,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.window = window;
         shadow.owned = true;
+        shadow.isolated = (!window).then_some(isolated);
         shadow.slab = slab;
         shadow.taken = !window && crate::regions::in_taken(start as usize, len as usize);
         OWNED_LIVE[0].fetch_add(1, Ordering::Relaxed);
@@ -2444,6 +2450,12 @@ impl Shadow {
     /// their bytes too, and the layer's readers read them there.
     pub(crate) fn owned(&self) -> bool {
         self.owned && self.uploaded.is_none() && !self.fed
+    }
+
+    /// Some(true) only for a committed or never-reused ownedslab range.
+    /// The alias pool is Some(false). Anything else is unclassified.
+    pub(crate) fn isolated_copy_target(&self) -> Option<bool> {
+        if self.readback.is_some() { None } else { self.isolated }
     }
 
     /// The title's graphics heap fed (`crate::heapfeed`): a buffer in the
@@ -5861,6 +5873,61 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires native D3D12 DXR 1.1 and LARP_SCOPED_COPY_BARRIER=1"]
+    fn scoped_fed_copy_round_trip() {
+        use crate::barriers::{self, Wait};
+        use crate::hostmem::Pool;
+        use windows::core::Interface;
+        use windows::Win32::Graphics::Direct3D12::ID3D12InfoQueue;
+        const LEN: u64 = 65536;
+        let host = host().expect("hardware adapter");
+        let from = Shadow::fed_copy(0x10000000, LEN).unwrap();
+        let mut to = Shadow::owned_copy(0x20000000, LEN, false).unwrap();
+        let list = host.new_list().unwrap();
+        let pair = |dst: &Shadow| barriers::scoped_copy::pair(&list, host, &from, dst);
+        assert_eq!(to.isolated_copy_target(), Some(true));
+        to.isolated = Some(false);
+        assert!(pair(&to) == (Wait::CopyBefore, Wait::CopyAfter));
+        to.isolated = Some(true);
+        assert!(pair(&from) == (Wait::CopyBefore, Wait::CopyAfter));
+        let (before,after) = pair(&to);
+        assert!(before == Wait::FedBefore && after == Wait::FedAfter);
+        let debug = host.device.cast::<ID3D12InfoQueue>().is_ok();
+        eprintln!("DXR {:?}, debug queue {debug}, mapped FED {}, scoped pair selected",
+            crate::host::raytracing_tier(&host.device), from.fed_mapping().is_some());
+        let target = host.read_back_buffer(Pool::ReadBack, LEN).unwrap();
+        let (upload, ptr) = host.upload_buffer(Pool::Upload, LEN).unwrap();
+        let data: Vec<u32> = (0..(LEN/4) as u32).map(|i| i.wrapping_mul(0x8123_abcd)).collect();
+        // SAFETY: mapped for LEN bytes. Both copies live through execute.
+        unsafe {
+            std::ptr::copy_nonoverlapping(data.as_ptr().cast::<u8>(), ptr.cast::<u8>(), LEN as usize);
+            upload.Unmap(0, None);
+            list.list.CopyBufferRegion(&from.buffer,0,&upload,0,LEN);
+        }
+        // Exercise repeated writes to the same destination followed by
+        // another copy consuming it, including a non-zero source offset.
+        for at in [0, LEN / 2] {
+            barriers::wait(&list,before);
+            // SAFETY: open list, disjoint resources and in-bounds ranges.
+            unsafe { list.list.CopyBufferRegion(&to.buffer,0,&from.buffer,at,LEN/2) };
+            barriers::wait(&list,after);
+            unsafe { list.list.CopyBufferRegion(&target,at,&to.buffer,0,LEN/2) };
+        }
+        list.close();
+        assert_eq!(host.log_messages(),None);
+        host.execute(&[&list]);
+        assert_eq!(host.log_messages(),None);
+        // SAFETY: execute waited. Read only the initialized range while mapped.
+        unsafe {
+            host.device.GetDeviceRemovedReason().unwrap();
+            let mut mapped = std::ptr::null_mut();
+            target.Map(0, None, Some(&mut mapped)).unwrap();
+            assert_eq!(std::slice::from_raw_parts(mapped.cast::<u32>(),data.len()),data);
+            target.Unmap(0,None);
+        }
+    }
 
     #[test]
     fn indirect_span_respects_skipped_aliases_next_start_end_and_generation() {

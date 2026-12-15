@@ -444,7 +444,7 @@ impl SrvCounts {
 }
 
 pub(super) enum Row {
-    CopyProbe([u64; 25]),
+    CopyProbe([u64; 29]),
     DecodeProbe([u64; 13]),
     TableProbe([u64; 20]),
     Packing([u64; 22]),
@@ -475,7 +475,7 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
-    writeln!(w, "#c\tgroup\tbefore\tbetween\tafter\tdirect\tthrough\tfailed\ttexture\towned_upload\tupload_via\towned_readback\tb2t\tt2b\tdirect_bytes\tthrough_bytes\tfed_src\tfed_dst\treadback_src\treadback_dst\tobject_src\tobject_dst\tbuffer_only_lists\tmixed_lists\tbuffer_only_ops\ttexture_only_lists")?;
+    writeln!(w, "#c\tgroup\tbefore\tbetween\tafter\tdirect\tthrough\tfailed\ttexture\towned_upload\tupload_via\towned_readback\tb2t\tt2b\tdirect_bytes\tthrough_bytes\tfed_src\tfed_dst\treadback_src\treadback_dst\tobject_src\tobject_dst\tbuffer_only_lists\tmixed_lists\tbuffer_only_ops\ttexture_only_lists\tfed_scoped\tfed_pool\tfed_unknown\tfed_full")?;
     writeln!(w, "#b\tgroup\tbatches\ttemp\tkept\trepeat_temp\trepeat_kept\toutput_bytes\trepeat_bytes\tcross_kind\treused\tkept_failed\ttemp_failed\trehydrate")?;
     writeln!(w, "#d\tissuer\tslot0\tcopied\twords\twith_views\tview_words\tview_only\tview_only_words\tevery\tindexed\thalf\tbound_fed\tbound_words\tstatic_fed\tstatic_words\tstatic_entries\thits_only\thit_words\tone_view\tone_words")?;
     writeln!(w, "#p\tissuer\tslot0\tspans\twords\tplain_words\tshift_words\tgeneration_words\tspecial_words\tfallback_words\tmixed_words\tverified\tmismatch\tskipped\tskipped_words\tequal\tequal_words\texact\texact_words\tshort\tshort_words\tready\tready_words")?;
@@ -612,7 +612,7 @@ mod tests {
         let mut bytes = Vec::new();
         header(&mut bytes, 10_000_000).unwrap();
         for row in [
-            Row::CopyProbe([71; 25]), Row::DecodeProbe([71; 13]), Row::TableProbe([71; 20]),
+            Row::CopyProbe([71; 29]), Row::DecodeProbe([71; 13]), Row::TableProbe([71; 20]),
             Row::Packing([71; 22]),
             Row::StepProbe([71; 24]), Row::FeedProbe([71; 5]), Row::MixedProbe([71; 12]),
         ] {

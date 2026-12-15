@@ -44,8 +44,13 @@ pub(crate) enum Op {
     ReadbackDst,
     UploadedSrc,
     UploadedDst,
+    FedScoped,
+    FedPool,
+    FedUnknown,
+    FedFull,
 }
-const COPY: usize = 20;
+const COPY_BASE: usize = 20;
+const COPY: usize = 24;
 const RT: usize = 12;
 #[derive(Default)]
 pub(crate) struct List(OnceLock<Box<[AtomicU64; COPY + RT]>>);
@@ -68,6 +73,7 @@ impl List {
         n: u64,
         from: &crate::shadow::Shadow,
         to: &crate::shadow::Shadow,
+        scoped: bool,
     ) {
         if !enabled() {
             return;
@@ -81,6 +87,15 @@ impl List {
             } as usize,
             n,
         );
+        if from.fed() {
+            let kind = match (scoped, to.isolated_copy_target()) {
+                (true, _) => Op::FedScoped,
+                (_, Some(false)) => Op::FedPool,
+                (_, None) => Op::FedUnknown,
+                (_, Some(true)) => Op::FedFull,
+            };
+            self.add(kind as usize, 1);
+        }
         for (op, v) in [
             (Op::FedSrc, from.fed()),
             (Op::FedDst, to.fed()),
@@ -151,7 +166,7 @@ impl Decode {
 pub(crate) struct Group {
     pub id: u64,
     pub sample: bool,
-    copies: [u64; 25],
+    copies: [u64; 29],
     rt: [u64; 13],
     pub times: [u64; 24],
 }
@@ -181,7 +196,7 @@ impl Group {
         let Some(a) = list.0.get() else { return };
         let mut buffer = 0;
         let mut texture = 0;
-        for (i, x) in a[..COPY].iter().enumerate() {
+        for (i, x) in a[..COPY_BASE].iter().enumerate() {
             let n = x.load(Relaxed);
             self.copies[1 + i] += n;
             match i {
@@ -197,6 +212,11 @@ impl Group {
             }
         } else if texture > 0 {
             self.copies[24] += 1;
+        }
+        // Preserve the original c columns and append FED coverage after
+        // the four per-list aggregates. Replays use the recorded decision.
+        for (v, x) in self.copies[25..].iter_mut().zip(&a[COPY_BASE..COPY]) {
+            *v += x.load(Relaxed);
         }
         for (i, x) in a[COPY..].iter().enumerate() {
             self.rt[1 + i] += x.load(Relaxed);
@@ -471,6 +491,27 @@ mod tests {
         assert_eq!(&t.0[11..], &[2, 48, 3, 1, 32, 1, 16]);
     }
     #[test]
+    fn fed_copy_scope_counts_survive_replay_without_touching_rt_or_list_totals() {
+        let l = List::default();
+        l.add(Op::Buffer as usize, 10);
+        l.add(Op::FedSrc as usize, 10);
+        l.add(Op::FedScoped as usize, 4);
+        l.add(Op::FedPool as usize, 3);
+        l.add(Op::FedUnknown as usize, 2);
+        l.add(Op::FedFull as usize, 1);
+        l.add(COPY, 7);
+        let mut g = Group { id: 1, ..Default::default() };
+        g.list(&l);
+        g.list(&l);
+        l.reset();
+        g.list(&l);
+        assert_eq!(&g.copies[21..], &[2, 0, 20, 0, 8, 6, 4, 2]);
+        assert_eq!(g.copies[15], 20);
+        assert_eq!(g.rt[1], 14);
+        g.id = 0;
+    }
+
+    #[test]
     fn mixed_list_and_replay_survive_until_clear() {
         let l = List::default();
         l.add(Op::Buffer as usize, 2);
@@ -480,10 +521,10 @@ mod tests {
             ..Default::default()
         };
         g.list(&l);
-        assert_eq!(&g.copies[21..], &[1, 0, 3, 0]);
+        assert_eq!(&g.copies[21..25], &[1, 0, 3, 0]);
         l.add(Op::TextureBuffer as usize, 1);
         g.list(&l);
-        assert_eq!(&g.copies[21..], &[1, 1, 3, 0]);
+        assert_eq!(&g.copies[21..25], &[1, 1, 3, 0]);
         assert_eq!(g.copies[4], 4);
         l.reset();
         g.list(&l);
