@@ -228,7 +228,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -508,6 +508,9 @@ struct Mips {
 static MIPS: Mutex<Option<Mips>> = Mutex::new(None);
 
 fn with_mips<R>(f: impl FnOnce(&mut Mips) -> R) -> R {
+    // Before the lock: the thread that makes textures ahead is started by
+    // the run's first call here, not under the locks at its first texture.
+    ahead_thread();
     let mut g = MIPS.lock().unwrap_or_else(|e| e.into_inner());
     f(g.get_or_insert_with(Mips::default))
 }
@@ -544,10 +547,12 @@ impl<T> PendingOps<T> {
     }
 
     /// Register any change to the handle and append its operations under the same lock as the drain.
-    fn publish(&self, ops: impl IntoIterator<Item = T>, register: impl FnOnce()) {
+    fn publish(&self, ops: impl IntoIterator<Item = T>, register: impl FnOnce(), appended: impl FnOnce(&[T])) {
         let mut queued = self.ops.lock().unwrap_or_else(|e| e.into_inner());
         register();
+        let from = queued.len();
         queued.extend(ops);
+        appended(&queued[from..]);
         if !queued.is_empty() {
             self.has_ops.store(true, Release);
         }
@@ -565,6 +570,100 @@ impl<T> PendingOps<T> {
 
 static OPS: PendingOps<Op> = PendingOps::new();
 
+/// Hand off only the newly published batch, under the same lock as take().
+fn schedule_ahead(ops: &[Op]) {
+    let mut last: Option<&Arc<Hosted>> = None;
+    for op in ops {
+        let hosted = match op {
+            Op::Upload { into, .. } | Op::Copy { into, .. } => into,
+            Op::Shows { hosted, .. } => hosted,
+        };
+        // (A change's upload or copies and its showing name one texture.)
+        if last.is_none_or(|l| !Arc::ptr_eq(l, hosted)) {
+            ahead(hosted);
+        }
+        last = Some(hosted);
+    }
+}
+
+/// Places held for the thread that makes textures ahead.
+const AHEAD_PLACES: usize = 16384;
+
+/// Has the thread `larp-mips-ahead` make `hosted`'s texture before the
+/// drain that sends its copies needs it, so the submitting thread finds it
+/// made (`Host::mips_send`). Does not wait for a place in the thread's
+/// queue, nor for the thread to make anything: with no place left
+/// ([`ahead_no_place`] counts it), or no thread, the drain makes it as
+/// before. The hand-over itself is the channel's (`try_send`): it shares
+/// the channel's synchronization with the thread's receive and wakes the
+/// thread if it sleeps, so it is short, not free. It is sent as a `Weak`,
+/// so a texture let go before the thread reaches it is not made and lives
+/// no longer.
+///
+/// Lock order: called under the handles' lock and the queue's ([`OPS`]);
+/// the channel is used last and only for the hand-over. The thread takes
+/// neither the handles' lock nor the queue's: it holds no lock of this
+/// module while it makes a texture.
+fn ahead(hosted: &Arc<Hosted>) {
+    if hosted.settled() {
+        return;
+    }
+    if let Some(send) = ahead_thread()
+        && let Err(std::sync::mpsc::TrySendError::Full(_)) = send.try_send(Arc::downgrade(hosted))
+    {
+        AHEAD_NO_PLACE.fetch_add(1, Relaxed);
+    }
+}
+
+/// The hand-over to the thread `larp-mips-ahead` ([`ahead`]), which the
+/// first call starts: `None` when it could not be started. [`with_mips`]
+/// calls it ahead of the handles' lock, so the start (once a run) is paid
+/// by the run's first call into this module, with no lock of it held, and
+/// [`ahead`] finds the thread there.
+fn ahead_thread() -> Option<&'static std::sync::mpsc::SyncSender<Weak<Hosted>>> {
+    static THREAD: OnceLock<Option<std::sync::mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
+    let thread = THREAD.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::sync_channel::<Weak<Hosted>>(AHEAD_PLACES);
+        let work = move || {
+            crate::host::frame_thread();
+            for hosted in receive {
+                make_ahead_of(&hosted, Hosted::settled, Hosted::make_ahead);
+            }
+        };
+        match std::thread::Builder::new().name("larp-mips-ahead".into()).spawn(work) {
+            Ok(_) => Some(send),
+            Err(e) => {
+                tracing::warn!("mip handles: no thread to make textures ahead, the drains make them: {e}");
+                None
+            }
+        }
+    });
+    thread.as_ref()
+}
+
+/// Textures left to the drain because the queue of the thread that makes
+/// them ahead had no place ([`ahead`]). Written under the queue's lock
+/// ([`OPS`]), so by one thread at a time; in every build, for the drain
+/// line (`crate::texevents::DrainStats`).
+static AHEAD_NO_PLACE: AtomicU64 = AtomicU64::new(0);
+
+/// [`AHEAD_NO_PLACE`] since the start.
+pub(crate) fn ahead_no_place() -> u64 {
+    AHEAD_NO_PLACE.load(Relaxed)
+}
+
+/// One texture for the thread that makes textures ahead: made with `make`
+/// if it still lives and `settled` says none made it yet. Whether `make`
+/// ran.
+fn make_ahead_of<T>(item: &Weak<T>, settled: impl FnOnce(&T) -> bool, make: impl FnOnce(&T)) -> bool {
+    let Some(item) = item.upgrade() else { return false };
+    if settled(&item) {
+        return false;
+    }
+    make(&item);
+    true
+}
+
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
     OPS.take()
@@ -580,12 +679,12 @@ mod pending_ops_tests {
         let mut registered = Vec::new();
         assert!(pending.take().is_empty());
 
-        pending.publish([1, 2], || registered.push(1));
+        pending.publish([1, 2], || registered.push(1), |added| assert_eq!(added, &[1, 2]));
         assert_eq!(pending.take(), [1, 2]);
         assert!(pending.take().is_empty());
 
-        pending.publish([3], || registered.push(2));
-        pending.publish([4, 5], || registered.push(3));
+        pending.publish([3], || registered.push(2), |added| assert_eq!(added, &[3]));
+        pending.publish([4, 5], || registered.push(3), |added| assert_eq!(added, &[4, 5]));
         assert_eq!(pending.take(), [3, 4, 5]);
         assert_eq!(registered, [1, 2, 3]);
         assert!(pending.take().is_empty());
@@ -623,13 +722,7 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
     };
     let (hosted, found, found_hashes) = match found {
         Some((hosted, hashes)) => (Some(hosted), true, hashes),
-        None => {
-            let hosted = shape.as_deref().and_then(Hosted::for_handle);
-            if let Some(texture) = &hosted {
-                precreate_ahead(texture);
-            }
-            (hosted, false, None)
-        }
+        None => (shape.as_deref().and_then(Hosted::for_handle), false, None),
     };
     if shape.is_none() {
         premise(PLACE, || {
@@ -657,44 +750,6 @@ fn open_change(store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         found_hashes,
         hashes: Hashes::new(),
     });
-}
-
-/// Let host allocation overlap storage reads and detiling. A full queue or
-/// a failed speculative allocation leaves the normal synchronous path intact.
-fn precreate_ahead(hosted: &Arc<Hosted>) {
-    static MAKER: OnceLock<Option<mpsc::SyncSender<Weak<Hosted>>>> = OnceLock::new();
-    let maker = MAKER.get_or_init(|| {
-        // Queued requests do not keep cancelled mip changes alive.
-        let (send, receive) = mpsc::sync_channel::<Weak<Hosted>>(128);
-        let work = move || {
-            let mut first = true;
-            while let Ok(queued) = receive.recv() {
-                let Some(texture) = queued.upgrade() else { continue };
-                if texture.made().is_some() || texture.unmade() {
-                    continue;
-                }
-                // Leave the streamed-texture reserve and the normal budget
-                // margin available to allocations required by the game.
-                if crate::cardmem::last_figures().is_some_and(|f| f.used.saturating_add(f.reserve()) < f.target())
-                    && texture.try_precreate()
-                    && first
-                {
-                    tracing::info!("mips: background pre-creation made its first host texture");
-                    first = false;
-                }
-            }
-        };
-        match std::thread::Builder::new().name("larp-mips-textures".into()).spawn(work) {
-            Ok(_) => Some(send),
-            Err(error) => {
-                tracing::warn!(%error, "mips: could not start the texture pre-creation worker");
-                None
-            }
-        }
-    });
-    if let Some(maker) = maker {
-        let _ = maker.try_send(Arc::downgrade(hosted));
-    }
 }
 
 /// The levels of `r`'s description.
@@ -888,27 +943,6 @@ pub fn read_into(handle: u64, offset: u64, len: u64) -> *mut u8 {
 /// ([`read_into`]): the change is complete when they have all landed, at
 /// once if there is none.
 pub fn issued(handle: u64) {
-    // When a validated change has no pending storage reads (e.g. a mip-level
-    // drop that only copies kept levels on the GPU), speculatively pre-create
-    // its host texture off the submit thread before `advance` queues `Op::Copy`,
-    // so `Host::mips_send` does not stall on D3D12MA / CreateHeap.
-    // `try_precreate` does not cache transient allocation failures, so the
-    // submit/drain path can still retry authoritatively if VRAM is tight.
-    let precreate = with_mips(|m| {
-        if mip_record(m, handle).is_err() {
-            return None;
-        }
-        let Ok(r) = record_in(&mut m.slots, handle) else { return None };
-        let c = r.changes.iter().rev().find(|c| !c.issued)?;
-        if c.open == 0 && !c.found {
-            c.hosted.as_ref().filter(|h| h.made().is_none()).cloned()
-        } else {
-            None
-        }
-    });
-    if let Some(hosted) = precreate {
-        hosted.try_precreate();
-    }
     with_mips(|m| {
         if let Err(kind) = mip_record(m, handle).map(|_| ()) {
             return premise(kind, || format!("issued({handle:#x})"));
@@ -1195,14 +1229,6 @@ pub fn landed(into: Destination, ok: bool) {
             return;
         }
         Work::Change { id, shape, hosted, new, cpu, image, origin } => {
-            // Speculatively pre-create the host texture here on the IO
-            // completion thread (outside `MIPS` and `Host::submit`) so
-            // `Host::mips_send` never stalls the submit thread on D3D12MA /
-            // CreateHeap for streamed mip upgrades. Transient failures are
-            // not cached (`try_precreate`).
-            if hosted.made().is_none() {
-                hosted.try_precreate();
-            }
             let image = shifted_image(image);
             let d = detile(&shape, &hosted, new, b.offset, bytes, cpu, image.as_ref(), DETILED_BYTES, kept_check());
             (id, d, shape, new, origin)
@@ -1234,7 +1260,7 @@ pub fn landed(into: Destination, ok: bool) {
         let Ok(r) = record_in(&mut m.slots, handle) else { return };
         // Queued under the handles' lock, before a completion it allows.
         if let Some(upload) = d.upload {
-            OPS.publish([upload], || {});
+            OPS.publish([upload], || {}, schedule_ahead);
         }
         for (slice, image) in d.cpu {
             r.cpu_slices.insert(slice, image);
@@ -1657,7 +1683,7 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
-    OPS.publish(ops, || crate::texevents::handle_shows(handle, r.key, first, shape, hosted));
+    OPS.publish(ops, || crate::texevents::handle_shows(handle, r.key, first, shape, hosted), schedule_ahead);
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -2380,7 +2406,6 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
     let mut ops = Vec::new();
     match (&shape, &hosted) {
         (Some(shape), Some(hosted)) if !bytes.is_empty() => {
-            precreate_ahead(hosted);
             let mips = shape.layout().desc.mips;
             let d = detile(shape, hosted, (0, mips), 0, bytes, false, None, LOADED_BYTES, false);
             let layout = shape.layout();
@@ -2422,7 +2447,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             && let Some(Op::Shows { handle: h, .. }) = ops.last_mut()
         {
             *h = handle;
-            OPS.publish(ops, || crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone()));
+            OPS.publish(ops, || crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone()), schedule_ahead);
         }
         handle
     });
@@ -2737,7 +2762,7 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             // SAFETY: the cloned resource keeps the mapping alive even if
             // the handle is sent or released. The footprints name an
             // immutable upload cut; the drain can read it concurrently.
-            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            let bytes = unsafe { tight_upload(base, &plan.parts, plan.rows, plan.row_bytes) };
             drop(buffer);
             add(IMAGES_UPLOAD, 1);
             return Some(plan.image(bytes));
@@ -2892,6 +2917,76 @@ fn upload_footprints(
     Ok(())
 }
 
+/// Packs unsent rows directly from the write-combined upload mapping.
+///
+/// # Safety
+/// `base` holds every footprint in `parts`, the rows are immutable for the
+/// duration of the read, and the upload producer's writes are ordered before
+/// this call.
+unsafe fn tight_upload(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    #[cfg(target_arch = "x86_64")]
+    if row_bytes >= 32
+        && std::arch::is_x86_feature_detected!("avx2")
+        && parts.iter().all(|(_, f)| {
+            base.wrapping_add(f.Offset as usize).addr().is_multiple_of(32)
+                && f.Footprint.RowPitch.is_multiple_of(32)
+        })
+    {
+        // SAFETY: AVX2 is available and every row starts on a 32-byte boundary.
+        return unsafe { tight_upload_avx2(base, parts, rows, row_bytes) };
+    }
+    // SAFETY: the caller guarantees every footprint is mapped and immutable.
+    unsafe { tight(base, parts, rows, row_bytes) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn tight_upload_avx2(
+    base: *const u8,
+    parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    rows: u32,
+    row_bytes: u32,
+) -> Vec<u8> {
+    use std::arch::x86_64::{_mm_mfence, _mm256_storeu_si256, _mm256_stream_load_si256};
+
+    let (rows, row_bytes) = (rows as usize, row_bytes as usize);
+    let capacity = parts
+        .iter()
+        .map(|(_, f)| f.Footprint.Depth as usize * rows * row_bytes)
+        .sum();
+    let mut out = Vec::with_capacity(capacity);
+
+    // SAFETY: the MIPS lock hand-off orders the producer's writes; MFENCE
+    // drains pending write-combined stores before MOVNTDQA reads them.
+    // Each aligned vector stays within its row; the scalar tail completes it.
+    unsafe {
+        _mm_mfence();
+        for (_, f) in parts {
+            let pitch = f.Footprint.RowPitch as usize;
+            for row in 0..f.Footprint.Depth as usize * rows {
+                let src = base.add(f.Offset as usize + row * pitch);
+                let end = row_bytes - row_bytes % 32;
+                let dst = out.spare_capacity_mut().as_mut_ptr().cast::<u8>();
+                for at in (0..end).step_by(32) {
+                    _mm256_storeu_si256(
+                        dst.add(at).cast(),
+                        _mm256_stream_load_si256(src.add(at).cast()),
+                    );
+                }
+                std::ptr::copy_nonoverlapping(src.add(end), dst.add(end), row_bytes - end);
+                out.set_len(out.len() + row_bytes);
+            }
+        }
+        _mm_mfence();
+    }
+    out
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2909,6 +3004,62 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_row_tests {
+    use super::*;
+
+    #[test]
+    fn upload_rows_keep_slice_order_and_exclude_padding() {
+        #[repr(align(32))]
+        struct Mapped([u8; 512]);
+        let mapped = Mapped(std::array::from_fn(|i| (i ^ (i >> 4)) as u8));
+        for (offset, pitch) in [(32, 96), (33, 96), (32, 97)] {
+            let footprint = |at| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+                Offset: at as u64,
+                Footprint: D3D12_SUBRESOURCE_FOOTPRINT {
+                    RowPitch: pitch as u32,
+                    Depth: 2,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let parts = [(5, footprint(256 + offset)), (1, footprint(offset))];
+            for width in [31, 32, 49, 64, 81] {
+                // SAFETY: both footprints hold two rows wholly inside the mapping.
+                let got = unsafe { tight_upload(mapped.0.as_ptr(), &parts, 1, width) };
+                let expected: Vec<_> = [
+                    256 + offset,
+                    256 + offset + pitch,
+                    offset,
+                    offset + pitch,
+                ]
+                .into_iter()
+                .flat_map(|at| {
+                    let at = at as usize;
+                    mapped.0[at..at + width as usize].iter().copied()
+                })
+                .collect();
+                assert_eq!(
+                    got,
+                    expected,
+                    "offset={offset}, pitch={pitch}, width={width}"
+                );
+
+                #[cfg(target_arch = "x86_64")]
+                if offset == 32
+                    && pitch == 96
+                    && width == 81
+                    && std::arch::is_x86_feature_detected!("avx2")
+                {
+                    // SAFETY: the CPU supports AVX2 and the mapped rows are 32-byte aligned.
+                    let avx2 = unsafe { tight_upload_avx2(mapped.0.as_ptr(), &parts, 1, width) };
+                    assert_eq!(avx2, expected);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3244,5 +3395,49 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::cell::Cell;
+    use std::sync::{Arc, Weak};
+
+    use super::make_ahead_of;
+
+    #[test]
+    fn makes_a_live_unsettled_texture_once() {
+        let live = Arc::new(5u32);
+        let made = Cell::new(Vec::new());
+        let ran = make_ahead_of(&Arc::downgrade(&live), |_| false, |v| made.set(vec![*v]));
+        assert!(ran);
+        assert_eq!(made.take(), vec![5]);
+    }
+
+    #[test]
+    fn skips_a_texture_let_go_or_already_settled() {
+        let calls = Cell::new(0);
+        // Let go before the thread reached it: not upgraded, not made.
+        let gone = Arc::downgrade(&Arc::new(1u32));
+        assert!(!make_ahead_of(&gone, |_| false, |_| calls.set(calls.get() + 1)));
+        let never: Weak<u32> = Weak::new();
+        assert!(!make_ahead_of(&never, |_| false, |_| calls.set(calls.get() + 1)));
+        // Made (or settled unmade) by another maker first.
+        let settled = Arc::new(2u32);
+        assert!(!make_ahead_of(&Arc::downgrade(&settled), |_| true, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 0);
+        // Positive control: the same calls on a live, unsettled one make it.
+        let live = Arc::new(3u32);
+        assert!(make_ahead_of(&Arc::downgrade(&live), |v| *v != 3, |_| calls.set(calls.get() + 1)));
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn a_weak_does_not_keep_the_texture_alive() {
+        let strong = Arc::new(4u32);
+        let weak = Arc::downgrade(&strong);
+        drop(strong);
+        assert_eq!(weak.strong_count(), 0);
+        assert!(!make_ahead_of(&weak, |_| false, |_| panic!("a texture let go is never made")));
     }
 }

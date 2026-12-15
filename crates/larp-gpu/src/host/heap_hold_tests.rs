@@ -2,6 +2,31 @@ use super::{Arc, pix_test_support::mock_host_list};
 use crate::bufobj::{Heap, Object};
 
 #[test]
+fn fed_holds_never_displace_an_address_bucket() {
+    use super::{HELD_BUCKETS, HELD_LATELY, held_slot};
+
+    // Alternate two distinct addresses that used to collide, in every bucket.
+    for bucket in 0..HELD_BUCKETS {
+        let fed = 0x10000 + (bucket << 6);
+        let other = fed + (HELD_BUCKETS << 6);
+        let mut slots = [0; HELD_LATELY];
+        let mut misses = 0;
+        for _ in 0..16 {
+            for (copy, is_fed) in [(fed, true), (other, false)] {
+                let slot = &mut slots[held_slot(copy, is_fed)];
+                if *slot != copy {
+                    *slot = copy;
+                    misses += 1;
+                }
+            }
+        }
+        assert_eq!(misses, 2, "only the first hold of each copy may miss");
+        assert_eq!(slots[bucket], other);
+        assert_eq!(slots[held_slot(fed, true)], fed);
+    }
+}
+
+#[test]
 fn open_uses_are_unique_by_identity_in_first_use_order() {
     let (list, log) = mock_host_list();
     let object = || Object::new(0x10000, 256, 0, 0, Heap::WcHeap, false, false);
@@ -74,6 +99,12 @@ fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
     let all: Vec<_> = copies.iter().collect();
     compare(&all);
     compare(&all);
+    let fed = &copies[1];
+    let fed_ptr = Arc::as_ptr(fed) as usize;
+    for list in [&single, &batch] {
+        assert_eq!(list.held_lately[super::held_slot(fed_ptr, true)].load(Relaxed), fed_ptr);
+        assert!(!list.hold_copy(fed));
+    }
     assert_eq!(batch.deferred().open_uses.len(), 2);
     assert!(lock_closing(object) && lock_closing(other));
     let touch = |list| Touch::of(&[list], None, &PreludeNotes::default(), 0).held;
@@ -89,6 +120,9 @@ fn heap_holds_match_individual_uses_through_reset_and_reader_tracking() {
     }
     single.clear();
     batch.clear();
+    for list in [&single, &batch] {
+        assert!(list.held_lately.iter().all(|slot| slot.load(Relaxed) == 0));
+    }
     assert!(touch(&batch).is_empty());
     assert!(batch.take_open_uses().is_empty());
     assert!(copies.iter().all(|c| Arc::strong_count(c) == 1));

@@ -478,7 +478,7 @@ static TAKEN_FRAME: std::sync::Mutex<BTreeMap<usize, u64>> = std::sync::Mutex::n
 
 /// The taken buffers sharing a byte with `[at, at + len)`, for a log line:
 /// of each its start, its length and the frame it was taken in.
-fn taken_met(at: usize, len: usize) -> String {
+pub(crate) fn taken_met(at: usize, len: usize) -> String {
     let end = at.saturating_add(len.max(1));
     let owned = owned_map();
     let frames = TAKEN_FRAME.lock().unwrap_or_else(|e| e.into_inner());

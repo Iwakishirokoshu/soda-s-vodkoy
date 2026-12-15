@@ -48,6 +48,8 @@ use super::{
 };
 use crate::emit::shader::{CONSTANTS_REACH, ROOT_CBV_SPACE, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES};
 
+mod light_loops;
+
 /// Dead-code elimination.
 pub const DEAD: u32 = 1;
 /// Constants folded, identities removed.
@@ -2184,6 +2186,20 @@ impl Module {
                 if let Some((_, c)) = self.int_k(c) {
                     return Some(if c != 0 { t } else { f });
                 }
+                // Lower::shifted returns off when off + bias wraps. Only
+                // discard that fallback when both operands of this exact
+                // addition fit together, including the host table bounds
+                // already used by UMin. An unknown bound is u32::MAX.
+                if let (V::Inst(ci), V::Inst(fi)) = (c, f)
+                    && let Op::Cmp(pred::IULT, sum, bias) = self.insts[ci as usize].op
+                    && sum == f
+                    && let Op::Bin(Bin::Add, x, y) = self.insts[fi as usize].op
+                    && ((t == x && bias == y) || (t == y && bias == x))
+                    && self.int_bits(ty) == Some(32)
+                    && self.max_u32_bound(x, 4).checked_add(self.max_u32_bound(y, 4)).is_some()
+                {
+                    return Some(f);
+                }
                 // Under the same condition an inner select is one of its
                 // operands (two guarded writes of one register in a row).
                 let mut inner = false;
@@ -2373,7 +2389,7 @@ impl Module {
     }
 
     /// The register of an annotated, statically indexed singleton root SRV.
-    fn root_srv_slot(&self, handle: V) -> Option<u8> {
+    pub(super) fn root_srv_slot(&self, handle: V) -> Option<u8> {
         let call = |val: V, want: &str| -> Option<&[V]> {
             let V::Inst(a) = val else { return None };
             let Op::Call(cf, cargs) = &self.insts[a as usize].op else {
@@ -4309,6 +4325,86 @@ mod tests {
             let V::Inst(i) = s.op(b, "binary.i32", Attr::ReadNone, s.t.i32, 40, &[field, limit])
                 else { unreachable!() };
             assert_eq!(s.m.simplify(i, &mut false), (bound <= 63).then_some(field));
+        }
+    }
+
+    // Mirror Lower::shifted. Exercise the exact overflow predicate before
+    // other passes have a chance to fold constant operands.
+    fn checked_shift(m: &mut Module, block: usize, off: V, bias: V, reverse: bool) -> (V, Option<V>) {
+        let sum = if reverse {
+            m.bin(block, Bin::Add, bias, off)
+        } else {
+            m.bin(block, Bin::Add, off, bias)
+        };
+        let wrap = m.cmp(block, pred::IULT, sum, bias);
+        let V::Inst(i) = m.select(block, wrap, off, sum) else { unreachable!() };
+        (sum, m.simplify(i, &mut false))
+    }
+
+    #[test]
+    fn shifted_u32_needs_a_matching_guard_and_a_nonwrapping_sum() {
+        use crate::emit::shader::Shader;
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let unknown = s.op(b, "waveGetLaneIndex", Attr::ReadNone, s.t.i32, 111, &[]);
+        let m = &mut s.m;
+        for bias in [0, 4, 8, 12, 128, CONSTANTS_REACH as u32] {
+            for off in [0, u32::MAX - bias, u32::MAX - bias + u32::from(bias != 0), u32::MAX] {
+                let (x, y) = (m.i32(off), m.i32(bias));
+                for reverse in [false, true] {
+                    let (sum, result) = checked_shift(m, b, x, y, reverse);
+                    assert_eq!(result, off.checked_add(bias).map(|_| sum));
+                }
+            }
+        }
+        let (one, small) = (m.i32(1), m.i32(12));
+        assert_eq!(checked_shift(m, b, unknown, small, false).1, None);
+        let sum = m.bin(b, Bin::Add, one, small);
+        let unrelated = m.cmp(b, pred::IULT, sum, unknown);
+        let wrong_pred = m.cmp(b, pred::EQ, sum, small);
+        let wrap = m.cmp(b, pred::IULT, sum, small);
+        for (c, t, f) in [(unrelated, one, sum), (wrong_pred, one, sum), (wrap, unknown, sum), (wrap, sum, one)] {
+            let V::Inst(i) = m.select(b, c, t, f) else { unreachable!() };
+            assert_eq!(m.simplify(i, &mut false), None);
+        }
+        let (x, y) = (m.i8(250), m.i8(10));
+        assert_eq!(checked_shift(m, b, x, y, false).1, None);
+    }
+
+    #[test]
+    fn shifted_u32_respects_heap_reach_shift_sentinel_and_unknown_sources() {
+        use crate::emit::shader::{Shader, SHIFT_STRUCTURE};
+        let mut s = Shader::new(false);
+        let b = s.entry;
+        let mut load = |slot| {
+            let h = s.root_srv_handle(slot);
+            let args = [h, s.m.i32(0), s.m.undef(s.t.i32), s.m.i8(1), s.m.i32(4)];
+            let raw = s.op(b, "rawBufferLoad.f32", Attr::ReadOnly, s.t.res_ret, 139, &args);
+            let x = s.m.extract(b, raw, 0);
+            s.m.cast(b, Cast::Bitcast, x, s.t.i32)
+        };
+        let word = load(SLOT_TABLES);
+        let shift = load(SLOT_SHIFTS);
+        let other = load(SLOT_STRIDES);
+        let m = &mut s.m;
+        let (zero, four, top, mask) = (m.i32(0), m.i32(4), m.i32(31), m.i32(12));
+        let flag = m.bin(b, Bin::LShr, word, top);
+        let in_heap = m.cmp(b, pred::NE, flag, zero);
+        let offset = m.bin(b, Bin::Shl, word, four);
+        let packed = m.bin(b, Bin::And, word, mask);
+        let heap = m.select(b, in_heap, offset, packed);
+        let mixed = m.select(b, in_heap, offset, other);
+        let untrusted = m.bin(b, Bin::Shl, other, four);
+        let wrong_word = m.select(b, in_heap, untrusted, packed);
+        for (v, limit) in [(shift, SHIFT_STRUCTURE), (heap, CONSTANTS_REACH as u32), (packed, 12)] {
+            let last = m.i32(u32::MAX - limit);
+            let past = m.i32(u32::MAX - limit + 1);
+            let (sum, result) = checked_shift(m, b, last, v, false);
+            assert_eq!(result, Some(sum));
+            assert_eq!(checked_shift(m, b, past, v, false).1, None);
+        }
+        for v in [other, mixed, wrong_word] {
+            assert_eq!(checked_shift(m, b, four, v, false).1, None);
         }
     }
 

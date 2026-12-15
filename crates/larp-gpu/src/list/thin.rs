@@ -51,6 +51,7 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
 
 mod wait_trace;
+use crate::submit_trace::record;
 pub(crate) use wait_trace::DriverCall;
 mod early;
 
@@ -86,6 +87,7 @@ fn held<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 /// Most chunks need only the first name. Offsets are in command-stream words.
 #[derive(Default)]
 struct ChunkPhases {
+    published: u64,
     first: Option<&'static str>,
     changes: Vec<(usize, Option<&'static str>)>,
 }
@@ -210,6 +212,7 @@ impl Front {
         recording.handed.fetch_add(1, Release);
         let schedule = {
             let mut inner = held(&recording.inner);
+            self.phases.published = record::published();
             inner.chunks.push_back((words, std::mem::take(&mut self.phases)));
             !std::mem::replace(&mut inner.scheduled, true)
         };
@@ -287,6 +290,8 @@ struct Inner {
     /// That list was closed by the stream.
     closed: bool,
     ready: crate::submit_trace::Ready,
+    views: Option<crate::submit_trace::detail::SrvCounts>,
+    costs: Option<Box<record::Data>>,
 }
 
 impl Recording {
@@ -365,28 +370,41 @@ impl Recording {
     /// Translates what there is.
     fn run(self: &Arc<Self>) {
         loop {
-            let ((chunk, phases), back) = {
+            let ((chunk, phases), back, taken, costs) = {
                 let mut inner = held(&self.inner);
                 let Some(chunk) = inner.chunks.pop_front() else {
                     inner.scheduled = false;
                     self.moved.notify_all();
                     return;
                 };
+                let taken = record::published();
                 if inner.back == 0 {
                     inner.back = back_list(self.kind) as usize;
                     inner.hosted = super::host_list(inner.back as This).is_some();
                 }
-                (chunk, inner.back as This)
+                (chunk, inner.back as This, taken, inner.costs.take())
             };
+            let scope = (phases.published != 0).then(|| {
+                record::Chunk::enter(costs, phases.published, taken, chunk.len())
+            });
             // (A global table is read under [`reading`], at each draw.)
             let run = |words: &[u64]| translate(back, words, &self.abandoned);
             let closed = if crate::cardzones::on() || phases.first.is_some() || !phases.changes.is_empty() { phases.replay(&chunk, run) } else { run(&chunk) };
+            let costs = scope.and_then(|scope| scope.finish(TRANSLATOR.get()));
+            // The translator still exclusively owns this back. Read the
+            // sample before publishing readiness, never after early submit.
+            let mut views = None;
+            if closed && super::host_list(back).is_some_and(|h| crate::submit_trace::detail::sample_views(h.id())) {
+                super::with_state_raw(back, false, |_, state| views = state.take_view_counts());
+            }
             let mut inner = held(&self.inner);
+            inner.costs = costs;
             inner.kept.push(chunk);
             self.translated.fetch_add(1, Release);
             if closed {
                 inner.closed = true;
                 let kept = std::mem::take(&mut inner.kept);
+                inner.views = views;
                 inner.ready = crate::submit_trace::closed();
                 self.done.store(true, Release);
                 drop(inner);
@@ -566,23 +584,29 @@ pub(crate) fn submitted(queue: This, lists: &[This]) -> (Vec<This>, bool) {
     }
     crate::submit_trace::finish_end();
 
-    let made: Vec<_> = slots.into_iter().filter_map(|slot| match slot {
+    let mut report = record::Batch::begin();
+    let made: Vec<_> = slots.into_iter().enumerate().filter_map(|(index, slot)| match slot {
         SubmittedList::Direct(list) => {
+            if let Some(b) = &mut report { b.push(None, None); }
             crate::submit_trace::slot(None, 0);
             Some(list)
         }
         SubmittedList::Deferred(recording, info) => {
-            let (back, ready) = {
-                let inner = held(&recording.inner);
-                (inner.back as This, inner.ready)
+            let (back, ready, costs, views) = {
+                let mut inner = held(&recording.inner);
+                let costs = if report.is_some() { inner.costs.take() } else { None };
+                (inner.back as This, inner.ready, costs, inner.views.take())
             };
             if back.is_null() {
                 return None;
             }
+            if let Some(b) = &mut report { b.push(Some(ready), costs); }
+            if let Some(sample) = views { sample.report(index); }
             crate::submit_trace::slot(Some(ready), info.mask);
             Some(back)
         }
     }).collect();
+    if let Some(b) = report { b.send(); }
     if let Some(sent) = early {
         sent.finish(&made);
         (made, true)
@@ -766,7 +790,9 @@ pub(crate) fn reading(i: u32) -> Option<std::sync::RwLockReadGuard<'static, ()>>
     }
     let lane = SHARD.get().min(lanes() - 1);
     let started = wait_trace::start_span();
+    let cost = record::span(record::Part::ReadLock);
     let read = LOCKS[i as usize % TABLES][lane].0.read().unwrap_or_else(|e| e.into_inner());
+    drop(cost);
     wait_trace::table_acquired(i, started);
     Some(read)
 }
@@ -1237,7 +1263,9 @@ fn translate(list: This, stream: &[u64], abandoned: &AtomicBool) -> bool {
             }
             CLOSE => {
                 let started = wait_trace::start_span();
+                let cost = record::span(record::Part::Close);
                 super::close(list);
+                drop(cost);
                 wait_trace::closed(started);
                 closed = true;
             }

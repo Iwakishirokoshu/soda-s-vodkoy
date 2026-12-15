@@ -34,6 +34,9 @@ mod halves;
 #[path = "lower/perm.rs"]
 mod perm;
 
+#[path = "srv.rs"]
+mod srv;
+
 type Why = &'static str;
 
 /// How an interpolation evaluates an input channel.
@@ -80,6 +83,7 @@ pub(crate) struct Lowered {
     pub slot_views: Vec<(u8, u32)>,
     /// See [`super::HostShader::direct_constants`].
     pub direct_constants: Vec<super::DirectConstant>,
+    pub table_srvs: Vec<super::TableSrv>,
     /// See [`super::HostShader::lds_meetings`].
     pub lds_meetings: [u32; 2],
     pub user_data: Vec<UserData>,
@@ -128,10 +132,13 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
     #[cfg(test)]
     candidates.splice(0..0, FORCED_DIRECT.take());
     let mut keep = candidates.len().min(usize::from(super::shader::MAX_DIRECT_SLOTS));
+    // Keep the list-only ABI for replacements and for PSO budget fallback.
+    let mut table_limit = if LISTS.get() { 0 } else { usize::from(super::MAX_RAW_SLOTS) };
     loop {
         // The kills are counted for the attempt that stands, not for each one tried.
         LIVE_QUADS.set([0; 2]);
-        let direct = Direct::of(&candidates[..keep]);
+        let mut direct = Direct::of(&candidates[..keep]);
+        direct.table_limit = table_limit;
         let result = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct).run(gather_constants);
         // A view the code reads otherwise after all: read through the lists, from the start.
         if let Some(place) = direct.clash.take() {
@@ -142,11 +149,37 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
         match result {
             Ok(l) => {
                 let over = root_dwords(&l).saturating_sub(direct_budget(parts.native.stage));
+                if over > 0 && !l.table_srvs.is_empty() {
+                    // One DWORD per table. Dropping the last raw view can also
+                    // release the shared bias word. Recheck the actual layout.
+                    table_limit = l.table_srvs.len().saturating_sub(over as usize);
+                    continue;
+                }
                 if over > 0 && !l.direct_constants.is_empty() {
                     // Each view given up frees two dwords (less if the lists or its table's
                     // user data come back: then the next attempt gives up more).
                     keep = keep.saturating_sub((over as usize).div_ceil(2));
                     continue;
+                }
+                // Choose only after retries and budget trimming. For a single
+                // selected view the full word already replaced the packed word
+                // during lowering. Only retry if the remaining offsets all fit.
+                if let Some(layout) = l.bias_layout() {
+                    let kills = LIVE_QUADS.replace([0; 2]);
+                    direct.full_bias = Some(layout);
+                    let trial = Lower::new(parts, &fixed, &bad, &ask, &together, &wavewise, &direct)
+                        .run(gather_constants);
+                    if let Ok(full) = trial {
+                        if direct.clash.take().is_none()
+                            && full.table_srvs == l.table_srvs
+                            && full.user_len().next_multiple_of(4) == l.user_len().next_multiple_of(4)
+                            && root_dwords(&full) == root_dwords(&l)
+                            && layout.preserves(&l, &full)
+                        {
+                            return Ok(full);
+                        }
+                    }
+                    LIVE_QUADS.set(kills);
                 }
                 return Ok(l);
             }
@@ -181,6 +214,7 @@ pub(crate) fn lower_program(parts: &Parts, gather_constants: bool) -> Result<Low
 
 #[cfg(test)]
 thread_local! {
+    pub(super) static FORCE_PACKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Tests: a view [`lower`] tries first as if [`direct_candidates`] had found it.
     pub(super) static FORCED_DIRECT: std::cell::Cell<Option<((u8, u32), u32, u32)>> = const { std::cell::Cell::new(None) };
 }
@@ -189,8 +223,135 @@ thread_local! {
 /// ([`super::DirectConstant`]), by place (root parameter, entry); and the first one it found
 /// read otherwise ([`Lower::clash`]), which the next attempt reads through the lists.
 struct Direct {
+    table_limit: usize,
+    full_bias: Option<BiasLayout>,
     places: HashMap<(u8, u32), super::DirectConstant>,
     clash: std::cell::Cell<Option<(u8, u32)>>,
+}
+
+impl Lowered {
+    fn user_len(&self) -> u32 {
+        self.user_data.iter().map(|u| u.index + 1).max().unwrap_or(0)
+    }
+
+    fn bias_layout(&self) -> Option<BiasLayout> {
+        #[cfg(test)]
+        if FORCE_PACKED.get() {
+            return None;
+        }
+        let count = self.table_srvs.len();
+        if !(1..=super::MAX_FULL_RAW_SLOTS).contains(&count) {
+            return None;
+        }
+        let packed = self.user_data.iter().find(|u| u.root == RootType::Other(super::USER_RAW_BIAS))?;
+        if fits_bias(self.user_len(), count) {
+            return Some(BiasLayout::Tail);
+        }
+        if !super::by_hash::raw_bias_in_rows() {
+            return None;
+        }
+        row_bias_indices(&self.user_data, packed.index, count).map(BiasLayout::Rows)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum BiasLayout {
+    Tail,
+    Rows([u32; super::MAX_FULL_RAW_SLOTS]),
+}
+
+impl BiasLayout {
+    fn preserves(self, packed: &Lowered, full: &Lowered) -> bool {
+        let Self::Rows(indices) = self else { return true };
+        let count = packed.table_srvs.len();
+        // Reject the trial if another read claimed a hole or if assigning
+        // the offsets displaced a host-generated word, even within a row.
+        full.user_data.len() == packed.user_data.len() + count - 1
+            && packed.user_data.iter().all(|u| {
+                u.root == RootType::Other(super::USER_RAW_BIAS) || full.user_data.contains(u)
+            })
+            && indices[..count].iter().enumerate().all(|(k, &index)| {
+                full.user_data.contains(&UserData {
+                    index,
+                    slot: k as u8,
+                    root: RootType::Other(super::USER_RAW_FULL),
+                    dword: 0,
+                })
+            })
+            && packed.direct_constants == full.direct_constants
+            && packed.root_srvs == full.root_srvs
+            && packed.root_cbvs == full.root_cbvs
+            && packed.root_uavs == full.root_uavs
+    }
+}
+
+// Reuse the packed word for register zero. Prefer the last live row,
+// then earlier live rows in reverse order. Never open an unused row.
+fn row_bias_indices(
+    data: &[UserData],
+    packed: u32,
+    count: usize,
+) -> Option<[u32; super::MAX_FULL_RAW_SLOTS]> {
+    if !(2..=super::MAX_FULL_RAW_SLOTS).contains(&count) {
+        return None;
+    }
+    let mut indices = [0; super::MAX_FULL_RAW_SLOTS];
+    indices[0] = packed;
+    let mut next = 1;
+    let rows = data.iter().map(|u| u.index / 4).max()?;
+    for row in (0..=rows).rev() {
+        if !data.iter().any(|u| u.index / 4 == row) {
+            continue;
+        }
+        for lane in 0..4 {
+            let index = row * 4 + lane;
+            if !data.iter().any(|u| u.index == index) {
+                indices[next] = index;
+                next += 1;
+                if next == count {
+                    return Some(indices);
+                }
+            }
+        }
+    }
+    None
+}
+
+// Default layout: one word is already included in used. Append the
+// remaining offsets only if the final row has sufficient padding.
+fn fits_bias(used: u32, count: usize) -> bool {
+    used != 0 && count != 0 && count - 1 <= (used.next_multiple_of(4) - used) as usize
+}
+
+#[test]
+fn raw_bias_reuses_only_live_rows_and_never_partially_expands() {
+    let fields = |indices: &[u32], packed| {
+        indices.iter().map(|&index| UserData {
+            index,
+            slot: 0,
+            root: if index == packed { RootType::Other(super::USER_RAW_BIAS) } else { RootType::Constants },
+            dword: 0,
+        }).collect::<Vec<_>>()
+    };
+    let octa = fields(&[8, 9, 13, 14], 14);
+    assert_eq!(row_bias_indices(&octa, 14, 3), Some([14, 12, 15, 0]));
+    let sparse = fields(&[4, 5, 6, 12, 14], 14);
+    assert_eq!(row_bias_indices(&sparse, 14, 4), Some([14, 13, 15, 7]));
+    assert_eq!(row_bias_indices(&sparse, 14, 5), None);
+    let short = fields(&[4, 5, 6, 7, 12, 13, 14], 14);
+    assert_eq!(row_bias_indices(&short, 14, 3), None);
+}
+
+#[test]
+fn raw_bias_uses_only_last_row_padding() {
+    for used in 1u32..=64 {
+        for count in 1usize..=16 {
+            assert_eq!(fits_bias(used, count),
+                (used + count as u32 - 1).div_ceil(4) == used.div_ceil(4));
+        }
+    }
+    assert!(!fits_bias(0, 1));
+    assert!(!fits_bias(4, 0));
 }
 
 impl Direct {
@@ -204,7 +365,7 @@ impl Direct {
                 ((table_param, entry), super::DirectConstant { root_slot, table_param, entry, end })
             })
             .collect();
-        Direct { places, clash: std::cell::Cell::new(None) }
+        Direct { table_limit: 0, full_bias: None, places, clash: std::cell::Cell::new(None) }
     }
 }
 
@@ -291,12 +452,32 @@ fn root_dwords(l: &Lowered) -> u32 {
 /// The most root signature dwords ([`root_dwords`]) a program may reach with views read
 /// through root SRVs of their own ([`super::DIRECT_BUDGET_GRAPHICS`], [`super::DIRECT_BUDGET_COMPUTE`]).
 fn direct_budget(stage: HwStage) -> u32 {
-    if stage == HwStage::Cs { super::DIRECT_BUDGET_COMPUTE } else { super::DIRECT_BUDGET_GRAPHICS }
+    match stage {
+        HwStage::Cs => super::DIRECT_BUDGET_COMPUTE,
+        HwStage::Ps => super::DIRECT_BUDGET_PIXEL,
+        _ => super::DIRECT_BUDGET_GRAPHICS,
+    }
 }
 
 const TWO_PI: f32 = std::f32::consts::TAU;
 /// `s_sendmsg` id of a mesh or NGG stage's output allocation request.
 const GS_ALLOC_REQ: u16 = 9;
+
+/// Exact-product split constants `(hi_bits, lo_bits)` for `a / (2^w - 1)` (`2 <= w <= 16`).
+///
+/// `hi` drops the low `w` mantissa bits of `f32(1 / d)`, leaving `24 - w` significand
+/// bits so `f32(a) * hi` has at most 24 bits (exact, zero rounding error) for every
+/// `|a| < 2^w`. `lo = f32(1.0_f64 / d - f64(hi))`. Together `FMad(fa, hi, fa * lo)`
+/// produces the exact IEEE-754 rounded `a / d` on both fused FMA and unfused mul+add.
+pub(crate) fn norm_quotient_consts(w: u32) -> (u32, u32) {
+    debug_assert!((2..=16).contains(&w));
+    let d = (1u64 << w) - 1;
+    let inv = 1.0_f64 / (d as f64);
+    let hi_bits = (inv as f32).to_bits() & !((1u32 << w) - 1);
+    let hi_f = f32::from_bits(hi_bits);
+    let lo_f = (inv - f64::from(hi_f)) as f32;
+    (hi_bits, lo_f.to_bits())
+}
 
 /// The f16 bits of inline float constant `c` (240..=248: 0.5, -0.5, 1.0,
 /// -1.0, 2.0, -2.0, 4.0, -4.0, 1/(2 pi)).
@@ -672,6 +853,10 @@ struct Lower<'a> {
     params: &'a HashMap<Value, (usize, u32)>,
     user_data: Option<V>,
     user_reads: BTreeMap<u32, UserData>,
+    /// Fixed (table slot, entry) pairs selected for raw SRV tables.
+    selected: HashSet<(u8, u32)>,
+    /// (table slot, entry) to (handle, byte bias), both defined at entry.
+    raw_tables: Vec<((u8, u32), (V, V))>,
     /// Table places the code moves halves through
     /// ([`super::HostShader::half_views`]), as lowered so far, and the
     /// accesses lowered so.
@@ -3601,6 +3786,8 @@ impl<'a> Lower<'a> {
             params: &fixed.params,
             user_data: None,
             user_reads: BTreeMap::new(),
+            selected: HashSet::new(),
+            raw_tables: Vec::new(),
             half_views: Default::default(),
             half_accesses: 0,
             constant_reads: BTreeMap::new(),
@@ -4282,6 +4469,7 @@ impl<'a> Lower<'a> {
         for (n, &b) in order.iter().enumerate() {
             self.rpo[b] = n;
         }
+        self.select_tables(&order);
         for (n, &b) in order.iter().enumerate() {
             self.block[b] = Some(if n == 0 {
                 self.s.entry
@@ -4436,6 +4624,7 @@ impl<'a> Lower<'a> {
             .collect();
         #[cfg(test)]
         let user_rows = self.user_data.map_or_else(Vec::new, |h| self.s.m.cbuffer_rows(h));
+        let table_srvs = self.s.table_srvs.clone();
         let dxil = {
             let _zone = larp_tracy::zone!("shader: write DXIL");
             self.s.finish_with_gather_constants(gather_constants)
@@ -4456,6 +4645,7 @@ impl<'a> Lower<'a> {
             constant_reads: self.constant_reads.iter().map(|(&(slot, dword), &(end, computed))| (slot, dword, end, computed)).collect(),
             slot_views: std::mem::take(&mut self.slot_entries).into_iter().collect(),
             direct_constants,
+            table_srvs,
             dxil,
             user_data,
             samplers: self.samplers,
@@ -9252,9 +9442,10 @@ impl<'a> Lower<'a> {
             return Ok(());
         }
         if matches!(kind, Some(u) if u.kind == ResourceType::Srv) {
-            let h = self.handle(site, src, false, (11, 0))?;
-            // The bytes the host's raw view begins early by (`view_shift`).
-            let shift = self.view_shift(src)?;
+            let (h, shift) = match self.raw_table(src, kind) {
+                Some((h, bias)) => (h, Some(bias)),
+                None => (self.handle(site, src, false, (11, 0))?, self.view_shift(src)?),
+            };
             let mut k = 0;
             while k < count {
                 let n = (count - k).min(4);
@@ -9731,7 +9922,7 @@ impl<'a> Lower<'a> {
     // shortcut: the descriptor's channel swizzle is taken as the identity
     // (it is for raw views and the descriptors code builds), elements of 4
     // bytes or more as dword-aligned. Normalized codes of up to 16 bits give
-    // the nearest float ([`Self::norm_quotient`]), not the host's quotient.
+    // the nearest float ([`Self::norm_quotient_f32`]), not the host's quotient.
     fn format_load(&mut self, h: V, off: V, format: u8, channels: u32) -> Result<Vec<V>, Why> {
         let (bits, numeric) = buffer_format(format).ok_or("a buffer format")?;
         let c = self.cur;
@@ -9798,11 +9989,10 @@ impl<'a> Lower<'a> {
             let x = match numeric {
                 Numeric::Unorm => {
                     let top = (1u64 << w) - 1;
+                    let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                     let q = if w <= 16 {
-                        let q = self.norm_quotient(field, w);
-                        self.as_float(q)
+                        self.norm_quotient_f32(f, w)
                     } else {
-                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
@@ -9814,19 +10004,10 @@ impl<'a> Lower<'a> {
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
+                    let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                     let q = if w <= 17 {
-                        // The magnitude's quotient, signed (codes at and
-                        // below -top are -1.0 below).
-                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
-                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
-                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
-                        let m = self.s.m.select(c, neg, minus, s);
-                        let q = self.norm_quotient(m, w - 1);
-                        let sign = self.s.m.select(c, neg, sign, zero);
-                        let q = self.s.m.bin(c, Bin::Or, q, sign);
-                        self.as_float(q)
+                        self.norm_quotient_f32(f, w - 1)
                     } else {
-                        let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
                         self.s.m.bin(c, Bin::SDiv, f, max)
                     };
@@ -9879,142 +10060,22 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
-    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
-    /// a normalized code. The host's division is not exact (the RX 6700 XT
-    /// returns 8-bit codes one ulp high and some 16-bit codes one ulp low),
-    /// and titles truncate `x * d` back to the code (a material index in a
-    /// vertex colour's alpha), which a quotient one ulp low turns into the
-    /// code below. (VIctory da82e444, by cool_fox 9a6c829d6.)
-    ///
-    /// `Q = floor(a * 2^32 / d) = a * K + floor(a * r / d)` with `K =
-    /// floor(2^32 / d)` and `r = 2^32 mod d` (no division when `r` is 1:
-    /// widths dividing 32). `a / d` is never exact for `0 < a < d` (`d`
-    /// odd, `r` coprime to it), so `Q` rounds to 24 bits up exactly when
-    /// its highest dropped bit is set, and the result is that integer (at
-    /// most 2^24, so its conversion is exact on any host) scaled by a power
-    /// of two; `Q` itself when it fits, the quotient's further bits then
-    /// lying below half an ulp. That holds for every code of every width but
-    /// 11 and 12 (checked for all codes of widths 2 to 16, `buffer_tests`),
-    /// which take [`Self::exact_norm`]. The host's conversion of a larger
-    /// integer is not relied on: WARP rounds those above 2^31 otherwise.
-    fn norm_quotient(&mut self, a: V, w: u32) -> V {
-        if matches!(w, 11 | 12) {
-            return self.exact_norm(a, w);
+    /// The f32 nearest to `fa / (2^w - 1)` for `w <= 16` and integer `|fa| < 2^w`,
+    /// using an exact-product split `FMad(fa, hi, fa * lo)` (no fast-math flags):
+    /// `hi` drops the low `w` mantissa bits of `1 / d`, so `fa * hi` has at most
+    /// `w + (24 - w) = 24` significand bits and is exact (0 rounding error),
+    /// yielding 0-bit error across all 131,068 codes of `w = 2..=16` on both
+    /// fused FMA and unfused mul+add hardware (`norm_quotient_tests`).
+    fn norm_quotient_f32(&mut self, fa: V, w: u32) -> V {
+        if w <= 1 {
+            return fa;
         }
         let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, kv) = (k(self, 1), k(self, kk));
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        if r != 1 {
-            let (rv, dv) = (k(self, r), k(self, d));
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-        }
-        // The bits to drop (1 to 8) from the exponent of `q >> 8`, which
-        // converts exactly (fewer than 25 bits); none when `q` fits.
-        let k8 = k(self, 8);
-        let top = self.s.m.bin(c, Bin::LShr, q, k8);
-        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
-        let top = self.as_int(top);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::LShr, top, k23);
-        let bias = k(self, 127 + 15);
-        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
-        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
-        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
-        let shift = self.s.m.select(c, fits, zero, shift);
-        // Rounded up when the highest dropped bit is set: `a / d` is never
-        // exact, so a dropped half is more than half, never a tie.
-        let up = self.s.m.bin(c, Bin::Shl, q, one);
-        let up = self.s.m.bin(c, Bin::LShr, up, shift);
-        let up = self.s.m.bin(c, Bin::And, up, one);
-        let m = self.s.m.bin(c, Bin::LShr, q, shift);
-        let m = self.s.m.bin(c, Bin::Add, m, up);
-        // At most 2^24: exact as a float, and so its scale by 2^(shift - 32).
-        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
-        let b95 = k(self, 127 - 32);
-        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
-        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
-        let scale = self.as_float(scale);
-        let f = self.s.m.bin(c, Bin::Mul, f, scale);
-        self.as_int(f)
-    }
-
-    /// [`Self::norm_quotient`] in integers only, for any width up to 16: `Q`
-    /// as there, 8 more bits when that leaves fewer than 25 (codes of wide
-    /// formats near 0), then rounded to 24 bits to nearest even with the
-    /// remainder as sticky bit, and assembled as float bits.
-    fn exact_norm(&mut self, a: V, w: u32) -> V {
-        let c = self.cur;
-        let d = (1u64 << w) - 1;
-        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
-        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
-        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
-        let kv = k(self, kk);
-        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
-        let mut rem = a;
-        if r != 1 {
-            let rv = k(self, r);
-            let t = self.s.m.bin(c, Bin::Mul, a, rv);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            q = self.s.m.bin(c, Bin::Add, q, more);
-            rem = self.s.m.bin(c, Bin::URem, t, dv);
-        }
-        // The exponent's bias less the 32 (or 40) fraction bits of `q`; the
-        // shift below is added.
-        let mut bias = k(self, 127 + 23 - 32);
-        if kk < 1 << 24 {
-            // Fewer than 25 bits for the smallest codes: 8 more.
-            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
-            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
-            let rest = self.s.m.bin(c, Bin::URem, t, dv);
-            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
-            let wide = self.s.m.bin(c, Bin::Or, wide, more);
-            let limit = k(self, 1 << 24);
-            let small = self.s.m.cmp(c, pred::IULT, q, limit);
-            q = self.s.m.select(c, small, wide, q);
-            rem = self.s.m.select(c, small, rest, rem);
-            let b40 = k(self, 127 + 23 - 40);
-            bias = self.s.m.select(c, small, b40, bias);
-        }
-        // Bits to drop: the bit length less 24, 1 to 8.
-        let mut shift = one;
-        for bit in 25..32 {
-            let at = k(self, 1 << bit);
-            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
-            let add = self.s.m.select(c, ge, one, zero);
-            shift = self.s.m.bin(c, Bin::Add, shift, add);
-        }
-        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
-        let below = self.s.m.bin(c, Bin::Sub, shift, one);
-        let half = self.s.m.bin(c, Bin::LShr, q, below);
-        let half = self.s.m.bin(c, Bin::And, half, one);
-        let low = self.s.m.bin(c, Bin::Shl, one, below);
-        let low = self.s.m.bin(c, Bin::Sub, low, one);
-        let low = self.s.m.bin(c, Bin::And, q, low);
-        let rest = self.s.m.bin(c, Bin::Or, low, rem);
-        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
-        let odd = self.s.m.bin(c, Bin::And, mant, one);
-        let tie = self.s.m.select(c, sticky, one, odd);
-        let up = self.s.m.bin(c, Bin::And, half, tie);
-        let mant = self.s.m.bin(c, Bin::Add, mant, up);
-        // Rounding up to 2^24 moves to the next exponent.
-        let k24 = k(self, 24);
-        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
-        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
-        let e = self.s.m.bin(c, Bin::Add, bias, shift);
-        let e = self.s.m.bin(c, Bin::Add, e, carry);
-        let k23 = k(self, 23);
-        let e = self.s.m.bin(c, Bin::Shl, e, k23);
-        let fraction = k(self, 0x7F_FFFF);
-        let m = self.s.m.bin(c, Bin::And, mant, fraction);
-        let bits = self.s.m.bin(c, Bin::Or, e, m);
-        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
-        self.s.m.select(c, is_zero, zero, bits)
+        let (hi_bits, lo_bits) = norm_quotient_consts(w);
+        let hi = self.s.m.f32(hi_bits);
+        let lo = self.s.m.f32(lo_bits);
+        let corr = self.s.m.bin(c, Bin::Mul, fa, lo);
+        self.fmad(fa, hi, corr)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
@@ -14396,6 +14457,78 @@ impl<'a> Lower<'a> {
                     }
                 }
             }
+            // A point sampler of the console with its truncation bit clear (word 0, bit 27) rounds
+            // the scaled coordinate to nearest-even on a grid of a texel, then drops the fraction;
+            // the host's (D3D's) truncates. Mesa's RADV reads the bit so (commit 58f25098), but its
+            // message's 1/64 grid does not fit the hardware: PC RDNA2 (gfx1036) point samples read
+            // back a grid of 1/256 of a texel, D3D's 8 subtexel bits, and (5 - 1/128) / 32 reads
+            // texel 4 there, which a 1/64 grid would round to 5. On NVIDIA, u = n * (1 / w) a few
+            // ULPs above an edge reads the texel before it, where the console rounds to the one
+            // after.
+            //
+            // For the programs `by_hash::ROUNDED_POINT_SAMPLES` names (each entry says which of its
+            // samples read at edges and what the texel before breaks), the coordinates move up by
+            // 1/512 of a texel of the level the host reads, half that grid step. That moves only
+            // coordinates within 1/512 of a texel below an edge, which a rounding grid of 1/256 or
+            // coarser sends to the texel after it; a coordinate further below reads what it read
+            // before. Every other program truncates as the host does: the grid of the console's own
+            // part is not measured. Unnormalised coordinates, implicit levels, cubes, gathers,
+            // samplers with a linear mip filter, and samplers from the heap or chosen by control
+            // flow are left alone.
+            if op == 62
+                && super::by_hash::current_lowering().rounded_points
+                && !*unorm
+                && kind != 5
+                && let Source::Constant(w) = ss
+                && let [w0, w1, w2, w3, ..] = w[..]
+                && point_rounds(w0, w2)
+            {
+                let (i32t, f32t) = (self.s.t.i32, self.s.t.f32);
+                let dims = self.s.m.named_struct("dx.types.Dimensions", vec![i32t; 4]);
+                let zero = self.s.m.i32(0);
+                let sampler = super::StaticSampler::from_words([w0, w1, w2, w3]);
+                // The level the host's sampler reads: the named one (0 for `_lz`) plus the
+                // sampler's bias, within the sampler's levels, rounded half up (D3D's point mip
+                // filter), within the view's. It is level 0, with nothing to compute, when the
+                // sampler's levels are 0 to 0 (as without a mip filter) or for `_lz` with no
+                // bias up and no least level above 0.
+                let named_level = name == "image_sample_l";
+                let mip = if sampler.max_lod == 0.0 && sampler.min_lod == 0.0
+                    || !named_level && sampler.mip_lod_bias <= 0.0 && sampler.min_lod == 0.0
+                {
+                    zero
+                } else {
+                    let bias = self.s.m.f32(sampler.mip_lod_bias.to_bits());
+                    let biased = if named_level {
+                        let lod = addr_packed(self, coord_base, coords)?;
+                        let lod = to_float(self, lod);
+                        self.s.m.bin(c, Bin::Add, lod, bias)
+                    } else {
+                        bias
+                    };
+                    let hi = self.s.m.f32(sampler.max_lod.to_bits());
+                    let lo = self.s.m.f32(sampler.min_lod.to_bits());
+                    let lod = self.binary(36, biased, hi); // min
+                    let lod = self.binary(35, lod, lo); // max
+                    let half = self.s.m.f32(0.5f32.to_bits());
+                    let lod = self.s.m.bin(c, Bin::Add, lod, half);
+                    // The sampler's bounds are nonnegative, so conversion floors the level.
+                    let mip = self.s.m.cast(c, Cast::FpToUi, lod, i32t);
+                    let base = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, zero]);
+                    let levels = self.s.m.extract(c, base, 3);
+                    let one = self.s.m.i32(1);
+                    let last = self.s.m.bin(c, Bin::Sub, levels, one);
+                    self.s.op(c, "binary.i32", Attr::ReadNone, i32t, 40, &[mip, last]) // UMin
+                };
+                let d = self.s.op(c, "getDimensions", Attr::ReadOnly, dims, 72, &[h, mip]);
+                let step = self.s.m.f32((1.0f32 / 512.0).to_bits());
+                for (k, slot) in cs.iter_mut().enumerate().take(spatial) {
+                    let n = self.s.m.extract(c, d, k as u32);
+                    let n = self.s.m.cast(c, Cast::UiToFp, n, f32t);
+                    let by = self.s.m.bin(c, Bin::SDiv, step, n);
+                    *slot = self.s.m.bin(c, Bin::Add, *slot, by);
+                }
+            }
             let mut args = vec![h, sh];
             args.extend(&cs);
             let clamp = if has_cl {
@@ -15078,12 +15211,17 @@ impl<'a> Lower<'a> {
         // (`shader.rs` `SLOT_SHIFTS`). One kind of view, raw, then serves
         // every access to an untyped buffer. (An access still by index has
         // no stride the code or the host knows, and stops below.)
-        if (!typed || format.is_some())
-            && index.is_none()
-            && let Some(shift) = self.view_shift(src)?
-        {
+        let raw = (!typed || format.is_some()) && index.is_none();
+        let promoted = if raw && !uav { self.raw_table(src, used) } else { None };
+        if let Some((_, bias)) = promoted {
+            off = self.shifted(off, bias);
+        } else if raw && let Some(shift) = self.view_shift(src)? {
             off = self.shifted(off, shift);
         }
+        let raw_handle = |l: &mut Self| match promoted {
+            Some((h, _)) => Ok(h),
+            None => l.handle(site, src, false, (11 | u, 0)),
+        };
         if let Some((bits, signed)) = narrow {
             // Below a dword: raw buffers are read and written in dwords on
             // 4 bytes, so the dword that holds the value is read and
@@ -15095,7 +15233,7 @@ impl<'a> Lower<'a> {
                 None => off,
                 Some(_) => return Err("a byte or 16-bit buffer access by index"),
             };
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let k3 = self.s.m.i32(3);
             let within = self.s.m.bin(c, Bin::And, byte, k3);
             let aligned = self.s.m.bin(c, Bin::Sub, byte, within);
@@ -15342,7 +15480,7 @@ impl<'a> Lower<'a> {
             if index.is_some() {
                 return Err("a typed-format load by index");
             }
-            let h = self.handle(site, src, false, (11 | u, 0))?;
+            let h = raw_handle(self)?;
             let Some(Operand::Vector { reg, .. }) = *data else {
                 return Err("a buffer result");
             };
@@ -15386,7 +15524,7 @@ impl<'a> Lower<'a> {
             match index {
                 Some(_) => return Err("a structured buffer of unknown stride"),
                 None => {
-                    let h = self.handle(site, src, false, (11 | u, 0))?;
+                    let h = raw_handle(self)?;
                     self.s.op(
                         c,
                         "rawBufferLoad.f32",
@@ -16581,6 +16719,15 @@ const RCP_CARRIERS: &[&str] = &[
     "v_max_f32",
 ];
 
+/// Whether the console's immediate sampler with words 0 and 2 (`SQ_IMG_SAMP_WORD0-3`) takes a
+/// point sample by rounding its scaled coordinate, from one level: its truncation bit (word 0,
+/// bit 27) clear, point magnification and minification (word 2, bits 20-23), and a point mip
+/// filter or none (word 2, bits 26-27): a linear one blends two levels, and the move is sized
+/// for one.
+fn point_rounds(word0: u32, word2: u32) -> bool {
+    word0 & (1 << 27) == 0 && word2 >> 20 & 0xF == 0 && word2 >> 26 & 3 <= 1
+}
+
 /// [`Lower::rcp_rounded`] on bits: `r` (near `1 / a`) moved to the rounded reciprocal.
 #[cfg(test)]
 fn rcp_rounded_bits(a: u32, r: u32) -> u32 {
@@ -16733,6 +16880,10 @@ mod int_image_load_tests {
     }
 
     fn lower_image_load_cs_with(load: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
+        lower_image_cs_with(&[], load, body, wave64)
+    }
+
+    fn lower_image_cs_with(prelude: &[u32], image: [u32; 2], body: &[u32], wave64: bool) -> super::Lowered {
         // s0..s3: root constants -> v1..v4 (v1,v2 = 2D coords, v3 = mip/aux, v4 = aux2)
         // s4: UAV output table -> s[8:11]
         // s6: SRV image table  -> s[16:23]
@@ -16742,7 +16893,8 @@ mod int_image_load_tests {
         for i in 0..4u8 {
             words.push(vop1(0x001, i + 1, i as u16));
         }
-        words.extend_from_slice(&load);
+        words.extend_from_slice(prelude);
+        words.extend_from_slice(&image);
         words.extend_from_slice(body);
         words.extend_from_slice(&buffer_store_dword(0, 8, 0));
         words.push(S_ENDPGM);
@@ -16822,6 +16974,42 @@ mod int_image_load_tests {
             mesh_stride: 0,
         })
         .expect("lower")
+    }
+
+    /// An `image_sample_lz` (2D) through an immediate sampler is lowered with one division per
+    /// spatial coordinate (the move toward the texel after an edge) only in a program
+    /// `by_hash::ROUNDED_POINT_SAMPLES` names and only when the sampler rounds its point samples,
+    /// so on any host, without a GPU.
+    #[test]
+    fn only_rounding_point_samplers_move_both_coordinates() {
+        use super::super::by_hash::{Lowering, enter_lowering};
+
+        let divisions = |listed: bool, word0, word2| {
+            let lowering = Lowering { rounded_points: listed, ..Lowering::default() };
+            let _lowering = enter_lowering(lowering);
+            let mut sampler = Vec::new();
+            for (reg, word) in [(24, word0), (25, 0), (26, word2), (27, 0)] {
+                sampler.extend([s_mov_b32(reg, 0xFF), word]);
+            }
+            // image_sample_lz v5, v[1:2], s[16:23], s[24:27] dmask:0x1
+            let sample = [0x3C << 26 | 0x27 << 18 | 1 << 8 | 1 << 3, 6 << 21 | 4 << 16 | 5 << 8 | 1];
+            let lowered = lower_image_cs_with(&sampler, sample, &[vop1(0x001, 0, 256 + 5)], false);
+            let mut count = 0;
+            dxil_records(&lowered.dxil, |block, code, operands| {
+                // LLVM function block, BINOP record, fdiv of a spatial coordinate.
+                if block == Some(12) && code == 2 && operands.get(2) == Some(&4) {
+                    count += 1;
+                }
+            });
+            count
+        };
+        let clamp = 2 | 2 << 3 | 2 << 6;
+        assert_eq!(divisions(true, clamp, 0), 2);
+        assert_eq!(divisions(false, clamp, 0), 0, "program not listed");
+        assert_eq!(divisions(true, clamp | 1 << 27, 0), 0, "truncating sampler");
+        assert_eq!(divisions(true, clamp, 1 << 20), 0, "linear magnification");
+        assert_eq!(divisions(true, clamp, 1 << 22), 0, "linear minification");
+        assert_eq!(divisions(true, clamp, 2 << 26), 0, "linear mip filter");
     }
 
     /// The program's user data and DXIL, lowered with user-data rows adding the host's zero
@@ -18024,5 +18212,54 @@ mod walked_tests {
         // no condition: new once, then every walk from that join is old
         assert!(walked.first(Value(1), &[]));
         assert!(!walked.first(Value(1), &[(0, false)]));
+    }
+}
+
+#[cfg(test)]
+mod norm_quotient_tests {
+    use super::norm_quotient_consts;
+
+    /// Exhaustive 0-bit-error check of `norm_quotient_consts` for ALL 131,068 codes
+    /// across `w = 2..=16`, under BOTH fused FMA and unfused mul+add, plus SNORM symmetry.
+    #[test]
+    fn norm_quotient_exact_product_split_is_bit_exact_for_all_widths_2_to_16() {
+        let mut checked = 0usize;
+        for w in 2..=16u32 {
+            let d = (1u64 << w) - 1;
+            let (hi_bits, lo_bits) = norm_quotient_consts(w);
+            let hi = f32::from_bits(hi_bits);
+            let lo = f32::from_bits(lo_bits);
+            for a in 0..=d {
+                let fa = a as f32;
+                let exact = ((a as f64) / (d as f64)) as f32;
+                // Fused FMA (`v_fma_f32`)
+                let fused = fa.mul_add(hi, fa * lo);
+                // Unfused mul+add (`v_mad_f32` / WARP)
+                let unfused = (fa * hi) + (fa * lo);
+                assert_eq!(
+                    fused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} fused mismatch: got {:#010x}, want {:#010x}",
+                    fused.to_bits(),
+                    exact.to_bits()
+                );
+                assert_eq!(
+                    unfused.to_bits(),
+                    exact.to_bits(),
+                    "w={w} a={a} unfused mismatch: got {:#010x}, want {:#010x}",
+                    unfused.to_bits(),
+                    exact.to_bits()
+                );
+                // Negative SNORM symmetry (`-a / d == -(a / d)`)
+                if a > 0 {
+                    let nfa = -(a as f32);
+                    let nexact = -exact;
+                    assert_eq!(nfa.mul_add(hi, nfa * lo).to_bits(), nexact.to_bits());
+                    assert_eq!(((nfa * hi) + (nfa * lo)).to_bits(), nexact.to_bits());
+                }
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 131_068);
     }
 }

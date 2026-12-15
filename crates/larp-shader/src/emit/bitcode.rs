@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
 
 mod mesh_bounds;
+mod mesh_samples;
 pub mod opt;
 mod pairs;
 mod shadow_discard;

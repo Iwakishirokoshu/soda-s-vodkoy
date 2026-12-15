@@ -86,6 +86,11 @@ struct Marks {
     direct: Box<[AtomicU64]>,
 }
 
+/// Non-empty, heap-relative spans. Adjacent bytes may share the same mark.
+pub(super) fn separate_stripes(a: &std::ops::Range<usize>, b: &std::ops::Range<usize>) -> bool {
+    !a.is_empty() && !b.is_empty() && (a.end.min(b.end) - 1) / SPAN < a.start.max(b.start) / SPAN
+}
+
 fn stripes_of(from: usize, to: usize) -> std::ops::RangeInclusive<usize> {
     from / SPAN..=(to - 1) / SPAN
 }
@@ -224,6 +229,11 @@ pub(super) fn sent(queued: &[super::Queued], number: u64) {
 /// covering direct writes.
 pub(super) fn cut_locked(number: u64) {
     CUT.fetch_max(number, Relaxed);
+}
+
+/// The published submission number, stable under FEED.
+pub(super) fn current_cut() -> u64 {
+    CUT.load(Relaxed)
 }
 
 /// The meter's line (`heapfeed::line`), when in use.

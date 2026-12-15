@@ -420,11 +420,12 @@ const MIP_HANDLE: usize = 3;
 /// by the first that needs it ([`Hosted::texture`]): the texture thread,
 /// handed the event's upload at once, before it reads the bytes; or, if
 /// they come first, the drain that sends the upload or a bind or copy that
-/// makes a slot showing it. Nothing of the title's call needs it: the call
-/// writes a record, and the levels' footprints follow from the
-/// description. Placing a texture in a heap in the title's call took 3.5
-/// ms of a 20 ms stretch of the title's serial thread where many views
-/// were written (a kernel trace).
+/// makes a slot showing it. A mip handle's texture is made ahead too, once
+/// a copy into it is queued ([`Hosted::make_ahead`]). Nothing of the
+/// title's call needs it: the call writes a record, and the levels'
+/// footprints follow from the description. Placing a texture in a heap
+/// in the title's call took 3.5 ms of a 20 ms stretch of the title's
+/// serial thread where many views were written (a kernel trace).
 pub(crate) struct Hosted {
     /// The host's description of it.
     desc: D3D12_RESOURCE_DESC,
@@ -433,11 +434,10 @@ pub(crate) struct Hosted {
     /// The texture and its bytes on the card, once made; `None` inside:
     /// the host had no memory for it.
     made: OnceLock<Option<(ID3D12Resource, u64)>>,
-    /// Serializes creation between speculative [`Hosted::try_precreate`] and
-    /// authoritative [`Hosted::texture`] so at most one D3D12MA allocation
-    /// runs per `Hosted` and a successful pre-create can never be raced or
-    /// discarded by a concurrent `get_or_init -> None`.
-    make_lock: Mutex<()>,
+    /// What a make ahead of the first need gave ([`Hosted::make_ahead`]),
+    /// which [`Hosted::texture`] takes from here; `None` inside: the host
+    /// had no memory for it then, or the texture was needed first.
+    ahead: OnceLock<Option<(ID3D12Resource, u64)>>,
     /// The kind of event that made it (not [`AGAIN`]), or [`MIP_HANDLE`].
     kind: usize,
     /// It has had a drain: it is in the shader-read state.
@@ -492,9 +492,13 @@ static RETIRED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 /// ([`Maker`]), and those the host had no memory for; those made with
 /// another description than the one their footprints were worked out from
 /// (must be 0).
-static MADE_BY: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+static MADE_BY: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
 static NOT_MADE: AtomicU64 = AtomicU64::new(0);
 static MADE_UNLIKE: AtomicU64 = AtomicU64::new(0);
+/// Makes ahead ([`Hosted::make_ahead`]) the host had no memory for (left
+/// to the maker that needs the texture). Written by the one thread that
+/// makes ahead.
+static AHEAD_FAILED: AtomicU64 = AtomicU64::new(0);
 
 /// Who needed a registry texture first and so made it.
 #[derive(Clone, Copy)]
@@ -506,44 +510,36 @@ pub(crate) enum Maker {
     Drain = 1,
     /// A bind or a copy that makes a slot showing it.
     Slot = 2,
-    /// Speculative off-submit pre-creation for a mip handle change before
-    /// the submit/drain path consumes it.
-    Precreate = 3,
+    /// The mip handles' copies ahead of a submission (`Host::mips_send`).
+    Handles = 3,
+    /// The mip handles' thread that makes the textures of queued copies
+    /// before the drain that sends them (`crate::mips`).
+    Ahead = 4,
 }
 
-/// Populates `cell` with `Some(v)` under `lock` if `make()` succeeds, without
-/// caching a transient `None` failure. Returns `true` only when this call
-/// installed the value.
-fn try_init_non_caching<T>(
-    cell: &OnceLock<Option<T>>,
-    lock: &Mutex<()>,
-    make: impl FnOnce() -> Option<T>,
-) -> bool {
-    if cell.get().is_some() {
-        return false;
-    }
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    if cell.get().is_some() {
-        return false;
-    }
-    let Some(val) = make() else {
-        return false;
-    };
-    cell.set(Some(val)).is_ok()
+/// One try at making a value ahead of the first that needs it: `make` runs
+/// unless a try was made before, or a maker that needs the value has asked
+/// already ([`ahead_or_now`]). What the cell holds then, and whether
+/// `make` ran.
+fn try_ahead<T>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (&Option<T>, bool) {
+    let mut ran = false;
+    let held = ahead.get_or_init(|| {
+        ran = true;
+        make()
+    });
+    (held, ran)
 }
 
-/// Authoritatively populates `cell` under `lock` (caching `None` on failure),
-/// serialized against [`try_init_non_caching`].
-fn get_or_init_serialized<'a, T>(
-    cell: &'a OnceLock<Option<T>>,
-    lock: &Mutex<()>,
-    make: impl FnOnce() -> Option<T>,
-) -> &'a Option<T> {
-    if let Some(existing) = cell.get() {
-        return existing;
+/// The value for a maker that needs it now: the one a try ahead left in
+/// `ahead`, else `make`'s. A try in the air is waited for, and none starts
+/// after this, so one value is never made twice; a try that gave nothing
+/// is no verdict, `make` runs all the same. With the value, whether it
+/// came from ahead.
+fn ahead_or_now<T: Clone>(ahead: &OnceLock<Option<T>>, make: impl FnOnce() -> Option<T>) -> (Option<T>, bool) {
+    match ahead.get_or_init(|| None) {
+        Some(value) => (Some(value.clone()), true),
+        None => (make(), false),
     }
-    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-    cell.get_or_init(make)
 }
 
 impl Hosted {
@@ -556,7 +552,7 @@ impl Hosted {
             desc,
             title: shape.desc,
             made: OnceLock::new(),
-            make_lock: Mutex::new(()),
+            ahead: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -592,7 +588,7 @@ impl Hosted {
             desc: D3D12_RESOURCE_DESC::default(),
             title: [0; 14],
             made: OnceLock::new(),
-            make_lock: Mutex::new(()),
+            ahead: OnceLock::new(),
             kind: MIP_HANDLE,
             ready: AtomicBool::new(false),
             sent: AtomicU64::new(0),
@@ -623,92 +619,87 @@ impl Hosted {
     }
 
     /// The texture, made now if none needed it before (`by`: who asks; one
-    /// that asks while another makes it waits for that one's). `None`:
-    /// the host had no memory for it, and has none at any later ask.
+    /// that asks while another makes it waits for that one's, a make
+    /// ahead in the air too). `None`: the host had no memory for it, and
+    /// has none at any later ask.
     pub(crate) fn texture(&self, by: Maker) -> Option<&ID3D12Resource> {
-        get_or_init_serialized(&self.made, &self.make_lock, || {
-                let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
-                let host = crate::host::host()?;
-                let Some(texture) = crate::resource::placed_host_texture(&self.title) else {
+        self.made
+            .get_or_init(|| {
+                let (made, ahead) = ahead_or_now(&self.ahead, || {
+                    let _zone = larp_tracy::zone!("texture events: a host texture for the placement");
+                    self.make_texture(crate::host::host()?)
+                });
+                let Some((texture, bytes)) = made else {
                     NOT_MADE.fetch_add(1, Relaxed);
                     return None;
                 };
-                // SAFETY: plain queries on a live resource and device.
-                let (made, bytes) = unsafe {
-                    let made = texture.GetDesc();
-                    (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-                };
-                // What the footprints go by ([`footprints`]).
-                let d = &self.desc;
-                let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                    != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                    || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-                if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                    tracing::error!(
-                        ?made,
-                        described = ?d,
-                        "texture events: a host texture was made with another description than the one its levels' \
-                         footprints were worked out from (said once; counted)"
-                    );
-                }
-                ALIVE[0].fetch_add(1, Relaxed);
-                ALIVE[1].fetch_add(bytes, Relaxed);
-                let sized = &ALIVE_BY[size_class(bytes)];
-                sized[0].fetch_add(1, Relaxed);
-                sized[1].fetch_add(bytes, Relaxed);
-                MADE[self.kind].fetch_add(1, Relaxed);
-                MADE_BY[by as usize].fetch_add(1, Relaxed);
+                // Counted before the cell has it, so a reader that finds it
+                // finds it counted.
+                self.count_made(bytes, if ahead { Maker::Ahead } else { by });
                 Some((texture, bytes))
             })
             .as_ref()
             .map(|(texture, _)| texture)
     }
 
-    /// Speculatively pre-creates the host texture off the submit thread
-    /// without caching transient allocation failures in `self.made`.
-    ///
-    /// Serialized via `self.make_lock` with [`Hosted::texture`] so at most one
-    /// allocation runs per `Hosted` and a successful pre-create is never
-    /// discarded. If allocation fails transiently (e.g. VRAM pressure before a
-    /// trim), `self.made` stays uninitialized and `NOT_MADE` is not incremented,
-    /// so the authoritative [`Hosted::texture`] call on the submit/drain path
-    /// can still retry once memory frees up.
-    pub(crate) fn try_precreate(&self) -> bool {
-        let mut installed_bytes = 0u64;
-        let installed = try_init_non_caching(&self.made, &self.make_lock, || {
-            let _zone = larp_tracy::zone!("texture events: eager host texture pre-create");
-            let host = crate::host::host()?;
-            let texture = crate::resource::placed_host_texture(&self.title)?;
-            // SAFETY: plain queries on a live resource and device.
-            let (made, bytes) = unsafe {
-                let made = texture.GetDesc();
-                (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
-            };
-            let d = &self.desc;
-            let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
-                != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
-                || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
-            if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
-                tracing::error!(
-                    ?made,
-                    described = ?d,
-                    "texture events: a host texture was made with another description than the one its levels' \
-                     footprints were worked out from (said once; counted)"
-                );
-            }
-            installed_bytes = bytes;
-            Some((texture, bytes))
-        });
-        if installed {
-            ALIVE[0].fetch_add(1, Relaxed);
-            ALIVE[1].fetch_add(installed_bytes, Relaxed);
-            let sized = &ALIVE_BY[size_class(installed_bytes)];
-            sized[0].fetch_add(1, Relaxed);
-            sized[1].fetch_add(installed_bytes, Relaxed);
-            MADE[self.kind].fetch_add(1, Relaxed);
-            MADE_BY[Maker::Precreate as usize].fetch_add(1, Relaxed);
+    /// Makes its texture ahead of the first that needs it, on the mip
+    /// handles' thread (`crate::mips`), which holds no lock of theirs. One
+    /// that needs it meanwhile waits for this make instead of placing a
+    /// second texture ([`ahead_or_now`]); a make the host has no memory
+    /// for is left to that one, which asks again after the frame's trim
+    /// has freed card memory.
+    pub(crate) fn make_ahead(&self) {
+        if self.settled() {
+            return;
         }
-        installed
+        let Some(host) = crate::host::host() else { return };
+        let (made, ran) = try_ahead(&self.ahead, || {
+            let _zone = larp_tracy::zone!("texture events: a host texture made ahead");
+            self.make_texture(host)
+        });
+        if made.is_some() {
+            // Published at once, so it is counted and retired as any other.
+            self.texture(Maker::Ahead);
+        } else if ran {
+            AHEAD_FAILED.fetch_add(1, Relaxed);
+        }
+    }
+
+    /// Places its host texture and gives its bytes on the card, counting
+    /// nothing but a texture made with another description than its own.
+    /// `None`: the host had no memory for it.
+    fn make_texture(&self, host: &crate::host::Host) -> Option<(ID3D12Resource, u64)> {
+        let texture = crate::resource::placed_host_texture(&self.title)?;
+        // SAFETY: plain queries on a live resource and device.
+        let (made, bytes) = unsafe {
+            let made = texture.GetDesc();
+            (made, host.device.GetResourceAllocationInfo(0, &[made]).SizeInBytes)
+        };
+        // What the footprints go by ([`footprints`]).
+        let d = &self.desc;
+        let unlike = (made.Dimension, made.Width, made.Height, made.DepthOrArraySize, made.MipLevels)
+            != (d.Dimension, d.Width, d.Height, d.DepthOrArraySize, d.MipLevels)
+            || (made.Format, made.SampleDesc.Count) != (d.Format, d.SampleDesc.Count);
+        if unlike && MADE_UNLIKE.fetch_add(1, Relaxed) == 0 {
+            tracing::error!(
+                ?made,
+                described = ?d,
+                "texture events: a host texture was made with another description than the one its levels' \
+                 footprints were worked out from (said once; counted)"
+            );
+        }
+        Some((texture, bytes))
+    }
+
+    /// Counts a texture of `bytes` made by `by` as alive and made.
+    fn count_made(&self, bytes: u64, by: Maker) {
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        MADE_BY[by as usize].fetch_add(1, Relaxed);
     }
 
     /// The texture if it was made.
@@ -719,6 +710,12 @@ impl Hosted {
     /// Its bytes on the card, if it was made.
     pub(crate) fn bytes(&self) -> Option<u64> {
         self.made.get()?.as_ref().map(|(_, bytes)| *bytes)
+    }
+
+    /// Whether a maker settled it: its texture was made, or the host had
+    /// no memory for it.
+    pub(crate) fn settled(&self) -> bool {
+        self.made.get().is_some()
     }
 
     /// The host had no memory for it (it never will).
@@ -4131,8 +4128,101 @@ pub(crate) fn take() -> Option<Drained> {
         uploads.push(Upload { hosted: late.hosted.clone(), from });
     }
     #[cfg(feature = "diagnostics")]
-    add(DRAIN_US, began.elapsed().as_micros() as u64);
+    {
+        let drain_ns = elapsed_ns(began);
+        add(DRAIN_US, drain_ns / 1_000);
+        record_drain_ns(drain_ns);
+    }
     Some(Drained { unbind, uploads, mirrors, remakes })
+}
+
+/// The nanoseconds since `began`, for the drains' totals ([`DrainStats`]):
+/// whole microseconds would count a sub-microsecond drain as nothing.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn elapsed_ns(began: std::time::Instant) -> u64 {
+    u64::try_from(began.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// Adds `ns` nanoseconds of drain work ahead of a submission
+/// (`Host::mips_send`, [`take`], `Host::texture_drain`) to the totals.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn record_drain_ns(ns: u64) {
+    DRAIN.drain_ns.fetch_add(ns, Relaxed);
+}
+
+/// Counts one submission that had drain work ahead of its lists
+/// (`Host::mips_send`, [`take`] or both), in diagnostics builds.
+pub(crate) fn record_drain_submission() {
+    #[cfg(feature = "diagnostics")]
+    DRAIN.drains.fetch_add(1, Relaxed);
+}
+
+/// What the drains (`Host::mips_send`, [`take`], `Host::texture_drain`) did
+/// ahead of submissions since the start: the thread that submits waits for
+/// all of it. A reader keeps the totals it last printed and prints
+/// [`DrainStats::since`] them. The textures made are counted in every build
+/// (`MADE_BY`); the submissions and their time only in diagnostics builds,
+/// and stay 0 in the others, which time nothing on this path.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainStats {
+    /// Submissions that had drain work ahead of them (diagnostics builds).
+    pub(crate) drains: u64,
+    /// Nanoseconds in `mips_send`, [`take`] (with the uploads it read and
+    /// detiled itself) and `texture_drain` (diagnostics builds).
+    pub(crate) drain_ns: u64,
+    /// Host textures a texture-event drain ([`take`], `texture_drain`) was
+    /// the first to need, and so made ([`Maker::Drain`]).
+    pub(crate) made: u64,
+    /// Host textures the mip handles' copies were the first to need
+    /// ([`Maker::Handles`]): those not made ahead.
+    pub(crate) made_handles: u64,
+    /// Host textures the mip handles' thread made ahead of the drain that
+    /// sends their copies ([`Maker::Ahead`]).
+    pub(crate) made_ahead: u64,
+    /// Textures left to the drain because the thread's queue had no place
+    /// for them (`crate::mips::ahead_no_place`), and because the host had
+    /// no memory for the make ahead.
+    pub(crate) ahead_no_place: u64,
+    pub(crate) ahead_no_memory: u64,
+}
+
+impl DrainStats {
+    /// What was done after `earlier`, a snapshot of the same totals: a
+    /// total read lower than the snapshot (none goes down) counts as 0.
+    pub(crate) fn since(self, earlier: DrainStats) -> DrainStats {
+        DrainStats {
+            drains: self.drains.saturating_sub(earlier.drains),
+            drain_ns: self.drain_ns.saturating_sub(earlier.drain_ns),
+            made: self.made.saturating_sub(earlier.made),
+            made_handles: self.made_handles.saturating_sub(earlier.made_handles),
+            made_ahead: self.made_ahead.saturating_sub(earlier.made_ahead),
+            ahead_no_place: self.ahead_no_place.saturating_sub(earlier.ahead_no_place),
+            ahead_no_memory: self.ahead_no_memory.saturating_sub(earlier.ahead_no_memory),
+        }
+    }
+}
+
+/// [`DrainStats`]' counts, on a cache line of their own: written by the
+/// thread that submits, once a drain, in diagnostics builds.
+#[repr(align(64))]
+struct DrainCounts {
+    drains: AtomicU64,
+    drain_ns: AtomicU64,
+}
+
+static DRAIN: DrainCounts = DrainCounts { drains: AtomicU64::new(0), drain_ns: AtomicU64::new(0) };
+
+/// The drains' totals since the start ([`DrainStats`]).
+pub(crate) fn drain_totals() -> DrainStats {
+    DrainStats {
+        drains: DRAIN.drains.load(Relaxed),
+        drain_ns: DRAIN.drain_ns.load(Relaxed),
+        made: MADE_BY[Maker::Drain as usize].load(Relaxed),
+        made_handles: MADE_BY[Maker::Handles as usize].load(Relaxed),
+        made_ahead: MADE_BY[Maker::Ahead as usize].load(Relaxed),
+        ahead_no_place: crate::mips::ahead_no_place(),
+        ahead_no_memory: AHEAD_FAILED.load(Relaxed),
+    }
 }
 
 /// The host state of the registry's textures after a drain.
@@ -4743,7 +4833,7 @@ pub(crate) fn report(frames: f64) {
         per(FREED_WRITTEN),
         per(FREED_BINDS),
     );
-    let kinds = |a: &[AtomicU64; 4]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
+    let kinds = |a: &[AtomicU64]| a.iter().map(|n| n.load(Relaxed).to_string()).collect::<Vec<_>>().join("/");
     let by_size = ALIVE_BY
         .iter()
         .map(|by| format!("{} ({:.0} MB)", by[0].load(Relaxed), by[1].load(Relaxed) as f64 / 1e6))
@@ -4757,8 +4847,9 @@ pub(crate) fn report(frames: f64) {
          KiB/1/4 MiB/more: {by_size}), {waiting} uploads waiting ({mb_waiting:.1} MB); since \
          the start host textures made by new address/other levels/another texture/a mip handle {}, retired {}; made \
          by who needed them \
-         first, the texture thread/a drain/a bind or copy making a slot/off-submit pre-create {}, the host had no memory for {}, made with \
-         another description than their footprints' {} (expected 0)",
+         first, the texture thread/a drain/a bind or copy making a slot/a mip handle's copies/the mip handles' \
+         thread ahead {}, the host had no memory for {}, makes ahead the host had no memory for (left to the one \
+         that needs the texture) {}, made with another description than their footprints' {} (expected 0)",
         per(RELEASES),
         per(UNMAPS),
         per(HANDLE_RELEASES),
@@ -4772,6 +4863,7 @@ pub(crate) fn report(frames: f64) {
         kinds(&RETIRED),
         kinds(&MADE_BY),
         NOT_MADE.load(Relaxed),
+        AHEAD_FAILED.load(Relaxed),
         MADE_UNLIKE.load(Relaxed),
     );
     tracing::debug!(
@@ -5383,68 +5475,116 @@ mod filled_tests {
 }
 
 #[cfg(test)]
-mod precreate_tests {
-    use super::{get_or_init_serialized, try_init_non_caching};
-    use std::sync::{Arc, Barrier, Mutex, OnceLock};
+mod drain_stats_tests {
+    use super::DrainStats;
 
     #[test]
-    fn transient_failure_does_not_poison_oncelock() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        let lock = Mutex::new(());
-        assert!(!try_init_non_caching(&cell, &lock, || None));
-        // Must remain uninitialized so `unmade()` stays false and a later
-        // authoritative `get_or_init_serialized` can still succeed once VRAM frees up.
-        assert!(cell.get().is_none());
-        let val = get_or_init_serialized(&cell, &lock, || Some(42));
-        assert_eq!(*val, Some(42));
+    fn drain_stats_since_an_earlier_snapshot_is_what_came_between() {
+        let earlier = DrainStats {
+            drains: 10,
+            drain_ns: 4_000_000,
+            made: 2,
+            made_handles: 7,
+            made_ahead: 100,
+            ahead_no_place: 4,
+            ahead_no_memory: 1,
+        };
+        let later = DrainStats {
+            drains: 12,
+            drain_ns: 9_500_000,
+            made: 5,
+            made_handles: 8,
+            made_ahead: 160,
+            ahead_no_place: 9,
+            ahead_no_memory: 3,
+        };
+        // Each field is its own difference, worked out by hand.
+        assert_eq!(
+            later.since(earlier),
+            DrainStats {
+                drains: 2,
+                drain_ns: 5_500_000,
+                made: 3,
+                made_handles: 1,
+                made_ahead: 60,
+                ahead_no_place: 5,
+                ahead_no_memory: 2,
+            }
+        );
+        // Two readers with their own snapshots each see their own interval.
+        let first = DrainStats { drains: 11, ..earlier };
+        assert_eq!(later.since(first).drains, 1);
+        assert_eq!(later.since(earlier).drains, 2);
+        // Nothing since: all zero; a snapshot taken "after" (out of order)
+        // reads as nothing rather than wrapping to a huge count.
+        assert_eq!(later.since(later), DrainStats::default());
+        assert_eq!(earlier.since(later), DrainStats::default());
+    }
+}
+
+#[cfg(test)]
+mod make_ahead_tests {
+    use std::sync::{OnceLock, mpsc};
+    use std::time::Duration;
+
+    use super::{ahead_or_now, try_ahead};
+
+    /// How long a test waits for another thread before it fails: far past
+    /// any scheduling delay, so a broken wait fails instead of hanging.
+    const BOUND: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_need_during_a_try_ahead_takes_its_value_and_makes_none() {
+        let cell = OnceLock::<Option<u32>>::new();
+        let (started_tx, started) = mpsc::channel();
+        let (release, release_rx) = mpsc::channel::<()>();
+        let (asking_tx, asking) = mpsc::channel();
+        let cell = &cell;
+        std::thread::scope(|s| {
+            let trying = s.spawn(move || {
+                let made = || {
+                    started_tx.send(()).expect("the test waits");
+                    release_rx.recv_timeout(BOUND).expect("the test releases the try");
+                    Some(7)
+                };
+                try_ahead(cell, made).1
+            });
+            started.recv_timeout(BOUND).expect("the try ahead starts");
+            let needing = s.spawn(move || {
+                asking_tx.send(()).expect("the test waits");
+                ahead_or_now(cell, || panic!("a second make while the first is in the air"))
+            });
+            asking.recv_timeout(BOUND).expect("the need asks");
+            release.send(()).expect("the try waits");
+            assert!(trying.join().expect("the try ends"), "the try ahead ran its make");
+            assert_eq!(needing.join().expect("the need made nothing itself"), (Some(7), true));
+        });
     }
 
     #[test]
-    fn successful_precreate_installs_once_without_overwriting() {
-        let cell: OnceLock<Option<u32>> = OnceLock::new();
-        let lock = Mutex::new(());
-        assert!(try_init_non_caching(&cell, &lock, || Some(7)));
-        assert_eq!(cell.get(), Some(&Some(7)));
-        // Second call sees cell already populated and returns false without
-        // invoking the closure or overwriting the value.
-        let mut called = false;
-        assert!(!try_init_non_caching(&cell, &lock, || {
-            called = true;
-            Some(99)
-        }));
-        assert!(!called);
-        assert_eq!(cell.get(), Some(&Some(7)));
+    fn a_try_ahead_that_gave_nothing_leaves_the_make_to_the_need() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || None), (&None, true));
+        // Not tried again ahead: the next make is the need's.
+        assert_eq!(try_ahead(&cell, || panic!("tried ahead twice")), (&None, false));
+        assert_eq!(ahead_or_now(&cell, || Some(3)), (Some(3), false));
     }
 
     #[test]
-    fn concurrent_precreate_and_authoritative_none_ends_with_some() {
-        let state = Arc::new((OnceLock::<Option<u32>>::new(), Mutex::new(())));
-        let entered = Arc::new(Barrier::new(2));
+    fn a_need_that_comes_first_makes_it_and_no_try_ahead_follows() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&cell, || Some(1)), (Some(1), false));
+        assert_eq!(try_ahead(&cell, || panic!("made ahead after the need")), (&None, false));
+        // The host had no memory at the need: that is the need's to say.
+        let none = OnceLock::<Option<u32>>::new();
+        assert_eq!(ahead_or_now(&none, || None), (None, false));
+    }
 
-        let s_pre = state.clone();
-        let b_pre = entered.clone();
-        let pre = std::thread::spawn(move || {
-            try_init_non_caching(&s_pre.0, &s_pre.1, || {
-                // Signal the authoritative caller while holding `make_lock`.
-                b_pre.wait();
-                std::thread::sleep(std::time::Duration::from_millis(20));
-                Some(42)
-            })
-        });
-
-        entered.wait();
-        // Concurrent authoritative caller whose allocation would fail (`None`)
-        // must wait on `make_lock` and observe `Some(42)` without running its
-        // closure or poisoning `OnceLock` with `Some(None)`.
-        let mut auth_ran = false;
-        let got = get_or_init_serialized(&state.0, &state.1, || {
-            auth_ran = true;
-            None
-        });
-        assert!(pre.join().unwrap());
-        assert!(!auth_ran);
-        assert_eq!(*got, Some(42));
-        assert_eq!(state.0.get(), Some(&Some(42)));
+    #[test]
+    fn a_value_made_ahead_is_the_one_a_later_need_gets() {
+        let cell = OnceLock::<Option<u32>>::new();
+        assert_eq!(try_ahead(&cell, || Some(9)), (&Some(9), true));
+        assert_eq!(ahead_or_now(&cell, || panic!("made again")), (Some(9), true));
     }
 }
 

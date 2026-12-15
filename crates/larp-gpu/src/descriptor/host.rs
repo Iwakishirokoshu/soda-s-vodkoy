@@ -62,6 +62,8 @@ fn null_kind_buf_uav(view: &View) -> u8 {
 
 pub(crate) struct HostHeap {
     pub(crate) heap: ID3D12DescriptorHeap,
+    /// Unlike a heap address, this cannot be reused by its replacement.
+    pub(crate) slot_generation: u64,
     cpu: usize,
     /// The heap's first shader-visible handle (`GetGPUDescriptorHandleForHeapStart`).
     gpu: u64,
@@ -529,8 +531,10 @@ impl HostHeap {
             .and_then(|v| v.parse().ok())
             .unwrap_or(0);
         let stripes = Stripes::new(count as usize, mode);
+        static NEXT_HEAP: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let h = HostHeap {
             heap,
+            slot_generation: NEXT_HEAP.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             cpu,
             gpu,
             step,
@@ -551,8 +555,10 @@ impl HostHeap {
             // (A view heap's first dynamic slot is the heap view's for good:
             // `HostHeap::heap_view`; with the loop report its second is
             // the report's, `crate::loopreport`.)
-            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed).collect())),
-            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed)),
+            // The last single is the permanent null raw SRV. The generic
+            // title null is a Texture2D and cannot back a raw table.
+            next: Mutex::new((0, (0..dynamic).map(|at| at < fixed || at == SINGLES - 1).collect())),
+            free: std::sync::atomic::AtomicU32::new(dynamic.saturating_sub(fixed + 1)),
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides_held: if strides.is_some() && crate::perf_flags::opt_view_mirror() {
                 let len = (count as usize).min(larp_shader::emit::SLOT_STRIDES_COUNT as usize);
@@ -582,6 +588,7 @@ impl HostHeap {
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if !sampler {
+            h.null_raw_at(h.raw_null());
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
             super::stage::use_region(&h.heap, h.cpu, h.step, dynamic_base + SINGLES, STAGED, shifts);
             #[cfg(feature = "diagnostics")]
@@ -1165,6 +1172,11 @@ impl HostHeap {
         within(from, from + len)
     }
 
+    /// Never handed out by dynamic(). Bound only on view heaps.
+    pub(crate) fn raw_null(&self) -> u32 {
+        self.dynamic_base + SINGLES - 1
+    }
+
     /// The null slot that ends the title's slots in a view heap, what a
     /// list's entry of no view names.
     pub(crate) fn title_null(&self) -> u32 {
@@ -1569,22 +1581,20 @@ impl HostHeap {
     pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
         let Some(host) = host() else { return };
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
-        let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
-            Format: DXGI_FORMAT_R32_TYPELESS,
-            ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
-            Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
-            Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
-                Buffer: D3D12_BUFFER_SRV {
-                    FirstElement: offset / 4,
-                    NumElements: elements,
-                    StructureByteStride: 0,
-                    Flags: D3D12_BUFFER_SRV_FLAG_RAW,
-                },
-            },
-        };
+        let desc = raw_srv_desc(offset / 4, elements);
         crate::byteviews::srv(&host.device, buffer, &desc, 4, self.cpu(index));
         self.set_shift(index, 0);
         self.keep_shown(index, buffer);
+    }
+
+    /// Same normalized raw descriptor and list ownership as make_held.
+    /// The caller has already checked the complete window against the copy.
+    pub(crate) fn make_fed_held(&self, index: u32, srv: FedSrv) -> Option<ID3D12Resource> {
+        let host = host()?;
+        let desc = raw_srv_desc(srv.copy.offset(srv.address) / 4, srv.len / 4);
+        crate::byteviews::srv(&host.device, &srv.copy.buffer, &desc, 4, self.cpu(index));
+        self.set_shift(index, 0);
+        Some(srv.copy.buffer.clone())
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2058,10 +2068,55 @@ impl HostHeap {
         Some(view)
     }
 
+    /// An inline placed SRV names an address and a shape. Its record can
+    /// stay identical across a change of the underlying buffer. Only repair
+    /// a structured SRV still showing the old copy, using the exact new
+    /// copy picked for refresh. Err means a reader may still be using the
+    /// descriptor. Retain the old allocation and retry on a later pass.
+    #[cold]
+    pub(crate) fn rebind_placed_srv(
+        &self, index: u32, handle: u64, view: &View, old: &crate::shadow::Shadow, new: &crate::shadow::Shadow,
+    ) -> Result<(), crate::host::DescriptorBusy> {
+        let View::Placed(false, resource, words) = view else { return Ok(()) };
+        if resource[0] != 1 || words[1] != 1 || words[0] != 0 || words[7] == 0 {
+            return Ok(());
+        }
+        let base = u64::from(words[10]) | u64::from(words[11]) << 32;
+        let width = u64::from(resource[4]) | u64::from(resource[5]) << 32;
+        let Some(offset) = new.offset_in(base) else { return Ok(()) };
+        let desc = srv_desc(words[..10].try_into().unwrap());
+        // SAFETY: this is a buffer SRV. Restrict the repair to the raw
+        // representation, where the binding is the copy itself, never a
+        // typed alias on a different element grid.
+        let b = unsafe { desc.Anonymous.Buffer };
+        if raw_window(offset, b.FirstElement, b.NumElements, b.StructureByteStride).is_none() {
+            return Ok(());
+        }
+        self.apart(index, || {
+            // A newer title write or a remake of the slot wins.
+            let [tag, i, generation] = super::read_record::<3>(handle);
+            let key = u64::from(generation) << 32 | u64::from(i);
+            if tag != VIEW_TAG || self.made[index as usize].load(std::sync::atomic::Ordering::Relaxed) != key
+                || view_at(i, generation).as_ref() != Some(view)
+                || self.shows(index, &old.buffer) != Some(true)
+            {
+                return Ok(());
+            }
+            let rebound = crate::host::try_publish_descriptor(|| {
+                let (_, shift) = buffer_srv_on(new, base, width, desc, self.cpu(index))?;
+                self.set_shift(index, shift);
+                Some(())
+            })?;
+            if rebound.is_some() {
+                self.keep_shown(index, &new.buffer);
+            }
+            Ok(())
+        })
+    }
+
     /// Whether host slot `index` shows `buffer`; `None` if it shows no
     /// resource (diagnostics: a buffer view's slot must show the host copy
     /// that is brought up to date for it).
-    #[cfg(feature = "diagnostics")]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let kept = self.kept.get(index as usize)?.lock().unwrap_or_else(|e| e.into_inner());
         let shown = kept.as_ref()?;
@@ -3034,6 +3089,98 @@ fn buffer_srv(
     };
     let (on_grid, shift) = buffer_srv_on(&shadow, address, len, desc, at)?;
     Some((Some(on_grid.unwrap_or_else(|| shadow.buffer.clone())), shift))
+}
+
+fn raw_srv_desc(first: u64, elements: u32) -> D3D12_SHADER_RESOURCE_VIEW_DESC {
+    D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_SRV {
+                FirstElement: first,
+                NumElements: elements,
+                StructureByteStride: 0,
+                Flags: D3D12_BUFFER_SRV_FLAG_RAW,
+            },
+        },
+    }
+}
+
+/// The one fed resource with a proven, zero-shift raw SRV. A list can
+/// reuse a slot for its exact window, but must still hold every read.
+#[derive(Clone, Copy)]
+pub(crate) struct FedSrv {
+    copy: &'static std::sync::Arc<crate::shadow::Shadow>,
+    address: u64,
+    len: u32,
+}
+
+/// Match the original shape to the raw window buffer_srv_on would make.
+/// Reject clipped ranges, malformed raw strides and any shifted start.
+fn matches_fed_srv(desc: &D3D12_SHADER_RESOURCE_VIEW_DESC, base: u64, offset: u64, len: u32, width: u64) -> bool {
+    if desc.ViewDimension != D3D12_SRV_DIMENSION_BUFFER || len == 0 || !len.is_multiple_of(4)
+        || !offset.is_multiple_of(16) || offset.checked_add(u64::from(len)).is_none_or(|end| end > width)
+    {
+        return false;
+    }
+    // SAFETY: the dimension selects the buffer member.
+    let b = unsafe { desc.Anonymous.Buffer };
+    let stride = if desc.Format == DXGI_FORMAT_R32_TYPELESS && b.Flags == D3D12_BUFFER_SRV_FLAG_RAW && b.StructureByteStride == 0 {
+        4
+    } else if desc.Format == DXGI_FORMAT_UNKNOWN && b.Flags == D3D12_BUFFER_SRV_FLAG_NONE && b.StructureByteStride != 0 {
+        b.StructureByteStride
+    } else {
+        return false;
+    };
+    raw_window(base, b.FirstElement, b.NumElements, stride) == Some((offset / 4, len / 4, 0))
+}
+
+fn fed_word_matches(word: u32, offset: u64, len: u32) -> bool {
+    offset.is_multiple_of(16)
+        && offset.checked_add(u64::from(len)).is_some_and(|end| end <= larp_shader::emit::CONSTANTS_REACH)
+        && word == (larp_shader::emit::BYTES_IN_HEAP | (offset / 16) as u32)
+}
+
+impl FedSrv {
+    pub(crate) fn resolve(words: [u64; 4], word: u32) -> Option<Self> {
+        // Keep the full diagnostic build on its original per-View probes.
+        if cfg!(feature = "diagnostics") {
+            return None;
+        }
+        let super::DecodedRecord::Staged(r) = super::record_from_words(words)? else { return None };
+        let (address, len) = super::stage::carried_bytes(&r)?;
+        let copy = crate::heapfeed::copy_holding(address, u64::from(len))?;
+        let offset = copy.offset(address);
+        if !copy.only_held() || !fed_word_matches(word, offset, len) {
+            return None;
+        }
+        let (base, shape) = super::placed_buffer_srv(&r)?;
+        if !crate::heapfeed::holds(base, 1)
+            || !matches_fed_srv(&srv_desc(shape), copy.offset(base), offset, len, copy.host_shape().0)
+        {
+            return None;
+        }
+        Some(Self { copy, address, len })
+    }
+
+    /// The fed allocation is fixed for the process. Format, flags, mapping,
+    /// dimension, stride and shift are constant. The remaining fields are
+    /// FirstElement and NumElements. fed_word_matches bounds the offset.
+    pub(crate) fn slot_key(self) -> (u32, u32) {
+        const _: () = assert!(larp_shader::emit::CONSTANTS_REACH <= u32::MAX as u64);
+        (self.copy.offset(self.address) as u32 / 4, self.len / 4)
+    }
+
+    pub(crate) fn range(self) -> (u64, u32) {
+        (self.address, self.len)
+    }
+
+    pub(crate) fn hold(self, list: &crate::host::HostList) {
+        use crate::askwhy::{Ask, Who};
+        let len = u64::from(self.len);
+        self.copy.owned_use(list, self.address, len, Ask::sized(Who::TableSrv, len));
+    }
 }
 
 /// Why a placed shader view of a buffer has no [`fed_bytes`].
@@ -4439,6 +4586,64 @@ fn give_back<T>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fed_srv_matches_normalized_buffer_view_and_exact_end() {
+        // Check the window, clipping and final descriptor independently of
+        // the copy and D3D12 device. Include non-zero FirstElement and base.
+        for (base, first, stride, count) in [(0, 0, 4, 1), (16, 4, 4, 3), (4, 1, 12, 4), (0, 2, 24, 7), (0, 1, 2048, 1)] {
+            let mut original = raw_srv_desc(first, count);
+            if stride != 4 {
+                original.Format = DXGI_FORMAT_UNKNOWN;
+                original.Anonymous.Buffer = D3D12_BUFFER_SRV {
+                    FirstElement: first, NumElements: count, StructureByteStride: stride, Flags: D3D12_BUFFER_SRV_FLAG_NONE,
+                };
+            }
+            original.Shader4ComponentMapping = 0;
+            let offset = base + first * u64::from(stride);
+            let len = count * stride;
+            let end = offset + u64::from(len);
+            assert!(matches_fed_srv(&original, base, offset, len, end));
+            assert!(!matches_fed_srv(&original, base, offset, len, end - 1));
+            assert!(!matches_fed_srv(&original, base, offset, len + 4, end + 4));
+            assert!(!matches_fed_srv(&original, base, offset + 16, len, end + 16));
+            let (start, n, shift) = raw_window(base, first, count, stride).unwrap();
+            let fast = raw_srv_desc(offset / 4, len / 4);
+            assert_eq!(fast.Format, DXGI_FORMAT_R32_TYPELESS);
+            assert_eq!(fast.ViewDimension, original.ViewDimension);
+            assert_eq!(fast.Shader4ComponentMapping, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+            // SAFETY: this is a buffer SRV.
+            let b = unsafe { fast.Anonymous.Buffer };
+            assert_eq!((b.FirstElement, b.NumElements, shift), (start, elements_inside(start, n, 4, end), 0));
+            assert_eq!(b.StructureByteStride, 0);
+            assert_eq!(b.Flags, D3D12_BUFFER_SRV_FLAG_RAW);
+            assert!(buffer_srv_view_ok(fast.Format, &b, end));
+        }
+    }
+
+    #[test]
+    fn fed_srv_rejects_stale_words_shifted_typed_and_malformed_views() {
+        use larp_shader::emit::{BYTES_IN_HEAP, CONSTANTS_REACH};
+        assert!(fed_word_matches(BYTES_IN_HEAP | 1, 16, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | 1, 32, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | 1, 17, 4));
+        assert!(!fed_word_matches(1, 16, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP | (CONSTANTS_REACH / 16) as u32, CONSTANTS_REACH, 4));
+        assert!(!fed_word_matches(BYTES_IN_HEAP, u64::MAX - 15, 16));
+        let raw = raw_srv_desc(0, 1);
+        assert!(!matches_fed_srv(&raw, 4, 4, 4, 256));
+        assert!(!matches_fed_srv(&raw, 0, 0, 0, 256));
+        assert!(!matches_fed_srv(&raw, 0, 0, 3, 256));
+        let mut changed = raw;
+        changed.Format = DXGI_FORMAT_R32_FLOAT;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+        changed = raw;
+        changed.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+        changed = raw;
+        changed.Anonymous.Buffer.StructureByteStride = 16;
+        assert!(!matches_fed_srv(&changed, 0, 0, 4, 256));
+    }
 
     #[test]
     fn typed_views_reach_the_ray_tile_lists_overflow_within_their_copy() {

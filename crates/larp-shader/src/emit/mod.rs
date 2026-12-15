@@ -106,6 +106,7 @@ pub use by_hash::{code_key, rules_for};
 pub mod sites;
 mod container;
 mod counted;
+pub mod dof;
 #[cfg(any(feature = "host", all(test, windows)))]
 pub mod host;
 mod lower;
@@ -132,6 +133,8 @@ pub use rect::rect_list_gs;
 pub use shader::{
     BYTES_IN_HEAP, CONSTANTS_IN_HEAP, CONSTANTS_REACH, MEMORY_FAULTS, MEMORY_PAGES, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SHIFT_STRUCTURE, SLOT_SHIFTS, SLOT_STRIDES,
     DirectPlan, DirectSource, direct_plan, SLOT_STRIDES_COUNT, SLOT_TABLES, TABLE_SLOT_MASK, SLOT_DIRECT_BASE, MAX_DIRECT_SLOTS, is_direct_constant_slot, USER_DATA_SPACE, USER_GROUP_BASE, USER_MEMORY_BASE, USER_QUAD_MASK, USER_ZERO,
+    SLOT_RAW_BASE, MAX_RAW_SLOTS, USER_RAW_BIAS, USER_RAW_FULL, MAX_FULL_RAW_SLOTS, is_raw_table_slot,
+    TableSrv,
     USER_VIEW_ADDRESS, USER_VIEW_BIAS, VIEW_INTEGER, VIEW_SIGNED, VIEW_STRIDE_BITS, heap_view_slot, set_view_heap_limit, set_view_title_limit, view_heap_limit, view_title_limit,
 };
 pub use shader::{LOOP_REPORT_ENTRIES, loop_report_read, loop_report_slot};
@@ -349,6 +352,8 @@ pub struct HostShader {
     /// The tables' constant views the program reads through a root SRV of
     /// their own ([`SLOT_DIRECT_BASE`]), not through the lists.
     pub direct_constants: Vec<DirectConstant>,
+    /// Per-register sources of resolved descriptor tables.
+    pub table_srvs: Vec<TableSrv>,
 }
 
 /// A table's constant view the shader reads only at offsets fixed in its
@@ -395,19 +400,21 @@ impl HostShader {
 pub const ROOT_DWORDS: u32 = 64;
 /// The most a graphics stage's bindings may reach ([`HostShader::root_dwords_bound`])
 /// with views read through root SRVs of their own ([`DirectConstant`]): a pipeline's two
-/// stages share [`ROOT_DWORDS`], with room for the quad mask stage's dwords.
-pub const DIRECT_BUDGET_GRAPHICS: u32 = 30;
+/// stages share 64. Pipeline creation checks actual costs including the quad mask.
+pub const DIRECT_BUDGET_GRAPHICS: u32 = 28;
+pub const DIRECT_BUDGET_PIXEL: u32 = 36;
 /// [`DIRECT_BUDGET_GRAPHICS`] for a compute stage, which has the root signature alone.
-pub const DIRECT_BUDGET_COMPUTE: u32 = 56;
-const _: () = assert!(2 * DIRECT_BUDGET_GRAPHICS + 4 <= ROOT_DWORDS && DIRECT_BUDGET_COMPUTE <= ROOT_DWORDS);
+pub const DIRECT_BUDGET_COMPUTE: u32 = 60;
+const _: () = assert!(DIRECT_BUDGET_GRAPHICS + DIRECT_BUDGET_PIXEL <= ROOT_DWORDS && DIRECT_BUDGET_COMPUTE <= ROOT_DWORDS);
 
+/// Fixed raw SRVs and the lists each use a one-DWORD table.
 /// The root signature dwords `larp-gpu`'s host pipeline spends at most on bindings of
 /// these: the user data (a multiple of 4), two a root view, one the lists' table
 /// ([`SLOT_TABLES`]), two a root UAV (some are one-view tables, one). One rule for the
 /// translator's budget and the tests, which `larp-gpu` checks its layout against.
 pub fn root_dwords_bound(user_data: &[UserData], root_srvs: &[u8], root_cbvs: usize, root_uavs: usize) -> u32 {
     let user = user_data.iter().map(|u| u.index + 1).max().unwrap_or(0).next_multiple_of(4);
-    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES { 1 } else { 2 }).sum();
+    let srvs: u32 = root_srvs.iter().map(|&s| if s == SLOT_TABLES || is_raw_table_slot(s) { 1 } else { 2 }).sum();
     user + srvs + 2 * (root_cbvs + root_uavs) as u32
 }
 
@@ -429,7 +436,8 @@ pub struct UserData {
 pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
     let _zone = larp_tracy::zone!("shader: translate");
     let c = Container::parse(container)?;
-    let native = translated_program(&c)?;
+    let mut native = translated_program(&c)?;
+    dof::apply(&c, &mut native);
     let p = crate::spill::build(&native)?;
     // Host ray queries in place of listed structure walks ([`sites`]); as before if that
     // form does not translate.
@@ -499,6 +507,7 @@ pub fn quad_mask_ps(first: &[u8]) -> Result<HostShader, ShaderError> {
         constant_reads: Vec::new(),
         slot_views: Vec::new(),
         direct_constants: Vec::new(),
+        table_srvs: Vec::new(),
         lds_meetings: [0; 2],
     })
 }
@@ -1193,6 +1202,7 @@ fn emit_program(
         constant_reads: l.constant_reads,
         slot_views: l.slot_views,
         direct_constants: l.direct_constants,
+        table_srvs: l.table_srvs,
     };
     Ok((shader, wave_size))
 }

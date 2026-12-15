@@ -154,7 +154,11 @@ impl Shader {
                 let zone = larp_tracy::zone!("shader translation", "{} {}", self.stage, self.hash);
                 // A program with a replacement: its views read as the replacement's code reads
                 // them, through the lists (`shader_replace::has`).
-                let lists = crate::shader_replace::has(&self.hash, self.stage);
+                let replacement = crate::shader_replace::has(&self.hash, self.stage);
+                // Replacements were authored with the original blur.
+                let in_focus = replacement && u64::from_str_radix(&self.hash, 16)
+                    .is_ok_and(larp_shader::emit::dof::stripped);
+                let lists = replacement && !in_focus;
                 let mut done = translate(&self.container, false, lists);
                 drop(zone);
                 // A program that does not translate, with a replacement whose interface is made
@@ -187,6 +191,7 @@ impl Shader {
                 // translation's (`shader_replace`); after the save, which keeps the translator's
                 // output.
                 match &mut done {
+                    Ok(_) if in_focus && !without => {}
                     Ok(t) => {
                         let applied = crate::shader_replace::apply(&self.hash, self.stage, &mut t.host);
                         t.replaced = applied.is_some();
