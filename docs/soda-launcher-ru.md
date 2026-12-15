@@ -1,6 +1,6 @@
 # Soda × Vodka для Windows x64
 
-Лаунчер и экспериментальная реализация DLSS 5 Neural Rendering адаптированы из [Vodka 8ae22b0](https://github.com/skuza-oss/vodka/tree/8ae22b02f19c15bf0da60a8f0d4fb076004e88f7). Основа сборки — [Soda 4c5d087](https://github.com/thehexieoss/soda/tree/4c5d08717a5f70ac84ff3bda911acd5ae158db84). Лицензия исходного кода — GPL-3.0. Благодарности авторам графической интеграции приведены в [nr.rs](../crates/larp-gpu/src/dlss/nr.rs). Лицензия шрифта находится в [OFL.txt](../launcher/src/fonts/OFL.txt).
+Лаунчер и экспериментальная реализация DLSS 5 Neural Rendering адаптированы из [Vodka 8ae22b0](https://github.com/skuza-oss/vodka/tree/8ae22b02f19c15bf0da60a8f0d4fb076004e88f7). Основа сборки — [Soda 1.1.4](https://github.com/thehexieoss/soda/tree/v1.1.4). Лицензия исходного кода — GPL-3.0. Благодарности авторам графической интеграции приведены в [nr.rs](../crates/larp-gpu/src/dlss/nr.rs). Лицензия шрифта находится в [OFL.txt](../launcher/src/fonts/OFL.txt).
 
 ## Готовая сборка
 
