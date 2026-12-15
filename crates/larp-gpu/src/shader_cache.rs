@@ -187,7 +187,8 @@ impl<F: Fn(&[u8]) -> Result<HostShader, String> + Send + Sync> Converter for Tra
     fn version(&self) -> u32 {
         // Version 1 did not distinguish translations made for 32-lane hosts; 2 had no
         // `direct_constants`.
-        3
+        // Version 3 carried per-view biases without table metadata.
+        4
     }
     fn convert(&self, input: &[u8]) -> anyhow::Result<Vec<u8>> {
         self.ran.store(true, Ordering::Relaxed);
@@ -249,7 +250,7 @@ fn cached(
     (converter.translate)(container)
 }
 
-const MAGIC: &[u8; 4] = b"VSH1";
+const MAGIC: &[u8; 4] = b"VSH2";
 const STAGES: [HwStage; 8] = [
     HwStage::Ls,
     HwStage::Hs,
@@ -366,6 +367,12 @@ fn encode(s: &HostShader) -> Vec<u8> {
             word(&mut out, value);
         }
     }
+    word(&mut out, s.table_srvs.len() as u32);
+    for t in &s.table_srvs {
+        // Preserve the VSH2 layout. Only raw SRVs (kind 11) can be promoted.
+        out.extend_from_slice(&[t.register, t.slot, 11, 0]);
+        word(&mut out, t.entry);
+    }
     out
 }
 
@@ -462,6 +469,50 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
             end: r.word().filter(|end| (1..=1 << 16).contains(end))?,
         });
     }
+    use larp_shader::emit::{
+        TableSrv, MAX_RAW_SLOTS, MAX_FULL_RAW_SLOTS, SLOT_RAW_BASE, USER_RAW_BIAS, USER_RAW_FULL, is_raw_table_slot,
+    };
+    let n = r.word()? as usize;
+    if n > usize::from(MAX_RAW_SLOTS) || n != root_srvs.iter().filter(|&&s| is_raw_table_slot(s)).count() {
+        return None;
+    }
+    // One packed word or a dense, register-indexed set of full offsets.
+    // Validate before the hot path indexes its fixed-size scratch array.
+    let mut packed = false;
+    let mut offsets = 0u32;
+    for u in &user_data {
+        match u.root {
+            RootType::Other(USER_RAW_BIAS) => {
+                if packed || u.slot != 0 || u.dword != 0 {
+                    return None;
+                }
+                packed = true;
+            }
+            RootType::Other(USER_RAW_FULL) => {
+                if usize::from(u.slot) >= MAX_FULL_RAW_SLOTS || u.dword != 0 || offsets & (1 << u.slot) != 0 {
+                    return None;
+                }
+                offsets |= 1 << u.slot;
+            }
+            _ => {}
+        }
+    }
+    if packed && (n == 0 || offsets != 0) || !packed && offsets != (1 << n) - 1 {
+        return None;
+    }
+    let mut table_srvs = Vec::<TableSrv>::with_capacity(n);
+    for _ in 0..n {
+        let [register, slot, shape, uint] = <[u8; 4]>::try_from(r.take(4)?).ok()?;
+        let entry = r.word()?;
+        if !is_raw_table_slot(register) || usize::from(register - SLOT_RAW_BASE) >= n || !root_srvs.contains(&register)
+            || table_srvs.iter().any(|t| t.register == register)
+            || shape != 11 || uint != 0
+            || (packed && !slot_views.iter().any(|&(s, e)| s == slot && (e == entry || e == larp_shader::emit::EVERY_ENTRY)))
+        {
+            return None;
+        }
+        table_srvs.push(TableSrv { register, slot, entry });
+    }
     r.0.is_empty().then_some(HostShader {
         stage,
         dxil,
@@ -478,6 +529,7 @@ fn decode(bytes: &[u8]) -> Option<HostShader> {
         constant_reads,
         slot_views,
         direct_constants,
+        table_srvs,
     })
 }
 
@@ -501,6 +553,55 @@ fn direct_constants_read_back_as_written() {
     assert_eq!(decode(&encode(&other)), None);
     s.direct_constants.clear();
     assert_ne!(encode(&s), bytes);
+}
+
+#[cfg(test)]
+#[test]
+fn raw_table_bindings_round_trip_with_their_bias_sources() {
+    use larp_shader::emit::{SLOT_RAW_BASE, USER_RAW_BIAS};
+    let mut shader = larp_shader::emit::host::stub_ps();
+    use larp_shader::emit::TableSrv;
+    shader.root_srvs = vec![SLOT_RAW_BASE, SLOT_RAW_BASE + 1];
+    shader.user_data = vec![UserData { index: 4, root: RootType::Other(USER_RAW_BIAS), slot: 0, dword: 0 }];
+    shader.slot_views = vec![(2, 5), (1, 7)];
+    shader.table_srvs = vec![
+        TableSrv { register: SLOT_RAW_BASE, slot: 2, entry: 5 },
+        TableSrv { register: SLOT_RAW_BASE + 1, slot: 1, entry: 7 },
+    ];
+    let mut full = shader.clone();
+    full.slot_views.clear();
+    assert!(decode(&encode(&full)).is_none()); // Packed needs real views.
+    full.user_data = (0..2).map(|k| UserData {
+        index: 4 + u32::from(k), root: RootType::Other(larp_shader::emit::USER_RAW_FULL), slot: k, dword: 0,
+    }).collect();
+    assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
+    // The full offsets can be in earlier live rows, out of register order.
+    let mut sparse = full.clone();
+    sparse.user_data[0].index = 14;
+    sparse.user_data[1].index = 9;
+    sparse.user_data.push(UserData { index: 8, root: RootType::Table, slot: 2, dword: 0 });
+    sparse.user_data.sort_by_key(|u| u.index);
+    assert_eq!(decode(&encode(&sparse)).as_ref(), Some(&sparse));
+    full.slot_views.push((2, 5)); // Another use independently requires a descriptor.
+    assert_eq!(decode(&encode(&full)).as_ref(), Some(&full));
+    full.user_data.push(shader.user_data[0].clone());
+    assert!(decode(&encode(&full)).is_none());
+    full.user_data.pop();
+    for invalid in [0, 2, 4, u8::MAX] {
+        full.user_data[1].slot = invalid;
+        assert!(decode(&encode(&full)).is_none());
+    }
+    full.user_data.pop();
+    assert!(decode(&encode(&full)).is_none());
+    let mut bytes = encode(&shader);
+    assert_eq!(decode(&bytes), Some(shader));
+    let n = bytes.len();
+    assert!(decode(&bytes[..n - 1]).is_none());
+    bytes[n - 6] = 10; // Typed Buffer from the previous experiment.
+    assert!(decode(&bytes).is_none());
+    bytes[n - 6] = 11;
+    bytes[n - 8] = SLOT_RAW_BASE + larp_shader::emit::MAX_RAW_SLOTS;
+    assert!(decode(&bytes).is_none());
 }
 
 #[cfg(test)]
@@ -605,6 +706,7 @@ fn scoped_rules_invalidation_preserves_unaffected_cache_entries() {
             dxil: vec![0x44, 0x58, 0x42, 0x43, tag],
             user_data: Vec::new(),
             direct_constants: Vec::new(),
+            table_srvs: Vec::new(),
             samplers: Vec::new(),
             static_samplers: Vec::new(),
             root_cbvs: Vec::new(),

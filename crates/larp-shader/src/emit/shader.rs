@@ -126,6 +126,29 @@ pub const SLOT_DIRECT_BASE: u8 = 128;
 /// How many [`SLOT_DIRECT_BASE`] slots a shader may take.
 pub const MAX_DIRECT_SLOTS: u8 = 16;
 
+/// One resolved descriptor per raw table.
+pub const SLOT_RAW_BASE: u8 = SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS;
+pub const MAX_RAW_SLOTS: u8 = 16;
+/// Two bits per register. Requires a real descriptor for each binding.
+pub const USER_RAW_BIAS: u32 = 0x110;
+/// Full byte offset for register SLOT_RAW_BASE + UserData::slot. All offsets
+/// of the stage must fit in the constant rows already needed for packed mode.
+pub const USER_RAW_FULL: u32 = 0x120;
+pub const MAX_FULL_RAW_SLOTS: usize = 4;
+const _: () = assert!(MAX_RAW_SLOTS * 2 == 32);
+
+/// A statically addressed raw SRV in the same resolved heap as the list path.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct TableSrv {
+    pub register: u8,
+    pub slot: u8,
+    pub entry: u32,
+}
+
+pub const fn is_raw_table_slot(slot: u8) -> bool {
+    slot >= SLOT_RAW_BASE && slot < SLOT_RAW_BASE + MAX_RAW_SLOTS
+}
+
 /// Whether root SRV `slot` is a table constant view's ([`SLOT_DIRECT_BASE`]).
 pub const fn is_direct_constant_slot(slot: u8) -> bool {
     slot >= SLOT_DIRECT_BASE && slot < SLOT_DIRECT_BASE + MAX_DIRECT_SLOTS
@@ -409,6 +432,7 @@ pub(crate) struct Shader {
     pub root_cbvs: Vec<(u8, V)>,
     /// Root SRVs (raw buffers) read, likewise.
     pub root_srvs: Vec<(u8, V)>,
+    pub table_srvs: Vec<TableSrv>,
     /// Root UAVs (raw buffers) read or written, likewise.
     pub root_uavs: Vec<(u8, V)>,
     pub flags: u64,
@@ -500,6 +524,7 @@ impl Shader {
             cmp_samplers: 0,
             root_cbvs: Vec::new(),
             root_srvs: Vec::new(),
+            table_srvs: Vec::new(),
             root_uavs: Vec::new(),
             flags: 0,
             ordered_views: false,
@@ -940,6 +965,15 @@ impl Shader {
                 passes |= super::bitcode::opt::BARRIERS;
             }
             self.m.optimise(passes);
+            let needed = super::bitcode::opt::DEAD | super::bitcode::opt::FOLD;
+            if self.mesh.is_some()
+                && super::host_uses_wave32()
+                && self.wave_size.is_none_or(|size| size == 32)
+                && passes & needed == needed
+                && self.m.fold_mesh_samples(super::by_hash::current_hash())
+            {
+                self.m.optimise(passes);
+            }
             if gather_constants && passes & super::bitcode::opt::FIXED != 0 {
                 self.m.hoist_gather_constants();
             }
@@ -947,6 +981,12 @@ impl Shader {
                 let hash = super::by_hash::current_hash();
                 self.m.fold_shadow_discards(hash);
                 self.m.share_vehicle_predicates(hash, self.t.i1);
+            }
+            // Match only the final compute loops, after all shape-dependent folds.
+            if self.threads.is_some() && self.mesh.is_none()
+                && passes & needed == needed && passes & super::bitcode::opt::FIXED != 0
+            {
+                self.m.hoist_light_loops(super::by_hash::current_hash());
             }
             let used = self.m.usage();
             for (flag, used) in [

@@ -46,8 +46,52 @@ fn trim(feed: &mut Feed) -> usize {
 
 fn snapshot(feed: &mut Feed, at: u64, bytes: &[u8]) {
     let scratch_off = feed.scratch.len() as u32;
-    feed.scratch.extend_from_slice(bytes);
+    take_append(bytes.as_ptr() as usize, &mut feed.scratch, bytes.len());
     feed.pending_small.push(SmallWrite { at, scratch_off, len: bytes.len() as u32 });
+}
+
+#[test]
+fn append_preserves_prefix_and_exact_bytes_through_growth() {
+    let source: Vec<u8> = (0..8192).map(|i| (i * 73 + 31) as u8).collect();
+    let mut dst = vec![1, 7, 11];
+    let mut expected = dst.clone();
+    for len in [0, 1, 1024, 1025, 4095, 4096] {
+        for offset in [1, 15, 4095] {
+            let bytes = &source[offset..offset + len];
+            take_append(bytes.as_ptr() as usize, &mut dst, len);
+            expected.extend_from_slice(bytes);
+            assert_eq!(dst, expected);
+        }
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[test]
+fn append_discards_partial_page_reads_and_recovers() {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_NOACCESS, PAGE_READWRITE, VirtualAlloc, VirtualFree, VirtualProtect,
+    };
+    // SAFETY: both pages belong to this allocation. Only the first stays readable.
+    let base = unsafe { VirtualAlloc(std::ptr::null(), 8192, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+    assert!(!base.is_null());
+    let mut old = 0;
+    // SAFETY: the two disjoint ranges are each one page in the allocation.
+    unsafe {
+        base.cast::<u8>().write_bytes(0xad, 4096);
+        assert_ne!(VirtualProtect(base.cast::<u8>().add(4096).cast(), 4096, PAGE_NOACCESS, &mut old), 0);
+    }
+    let mut dst = vec![0x4c; 13];
+    let mut expected = dst.clone();
+    for (back, len) in [(0, 1), (63, 1024), (97, 1025), (2049, 4096)] {
+        take_append(base as usize + 4096 - back, &mut dst, len);
+        expected.resize(expected.len() + len, 0);
+        assert_eq!(dst, expected);
+        take_append(base as usize + 4096 - 97, &mut dst, 97);
+        expected.extend_from_slice(&[0xad; 97]);
+        assert_eq!(dst, expected);
+    }
+    // SAFETY: no outstanding reads. Release the original reservation as a whole.
+    unsafe { VirtualFree(base, 0, MEM_RELEASE) };
 }
 
 #[test]

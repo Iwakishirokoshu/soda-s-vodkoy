@@ -66,35 +66,104 @@ impl ChangeMask {
     }
 }
 
-impl Picks {
-    /// Keep the mask off the stack of draws which skip the heap pass.
-    #[inline(never)]
-    fn changed_slots(&self, changes: &[Range], slots: &mut Vec<u32>) -> usize {
-        let mut mask = ChangeMask([0; WORDS]);
-        if changes.len() > 1 && mask.mark(changes) {
-            self.scan_watches(changes, slots, |watch| mask.rules_out(watch))
+type Slots = crate::host::FastMap<Range, std::collections::BTreeSet<u32>>;
+
+/// One owner per range. Folding is safe only AFTER checking that both
+/// endpoints are in the same unfolded word. Crossings and malformed
+/// ranges always go through the original exact test.
+pub(super) struct Watches {
+    words: Box<[Slots]>,
+    wide: Slots,
+}
+
+impl Default for Watches {
+    fn default() -> Self {
+        Self {
+            words: (0..WORDS).map(|_| Slots::default()).collect(),
+            wide: Slots::default(),
+        }
+    }
+}
+
+impl Watches {
+    fn group(&mut self, (start, end): Range) -> &mut Slots {
+        let word = start >> WORD_SHIFT;
+        if start < end && word == (end - 1) >> WORD_SHIFT {
+            &mut self.words[ChangeMask::index(word)]
         } else {
-            self.scan_watches(changes, slots, |_| false)
+            &mut self.wide
         }
     }
 
-    fn scan_watches(
-        &self,
-        changes: &[Range],
-        slots: &mut Vec<u32>,
-        skip: impl Fn(Range) -> bool,
-    ) -> usize {
-        let mut rejected = 0;
-        for (&watch, at) in &self.by_watch {
-            if skip(watch) {
-                rejected += 1;
-            } else if meets(changes, watch) {
-                slots.extend(at.iter().copied());
+    pub(super) fn insert(&mut self, range: Range, slot: u32) {
+        self.group(range).entry(range).or_default().insert(slot);
+    }
+
+    pub(super) fn remove(&mut self, range: Range, slot: u32) {
+        let group = self.group(range);
+        if let Some(at) = group.get_mut(&range) {
+            at.remove(&slot);
+            if at.is_empty() {
+                group.remove(&range);
             }
         }
-        rejected
     }
 
+    fn groups(&self) -> impl Iterator<Item = &Slots> {
+        self.words.iter().chain(std::iter::once(&self.wide))
+    }
+
+    fn sizes(&self, trace: &mut HeapViews) {
+        trace.watch_wide = self.wide.len();
+        trace.watches = self.groups().map(Slots::len).sum();
+        trace.watch_capacity = self.groups().map(Slots::capacity).sum();
+    }
+
+    /// Keep the mask off the stack of draws which skip the heap pass.
+    /// The caller sorts and deduplicates all slot sources together.
+    #[inline(never)]
+    fn changed_slots(&self, changes: &[Range], slots: &mut Vec<u32>, trace: &mut HeapViews) {
+        let mut mask = ChangeMask([0; WORDS]);
+        let mut visited = self.wide.len();
+        let mut rejected = 0;
+        if changes.len() > 1 && mask.mark(changes) {
+            for (group, &bits) in self.words.iter().zip(&mask.0) {
+                if bits != 0 {
+                    visited += group.len();
+                    rejected += scan(group, changes, slots, |watch| mask.rules_out(watch));
+                }
+            }
+        } else {
+            // Single change, invalid change or oversized mask: scan all keys.
+            for group in &self.words {
+                visited += group.len();
+                scan(group, changes, slots, |_| false);
+            }
+        }
+        scan(&self.wide, changes, slots, |_| false);
+        trace.watch_visited = visited;
+        trace.exact_checks = visited - rejected;
+    }
+}
+
+fn scan(
+    group: &Slots,
+    changes: &[Range],
+    slots: &mut Vec<u32>,
+    skip: impl Fn(Range) -> bool,
+) -> usize {
+    let mut rejected = 0;
+    for (&watch, at) in group {
+        if skip(watch) {
+            rejected += 1;
+        } else if meets(changes, watch) {
+            slots.extend(at.iter().copied());
+        }
+    }
+    rejected
+}
+
+impl Picks {
     pub(super) fn select_slots(
         &self,
         slots: &mut Vec<u32>,
@@ -103,6 +172,9 @@ impl Picks {
         buffer_slots: impl FnOnce() -> Vec<u32>,
         trace: &mut HeapViews,
     ) -> (bool, [u64; 5]) {
+        if trace.start != 0 {
+            self.by_watch.sizes(trace);
+        }
         let mut why = [0; 5];
         let (1.., Some(changes), Some(entries)) = (self.passes, changes, entries) else {
             slots.extend(buffer_slots());
@@ -122,9 +194,11 @@ impl Picks {
             let changes = joined(changes);
             trace.joined = changes.len();
             trace.scan = stamp();
-            trace.mask_rejects = self.changed_slots(&changes, slots);
-            trace.exact_checks = self.by_watch.len() - trace.mask_rejects;
+            self.by_watch.changed_slots(&changes, slots, trace);
             trace.scanned = stamp();
+            if trace.start != 0 {
+                trace.mask_rejects = trace.watches - trace.exact_checks;
+            }
         }
         why[0] = written as u64;
         why[1] = (released - written) as u64;
@@ -163,7 +237,10 @@ mod tests {
         put(&mut p, 3, (5 * M, 6 * M));
         put(&mut p, 4, (WRAP + M, WRAP + 2 * M));
         let check = |p: &Picks, expected: &[u32], rejected, checked| {
-            let mut trace = HeapViews::default();
+            let mut trace = HeapViews {
+                start: 1,
+                ..Default::default()
+            };
             let mut slots = vec![8];
             let (all, why) = p.select_slots(
                 &mut slots,
@@ -202,7 +279,10 @@ mod tests {
             };
             put(&mut p, 2, (M, 2 * M));
             let mut slots = vec![7];
-            let mut trace = HeapViews::default();
+            let mut trace = HeapViews {
+                start: 1,
+                ..Default::default()
+            };
             let (all, _) = p.select_slots(
                 &mut slots,
                 (!lost_changes).then_some(vec![(0, 1), (4 * M, 5 * M)]),
@@ -245,15 +325,141 @@ mod tests {
             (vec![(M, 129 * M + 1), (WRAP + 3, WRAP + 5)], true),
         ] {
             let mut want = Vec::new();
-            for (&watch, at) in &p.by_watch {
-                if meets(&changes, watch) {
-                    want.extend(at.iter().copied());
+            for (&slot, picked) in &p.slots {
+                if meets(&changes, picked.watch) {
+                    want.push(slot);
                 }
             }
             let mut got = Vec::new();
-            let skipped = p.changed_slots(&changes, &mut got);
+            let mut trace = HeapViews {
+                start: 1,
+                ..Default::default()
+            };
+            p.by_watch.sizes(&mut trace);
+            p.by_watch.changed_slots(&changes, &mut got, &mut trace);
+            got.sort_unstable();
+            want.sort_unstable();
             assert_eq!(got, want, "{changes:?}");
-            assert_eq!(skipped > 0, filtered, "{changes:?}");
+            assert_eq!(trace.watches > trace.exact_checks, filtered, "{changes:?}");
+        }
+    }
+
+    #[test]
+    fn only_marked_words_and_crossings_are_visited() {
+        let mut p = Picks {
+            passes: 1,
+            ..Default::default()
+        };
+        for word in 0..WORDS as u32 {
+            let at = u64::from(word) << WORD_SHIFT;
+            put(&mut p, word, (at, at + M));
+        }
+        // Two slots with the same range, a folded alias, a crossing and a
+        // range whose endpoints alias after an entire turn around the mask.
+        put(&mut p, 600, (0, M));
+        put(&mut p, 601, (WRAP, WRAP + M));
+        put(&mut p, 602, (64 * M - 1, 64 * M + 1));
+        put(&mut p, 603, (1, WRAP + 1));
+        put(&mut p, 604, (M, 2 * M));
+        let check = |p: &Picks, expected: &[u32], visited, checks| {
+            let mut trace = HeapViews {
+                start: 1,
+                ..Default::default()
+            };
+            let mut out = Vec::new();
+            p.select_slots(
+                &mut out,
+                Some(vec![(0, 1), (64 * M, 64 * M + 1)]),
+                Some(vec![]),
+                Vec::new,
+                &mut trace,
+            );
+            out.sort_unstable();
+            assert_eq!(out, expected);
+            assert_eq!(trace.watch_visited, visited);
+            assert_eq!(trace.watch_wide, 2);
+            assert_eq!(trace.exact_checks, checks);
+            assert_eq!(trace.mask_rejects, trace.watches - checks);
+            assert!(trace.watch_capacity >= trace.watches);
+        };
+        check(&p, &[0, 1, 600, 602, 603], 6, 5);
+        p.take(600);
+        check(&p, &[0, 1, 602, 603], 6, 5);
+        p.take(0);
+        put(&mut p, 0, (128 * M, 128 * M + 1));
+        check(&p, &[1, 602, 603], 5, 4);
+    }
+
+    #[test]
+    fn mutations_match_flat_scan_with_or_without_tracing() {
+        let mut p = Picks {
+            passes: 1,
+            ..Default::default()
+        };
+        let mut seed = 0xc36a_d88e_95bd_f5f1u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut flat = Slots::default();
+        for step in 0..512 {
+            for _ in 0..12 {
+                let slot = (next() % 256) as u32;
+                if let Some(old) = p.take(slot) {
+                    let at = flat.get_mut(&old.watch).unwrap();
+                    assert!(at.remove(&slot));
+                    if at.is_empty() {
+                        flat.remove(&old.watch);
+                    }
+                }
+                if next() % 5 == 0 {
+                    continue;
+                }
+                let base = (next() % 1024) << WORD_SHIFT;
+                let start = base.saturating_sub(next() % 3);
+                let len = [1, M, M + 1, 64 * M, WRAP + 1][next() as usize % 5];
+                let range = (start, start + len);
+                put(&mut p, slot, range);
+                flat.entry(range).or_default().insert(slot);
+            }
+            let changes = joined(
+                (0..1 + step % 17)
+                    .map(|_| {
+                        let start = (next() % 1024) << WORD_SHIFT;
+                        (start, start + 1 + next() % (3 * M))
+                    })
+                    .collect(),
+            );
+            let mut mask = ChangeMask([0; WORDS]);
+            let filtered = changes.len() > 1 && mask.mark(&changes);
+            let mut expected = Vec::new();
+            let skipped = scan(&flat, &changes, &mut expected, |w| {
+                filtered && mask.rules_out(w)
+            });
+            expected.sort_unstable();
+            for start in [0, 1] {
+                let mut trace = HeapViews {
+                    start,
+                    ..Default::default()
+                };
+                let mut actual = Vec::new();
+                p.select_slots(
+                    &mut actual,
+                    Some(changes.clone()),
+                    Some(vec![]),
+                    Vec::new,
+                    &mut trace,
+                );
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "iteration {step}");
+                if start != 0 {
+                    assert_eq!(trace.watches, flat.len());
+                    assert_eq!(trace.mask_rejects, skipped);
+                    assert_eq!(trace.exact_checks, flat.len() - skipped);
+                }
+            }
         }
     }
 

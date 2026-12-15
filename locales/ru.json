@@ -311,6 +311,8 @@
     "setting.map_msaa.label": "Сглаживание карты",
     "setting.mirror_quality.about": "Качество отражений в зеркалах.",
     "setting.mirror_quality.label": "Качество зеркал",
+    "setting.depth_of_field.about": "Отключите размытие, чтобы объекты оставались в фокусе на любом расстоянии. Изменение вступит в силу после перезапуска.",
+    "setting.depth_of_field.label": "Глубина резкости",
     "setting.motion_blur.about": "Размытие в движении.",
     "setting.motion_blur.label": "Размытие в движении",
     "setting.motion_blur_limit.about": "Максимальная длина шлейфа размытия (по умолчанию в игре 16).",

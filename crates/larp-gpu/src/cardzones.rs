@@ -745,6 +745,26 @@ pub(crate) fn layer_prepend(list: &ID3D12GraphicsCommandList, queue: usize) {
     });
 }
 
+/// Place the DIRECT scatter marker before already recorded texture helpers.
+/// A list whose Close failed will never execute, so discard only its marker.
+pub(crate) fn finish_direct_layer(list: &ID3D12GraphicsCommandList, closed: bool) {
+    if !collecting() {
+        return;
+    }
+    let at = list.as_raw() as usize;
+    LAYERS.with(|layers| {
+        let mut layers = layers.borrow_mut();
+        if let Some(i) = layers.iter().rposition(|x| x.list == at && !x.ahead && x.at.is_none()) {
+            let mut layer = layers.remove(i);
+            if closed {
+                layer.at = Some(0);
+                layer.prepended = true;
+                layers.insert(0, layer);
+            }
+        }
+    });
+}
+
 /// Upgrades any currently prepended layers to an immediate ahead-of-submission
 /// batch (used when coalesced sends must flush ahead of `card_before`).
 pub(crate) fn layers_flush_prepended(host: &crate::host::Host, queue: usize) {

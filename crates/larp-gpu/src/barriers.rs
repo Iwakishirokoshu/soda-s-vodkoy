@@ -88,6 +88,8 @@ use windows::core::Interface;
 
 use crate::host::{Host, HostList};
 
+pub(crate) mod scoped_copy;
+
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
 pub(crate) const SYNC_ALL: u32 = 0x1;
@@ -1171,6 +1173,9 @@ pub(crate) enum Wait {
     CopyBetween,
     /// After a copy on the card.
     CopyAfter,
+    /// Matched pair for a direct copy with proven buffer-only backing.
+    FedBefore,
+    FedAfter,
     /// Before a copy of a ray-tracing structure (`crate::rt` `copied`, a
     /// compaction or a clone).
     StructureCopyBefore,
@@ -1212,6 +1217,8 @@ impl Wait {
             Wait::CopyBefore => Global { sync: [SYNC_ALL, SYNC_COPY], access: [ACCESS_COMMON, ACCESS_COMMON] },
             Wait::CopyBetween => Global { sync: [SYNC_COPY, SYNC_COPY], access: [ACCESS_COPY_SOURCE, ACCESS_COPY_DEST] },
             Wait::CopyAfter => Global { sync: [SYNC_COPY, SYNC_ALL], access: [ACCESS_COPY_SOURCE | ACCESS_COPY_DEST, ACCESS_COMMON] },
+            Wait::FedBefore => scoped_copy::BEFORE,
+            Wait::FedAfter => scoped_copy::AFTER,
             Wait::StructureCopyBefore => Global {
                 sync: [SYNC_BUILD_RTAS | SYNC_COPY_RTAS, SYNC_COPY_RTAS],
                 access: [ACCESS_RTAS_WRITE, ACCESS_RTAS_READ],
@@ -1229,6 +1236,8 @@ impl Wait {
     fn name(self) -> &'static str {
         match self {
             Wait::ClampAfter => "after a clamp",
+            Wait::FedBefore => "before an isolated FED copy",
+            Wait::FedAfter => "after an isolated FED copy",
             Wait::CopyBefore => "before a copy on the card",
             Wait::CopyBetween => "between the copies through a list buffer",
             Wait::CopyAfter => "after a copy on the card",
@@ -1242,9 +1251,9 @@ impl Wait {
     fn site(self) -> usize {
         match self {
             Wait::ClampAfter => stats::SITE_CLAMP_AFTER,
-            Wait::CopyBefore => stats::SITE_COPY_BEFORE,
+            Wait::CopyBefore | Wait::FedBefore => stats::SITE_COPY_BEFORE,
             Wait::CopyBetween => stats::SITE_COPY_BETWEEN,
-            Wait::CopyAfter => stats::SITE_COPY_AFTER,
+            Wait::CopyAfter | Wait::FedAfter => stats::SITE_COPY_AFTER,
             Wait::StructureCopyBefore => stats::SITE_STRUCTURE_COPY_BEFORE,
             Wait::StructureCopyAfter => stats::SITE_STRUCTURE_COPY_AFTER,
             Wait::Dump => stats::SITE_DUMP,
@@ -1255,6 +1264,13 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    use crate::submit_trace::probe::Op;
+    match wait {
+        Wait::CopyBefore | Wait::FedBefore => list.probes.op(Op::Before),
+        Wait::CopyBetween => list.probes.op(Op::Between),
+        Wait::CopyAfter | Wait::FedAfter => list.probes.op(Op::After),
+        _ => {}
+    }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {

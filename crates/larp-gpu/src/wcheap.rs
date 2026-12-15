@@ -774,7 +774,7 @@ pub fn unlocking(lock: Lock) {
     if let Some(object) = lock_object_any(&lock) {
         if object.in_class() {
             crate::bufobj::lock_closing(&object);
-            let how = crate::shadow::object_written(&object);
+            let how = crate::shadow::object_written(&object, None);
             crate::bufobj::closed(&object, how);
             return;
         }

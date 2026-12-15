@@ -173,11 +173,24 @@ pub(super) fn taken(shadow: &Shadow, number: u64) {
 /// and no submission in flight can use it, the write is completed under
 /// the owned-upload lock. False leaves the
 /// caller to queue the upload.
-pub(super) fn written(shadow: &Arc<Shadow>) -> bool {
+pub(super) fn written(shadow: &Arc<Shadow>, probe: Option<&mut crate::submit_trace::uploads::Open>) -> bool {
     let (Some(d), Some(object)) = (&shadow.object_direct, &shadow.uploaded) else { return false };
     let len = shadow.len as usize;
     let sends = OWNED_SENDS.lock().unwrap_or_else(|e| e.into_inner());
-    if !d.may_write(crate::host::finished(), &DIRECTORY_READER) {
+    let finished = crate::host::finished();
+    let allowed = d.may_write(finished, &DIRECTORY_READER);
+    // Keep the original predicate authoritative. Observe the same flight
+    // under OWNED_SENDS, without consulting the hardware fence again.
+    if let Some(p) = probe {
+        p.acquired = crate::queue::system_timestamp();
+        p.finished = finished;
+        p.copy = d.copy.load(Relaxed);
+        p.reader = d.reader.load(Relaxed);
+        if d.in_directory.load(Relaxed) {
+            p.directory = DIRECTORY_READER.load(Relaxed);
+        }
+    }
+    if !allowed {
         drop(sends);
         COUNTS[2].fetch_add(1, Relaxed);
         COUNTS[3].fetch_add(len as u64, Relaxed);

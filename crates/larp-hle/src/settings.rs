@@ -326,7 +326,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "2" if s.target == Target::TextureDetail => Some(2.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        Target::NvapiCvv => match text.trim().to_ascii_lowercase().as_str() {
+        Target::NvapiCvv | Target::DepthOfField => match text.trim().to_ascii_lowercase().as_str() {
             "0" | "off" | "false" | "no" => Some(0.0),
             "1" | "on" | "true" | "yes" => Some(1.0),
             _ => None,
@@ -384,7 +384,7 @@ fn env_values(s: &Setting) -> String {
         }
         Target::TextureDetail => format!("{}, or 0 to 2", names()),
         Target::FirstPerson => format!("{}, or 0 or 1", names()),
-        Target::NvapiCvv => "on, off, 1, 0, true, false, yes, no".to_owned(),
+        Target::NvapiCvv | Target::DepthOfField => "on, off, 1, 0, true, false, yes, no".to_owned(),
         Target::Language => format!("auto, system, {}", names()),
     }
 }
@@ -416,6 +416,7 @@ fn ours(target: Target, value: Option<f64>) {
         Target::HudScale => larp_gpu::hud_layout::ask_scale(value.unwrap_or(1.0)),
         Target::FrameGenerator => larp_gpu::dlssfg::ask_generator(value.map(|v| v as u32)),
         Target::TextureDetail => larp_gpu::cardmem::ask_texture_drop(value.unwrap_or(0.0) as u32),
+        Target::DepthOfField => larp_gpu::dof::configure(value != Some(0.0)),
         Target::NvapiCvv => larp_gpu::nvapi::ask(value.is_some_and(|v| v >= 0.5)),
         Target::FirstPerson => crate::firstperson::set(value == Some(1.0)),
         Target::Language => {
@@ -471,7 +472,7 @@ fn ours_status(target: Target) -> String {
         Target::NeuralRendering | Target::NeuralRenderingStyle | Target::NeuralRenderingScale | Target::NeuralRenderingIntensity => larp_gpu::dlss::nr::status(),
         Target::RayReconstruction => larp_gpu::rr::status(),
         Target::Exposure => larp_gpu::planes::exposure_status(),
-        Target::HudPlacement | Target::HudScale => String::new(),
+        Target::HudPlacement | Target::HudScale | Target::DepthOfField => String::new(),
         Target::FrameGenerator => larp_gpu::dlssfg::status(),
         Target::TextureDetail => larp_gpu::cardmem::texture_drop_status(),
         Target::NvapiCvv => larp_gpu::nvapi::status(),
@@ -1063,6 +1064,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::DepthOfField
             | Target::FirstPerson
             | Target::Language => None,
         }
@@ -1112,6 +1114,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             | Target::FrameGenerator
             | Target::TextureDetail
             | Target::NvapiCvv
+            | Target::DepthOfField
             | Target::FirstPerson
             | Target::Language => {}
         }
@@ -1505,6 +1508,25 @@ mod tests {
         // SAFETY: as above.
         unsafe { std::env::remove_var(var) };
         got
+    }
+
+    #[test]
+    fn depth_of_field_is_chosen_for_the_next_start_and_env_wins() {
+        let def = SETTINGS.iter().find(|s| s.key == "depth_of_field").unwrap();
+        assert_eq!(def.env, Some("LARP_DEPTH_OF_FIELD"));
+        assert!(matches!(def.when, larp_game::settings::When::Start(_)));
+        assert!(!def.target.in_block());
+        let mut opt = Opt {
+            def,
+            wanted: parse(def, "on").unwrap(),
+            running: parse(def, "off").unwrap(),
+            queued: None,
+            title: None,
+            env: None,
+        };
+        assert_eq!(opt.written(), Some(0.0));
+        opt.env = Some(("1".into(), 1.0));
+        assert_eq!(opt.written(), Some(1.0));
     }
 
     /// Every value a variable's warning lists by name is one the variable

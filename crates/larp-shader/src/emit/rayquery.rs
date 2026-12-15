@@ -672,6 +672,7 @@ mod tests {
             half_accesses: 0,
             lds_meetings: [0; 2],
             direct_constants: Vec::new(),
+            table_srvs: Vec::new(),
             constant_reads: Vec::new(),
             slot_views: Vec::new(),
         };
