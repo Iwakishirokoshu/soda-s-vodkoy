@@ -2323,7 +2323,7 @@ struct Picks {
     /// (entry, slot) of the slots whose record names a table entry.
     by_entry: std::collections::BTreeSet<(u32, u32)>,
     /// The slots of each watched range.
-    by_watch: crate::host::FastMap<(u64, u64), std::collections::BTreeSet<u32>>,
+    by_watch: watch::Watches,
     /// Per host copy that slots' views read (by the copy's address): what
     /// they read of it ([`Span`]). The flattened slice depends only on the
     /// live copies and each copy's outer bounds, not on the number of views.
@@ -2517,12 +2517,7 @@ impl Picks {
         {
             self.views -= 1;
         }
-        if let Some(at) = self.by_watch.get_mut(&was.watch) {
-            at.remove(&slot);
-            if at.is_empty() {
-                self.by_watch.remove(&was.watch);
-            }
-        }
+        self.by_watch.remove(was.watch, slot);
         Some(was)
     }
 
@@ -2534,7 +2529,7 @@ impl Picks {
             self.spans.add(shadow, *from, *to);
             self.views += 1;
         }
-        self.by_watch.entry(picked.watch).or_default().insert(slot);
+        self.by_watch.insert(picked.watch, slot);
         self.slots.insert(slot, picked);
     }
 
@@ -5536,7 +5531,6 @@ impl State {
         trace.first = picks.passes == 0;
         trace.changes_lost = changes.is_none();
         trace.ended_lost = entries.is_none();
-        trace.watches = picks.by_watch.len();
         trace.before = picks.spans.spans.len();
         let mut slots = host.buffer_changes();
         let (all, mut why) =
