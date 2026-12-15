@@ -2,20 +2,28 @@
 
 **soda** is a fork of [LarpCity](https://github.com/larpcity/larp), an Xbox Series compatibility layer. It runs on Windows x64 and has experimental [Linux and SteamOS support through Proton](#linux-and-steamos). It focuses on higher rendered frame rates, steadier frame times and image quality on NVIDIA RTX hardware.
 
-**[Download soda v1.1.3](https://github.com/thehexieoss/soda/releases/tag/v1.1.3)** · [Windows](#windows-x64) · [Linux / Proton](#linux-and-steamos) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
+**[Download soda v1.1.4](https://github.com/thehexieoss/soda/releases/tag/v1.1.4)** · [Windows](#windows-x64) · [Linux / Proton](#linux-and-steamos) · [Road benchmark](#road-benchmark) · [Build from source](#building-from-source)
 
-On our RTX 5090 driving route, soda averaged **51.51 FPS** versus **34.42 FPS** for LarpCity v1.3.1. Frame Generation and Ray Reconstruction were off in both runs. Peak sampled VRAM was **2,522 MB higher** in the soda run.
+In an earlier RTX 5090 road test, [development build df80b2fe](https://github.com/thehexieoss/soda/commit/df80b2fe) averaged **51.51 FPS** versus **34.42 FPS** for LarpCity v1.3.1. Frame Generation and Ray Reconstruction were off in both runs. Peak sampled VRAM was **2,522 MB higher** in the soda run.
 
 > You need your own unpacked copy of the game. soda contains no game files, saves or prebuilt shader caches. The project is independent of the game's developer and publisher.
+
+## What changed in v1.1.4
+
+- The renderer refreshes stale buffer views after memory reuse, checks meshlet indices and fixes sun shadow tile counting.
+- Shader translation and command recording now reuse more buffer bindings. Streaming reuses temporary storage and moves part of mip preparation off the submission thread.
+- **F10 → Picture → Depth of field** lets you disable lens blur. Restart after changing it. Shader changes can cause a cache rebuild on the first launch after updating.
+
+Windows AMD and Linux/Proton gameplay have not been tested for v1.1.4. Linux support remains experimental.
 
 ## Quick start
 
 | Platform | First install | Update an existing soda install |
 |---|---|---|
-| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-UPDATE.zip) |
-| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-UPDATE.zip) |
+| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-windows-UPDATE.zip) |
+| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-linux-proton-UPDATE.zip) |
 
-Use **FULL** when moving from another fork. Download [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.3/SHA256SUMS.txt) to [verify your ZIP](docs/releases.md). Both platforms use the same executable and shaders. GitHub's automatic source archives require a build.
+Use **FULL** when moving from another fork. Download [SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.4/SHA256SUMS.txt) to [verify your ZIP](docs/releases.md). Both platforms use the same executable and shaders. GitHub's automatic source archives require a build.
 
 ### Windows x64
 
@@ -43,6 +51,8 @@ Append `--console series-s` for Series S. Use `./linux/setup.sh --check` to chec
 ## Performance defaults
 
 Starting with v1.1.3, builds embed the [soda performance profile](apps/larp/soda-defaults.env) in `larp.exe`. Running the executable directly or through Proton applies the same defaults as the Windows startup scripts. Each setting takes effect only where the hardware and driver support it. When updating from v1.1.2, replace the startup scripts and executable together.
+
+The v1.1.4 profile enables overlapping disjoint heap writes and direct scatter on eligible submissions. Set `LARP_HEAP_DIRECT_OVERLAP=0` or `LARP_SCATTER_DIRECT=0` to disable these paths individually. Experimental scoped copy barriers remain off by default.
 
 An existing environment value wins, including `0`. For example, to disable direct object uploads, put `LARP_OBJECT_DIRECT=0` in `Larp\user.env` on Windows or in `~/.config/larp/linux.env` with the LarpCity Linux scripts. Remove the override to restore the default. Changing shader settings can cause a cache rebuild.
 

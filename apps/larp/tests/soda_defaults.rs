@@ -32,7 +32,21 @@ fn direct_launch_uses_the_embedded_profile() {
     for line in settings.lines() {
         assert!(output.lines().any(|entry| entry == line), "missing {line}");
     }
-    assert!(output.lines().any(|entry| entry == "LARP_DEFER_LISTS=1"));
+    for expected in [
+        "LARP_DEFER_LISTS=1",
+        "LARP_HEAP_DIRECT_OVERLAP=1",
+        "LARP_SCATTER_DIRECT=1",
+    ] {
+        assert!(
+            output.lines().any(|entry| entry == expected),
+            "missing {expected}"
+        );
+    }
+    assert!(
+        !output
+            .lines()
+            .any(|entry| entry == "LARP_SCOPED_COPY_BARRIER=1")
+    );
     assert!(
         output
             .lines()
@@ -44,12 +58,16 @@ fn direct_launch_uses_the_embedded_profile() {
 fn explicit_zero_masks_and_wait_times_survive_startup() {
     let output = profile(&[
         ("LARP_OBJECT_DIRECT", "0"),
+        ("LARP_HEAP_DIRECT_OVERLAP", "0"),
+        ("LARP_SCATTER_DIRECT", "0"),
         ("LARP_IEEE_MUL", "0"),
         ("LARP_HOST_FLOAT", "5"),
         ("LARP_PIPELINE_WAIT_MS", "12"),
     ]);
     for setting in [
         "LARP_OBJECT_DIRECT=0",
+        "LARP_HEAP_DIRECT_OVERLAP=0",
+        "LARP_SCATTER_DIRECT=0",
         "LARP_IEEE_MUL=0",
         "LARP_HOST_FLOAT=5",
         "LARP_PIPELINE_WAIT_MS=12",

@@ -1,13 +1,21 @@
 # soda releases
 
-[soda v1.1.3](https://github.com/thehexieoss/soda/releases/tag/v1.1.3) is the first release with Windows and Linux / Proton packages. Version numbers are independent of LarpCity.
+[soda v1.1.4](https://github.com/thehexieoss/soda/releases/tag/v1.1.4) provides Windows and experimental Linux / Proton packages. Version numbers are independent of LarpCity.
 
 | Platform | First install | Update an existing soda install |
 |---|---|---|
-| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-windows-UPDATE.zip) |
-| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.3/soda-v1.1.3-linux-proton-UPDATE.zip) |
+| Windows x64 | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-windows-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-windows-UPDATE.zip) |
+| Linux / SteamOS x64 via Proton (experimental) | [**FULL**](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-linux-proton-FULL.zip) | [UPDATE](https://github.com/thehexieoss/soda/releases/download/v1.1.4/soda-v1.1.4-linux-proton-UPDATE.zip) |
 
-[SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.3/SHA256SUMS.txt) covers all four ZIPs. GitHub also provides source archives for the tag. See [building from source](../README.md#building-from-source) to compile them.
+[SHA256SUMS.txt](https://github.com/thehexieoss/soda/releases/download/v1.1.4/SHA256SUMS.txt) covers all four ZIPs. GitHub also provides source archives for the tag. See [building from source](../README.md#building-from-source) to compile them.
+
+## Updating to v1.1.4
+
+Back up saves and settings, then close the game before updating. Shader translation has changed, so allow time for the cache to rebuild. Keep your existing cache directory. The old road benchmark predates this release.
+
+Use **F10 → Picture → Depth of field** to toggle lens blur. Restart to apply the change. An explicit `LARP_DEPTH_OF_FIELD=0` overrides the menu at startup. Remove the override to use the menu again.
+
+Windows AMD and Linux/Proton gameplay have not been tested for this release. Linux support remains experimental.
 
 ## Linux and SteamOS packages
 
@@ -23,7 +31,7 @@ Use `-linux-proton-UPDATE.zip` only with a compatible Linux FULL installation. T
 4. Check `Larp\BUILD.txt`, the window title or `Larp\logs\play.log` for the version. The executable is named `larp.exe`.
 
 ```powershell
-$file = 'soda-v1.1.3-windows-FULL.zip'
+$file = 'soda-v1.1.4-windows-FULL.zip'
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $file).Hash
 if ((Get-Content .\SHA256SUMS.txt) -notcontains "$hash  $file") {
     throw 'Checksum mismatch. Download the file again before extracting.'
@@ -59,7 +67,7 @@ For an explicit online install before the first launch, replace `-Archive "…"`
 
 ## Updating or switching forks
 
-Windows users with soda v1.1.2 can use the Windows **UPDATE** ZIP. To update, close the game, back up `Larp\data` and your settings, then extract **UPDATE** beside the existing `Larp` directory. Allow the two `Larp` folders to merge. The executable and replacement shaders belong to the same build.
+For soda v1.1.3, use the **UPDATE** ZIP for your current platform. Windows installations of soda v1.1.2 can also use Windows **UPDATE**. To update, close the game, back up `Larp\data` and your settings, then extract **UPDATE** beside the existing `Larp` directory. Allow the two `Larp` folders to merge. The executable and replacement shaders belong to the same build.
 
 UPDATE leaves `options.ini`, `controls.ini`, `user.env`, `user.ps1`, `game-dir.txt`, `data` and `cache` untouched. Shader changes can still cause the engine to rebuild cached entries. To roll back, keep the previous installation in its own folder.
 
