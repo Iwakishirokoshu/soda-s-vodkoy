@@ -982,6 +982,12 @@ impl Shader {
                 self.m.fold_shadow_discards(hash);
                 self.m.share_vehicle_predicates(hash, self.t.i1);
             }
+            // Match only the final compute loops, after all shape-dependent folds.
+            if self.threads.is_some() && self.mesh.is_none()
+                && passes & needed == needed && passes & super::bitcode::opt::FIXED != 0
+            {
+                self.m.hoist_light_loops(super::by_hash::current_hash());
+            }
             let used = self.m.usage();
             for (flag, used) in [
                 (flags::WAVE_OPS, used.wave_ops),
