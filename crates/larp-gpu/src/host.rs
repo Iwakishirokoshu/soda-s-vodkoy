@@ -276,6 +276,8 @@ pub(crate) struct Host {
     /// overlap 15РІР‚вЂњ25 ms ahead of 3D rendering instead of ping-ponging `GRAPHICS`
     /// and `copy_queue` across every submission.
     scatter_queue: ID3D12CommandQueue,
+    /// Optional DIRECT leases and GRAPHICS-only writer markers.
+    direct_scatter: Option<Box<scatter_direct::State>>,
     scatter_fence: ID3D12Fence,
     scatter_sent: std::sync::atomic::AtomicU64,
     scatter_waited_copy: std::sync::atomic::AtomicU64,
@@ -818,6 +820,7 @@ impl Spans {
 mod copy_stream;
 pub(crate) mod queue_probe;
 mod scatter_pack;
+mod scatter_direct;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -3620,6 +3623,7 @@ fn create() -> windows::core::Result<Host> {
             tiles_fence,
             tiles_sent: std::sync::atomic::AtomicU64::new(0),
             tiles_waited: std::sync::atomic::AtomicU64::new(0),
+            direct_scatter: scatter_direct::State::configured(),
             scatter_queue,
             scatter_fence,
             scatter_sent: std::sync::atomic::AtomicU64::new(0),
@@ -6305,6 +6309,27 @@ struct ScatterBuf {
     cap_bytes: u64,
 }
 
+impl ScatterBuf {
+    fn pack(&mut self, copies: &[CopyRef<'_>], single_source: bool) -> scatter_pack::Batches {
+        debug_assert!(copies.len() * std::mem::size_of::<ScatterEntry>() <= self.cap_bytes as usize);
+        // SAFETY: the pool leases this mapped, aligned upload buffer exclusively
+        // through the fence for its own queue. The shader cannot see it before Execute.
+        // Write each slot in order without ever reading write-combined memory.
+        let entries = unsafe {
+            std::slice::from_raw_parts_mut(self.data as *mut std::mem::MaybeUninit<ScatterEntry>, copies.len())
+        };
+        scatter_pack::pack(
+            copies,
+            single_source,
+            entries,
+            |c| c.from.as_raw() as usize,
+            // SAFETY: each upload source stays live through the submission.
+            |c| unsafe { c.from.GetGPUVirtualAddress() },
+            |c| scatter_pack::entry(c.offset, c.at, c.len),
+        )
+    }
+}
+
 struct ScatterCmd {
     alloc: ID3D12CommandAllocator,
     list: ID3D12GraphicsCommandList,
@@ -6395,6 +6420,53 @@ impl HeapScatter {
         }
     }
 
+    fn record(
+        &self,
+        list: &ID3D12GraphicsCommandList,
+        dst: &ID3D12Resource,
+        entries_gpu_va: u64,
+        batches: &[(bool, u64, u32, u32)],
+    ) -> u32 {
+        // SAFETY: open COMPUTE or DIRECT list, same device, verified disjoint
+        // destinations and upload addresses retained through GPU completion.
+        unsafe {
+            let dst_gpu_va = dst.GetGPUVirtualAddress();
+            emit_scatter_sequence(
+                batches,
+                || {
+                    list.ResourceBarrier(&[transition(
+                        dst,
+                        D3D12_RESOURCE_STATE_COMMON,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                    )]);
+                    list.SetComputeRootSignature(&self.root);
+                    list.SetPipelineState(&self.pso);
+                    list.SetComputeRootShaderResourceView(1, entries_gpu_va);
+                    list.SetComputeRootUnorderedAccessView(3, dst_gpu_va);
+                },
+                || {
+                    list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
+                        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+                        ..Default::default()
+                    }]);
+                },
+                |src_gpu_va, start_idx, end_idx, chunk| {
+                    list.SetComputeRootShaderResourceView(2, src_gpu_va);
+                    let constants = [start_idx, end_idx];
+                    list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
+                    list.Dispatch(chunk, 1, 1);
+                },
+                || {
+                    list.ResourceBarrier(&[transition(
+                        dst,
+                        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                        D3D12_RESOURCE_STATE_COMMON,
+                    )]);
+                },
+            )
+        }
+    }
+
     fn acquire_cmd(&self, host: &Host) -> Option<ScatterCmd> {
         // SAFETY: plain fence completion query.
         let completed = unsafe { host.scatter_fence.GetCompletedValue() };
@@ -6410,11 +6482,15 @@ impl HeapScatter {
                 }
             }
         }
-        // SAFETY: create a fresh COMPUTE allocator + command list for `scatter_queue`.
+        Self::make_cmd(host, D3D12_COMMAND_LIST_TYPE_COMPUTE)
+    }
+
+    fn make_cmd(host: &Host, kind: D3D12_COMMAND_LIST_TYPE) -> Option<ScatterCmd> {
+        // SAFETY: fresh allocator and an open list of the matching type.
         unsafe {
-            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_COMPUTE).ok()?;
+            let alloc: ID3D12CommandAllocator = host.device.CreateCommandAllocator(kind).ok()?;
             let list: ID3D12GraphicsCommandList =
-                host.device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_COMPUTE, &alloc, None).ok()?;
+                host.device.CreateCommandList(0, kind, &alloc, None).ok()?;
             Some(ScatterCmd { alloc, list })
         }
     }
@@ -6436,6 +6512,10 @@ impl HeapScatter {
         if let Some(buf) = reused {
             return Some(buf);
         }
+        Self::make_buf(host, need_bytes)
+    }
+
+    fn make_buf(host: &Host, need_bytes: u64) -> Option<ScatterBuf> {
         let cap = need_bytes.max(256 * 1024).next_multiple_of(256 * 1024);
         let (buffer, data) = host.upload_buffer(Pool::Upload, cap)?;
         name(&buffer, || "heap scatter entries".into());
@@ -9961,6 +10041,7 @@ fn coalesce_sends() -> bool {
 /// `ExecuteCommandLists` (`vkQueueSubmit`) round-trips.
 #[derive(Default)]
 struct PreludeSends {
+    direct: Option<scatter_direct::Lease>,
     lists: Vec<Option<ID3D12CommandList>>,
     /// Loaded mip handles whose upload was deferred in `lists`; notified via
     /// `crate::mips::sent` immediately after `ExecuteCommandLists`.
@@ -10408,7 +10489,7 @@ impl Host {
     /// clones and batched retirement. Returns the mapped-object copies that
     /// need ordering after prior GPU reads, and the readback-object uploads
     /// that run on GRAPHICS after `texture_send`.
-    fn small_and_heap_send(&self, number: u64, held_graphics: bool) -> Vec<crate::shadow::OwnedSend> {
+    fn small_and_heap_send(&self, number: u64, held_graphics: bool, prelude: Option<&mut PreludeSends>) -> Vec<crate::shadow::OwnedSend> {
         use crate::submit_trace::detail::{Phase, copy_batch, phase};
         let _zone = larp_tracy::zone!("small_and_heap_send");
         let pieces = crate::pieces::take();
@@ -10486,12 +10567,13 @@ impl Host {
             // concurrently and reduces behind_copies wait. If scatter fails
             // (e.g. pipeline init or command-list allocation), fall back to
             // `copy_send_refs` without dropping any copy.
+            let mut direct = scatter_direct::candidate(self.direct_scatter.as_deref(), held_graphics, prelude, &copies);
             dispatch_hybrid_copies(
                 copies,
                 scatter_refs,
                 |batch| self.copy_send_refs(number, batch),
                 || self.signal_copies(),
-                |batch| self.send_disjoint_heap_scatter(batch),
+                |batch| self.send_disjoint_heap_scatter(batch, direct.take()),
             );
             phase(Phase::CopiesDone);
             if !pieces.is_empty() {
@@ -10791,7 +10873,9 @@ impl Host {
     /// Only called with the independent heap subset from `split_heap_scatter`.
     /// The destinations are disjoint, so copy_runs would retain exactly one
     /// run in input order. The DMA fallback still uses the general planner.
-    fn send_disjoint_heap_scatter(&self, copies: &[CopyRef<'_>]) -> bool {
+    fn send_disjoint_heap_scatter(
+        &self, copies: &[CopyRef<'_>], direct: Option<(&mut PreludeSends, [usize; 2])>,
+    ) -> bool {
         use crate::submit_trace::detail::{Phase, phase};
         use windows::core::Interface;
         phase(Phase::Scatter);
@@ -10826,11 +10910,20 @@ impl Host {
         // Each copy fits in a single entry. The range check above bounds
         // the shader's byte offsets for the entire table.
         let need_bytes = (copies.len() * std::mem::size_of::<ScatterEntry>()) as u64;
+        if single_source
+            && let Some((prelude, dma)) = direct
+            && let Some(state) = self.direct_scatter.as_deref()
+            && state.prepare(self, scatter, prelude, dma, copies, need_bytes)
+        {
+            COPY_COUNTS[2 * CopyClass::Heap as usize].fetch_add(copies.len() as u64, Ordering::Relaxed);
+            COPY_COUNTS[2 * CopyClass::Heap as usize + 1].fetch_add(total_bytes, Ordering::Relaxed);
+            return true;
+        }
         // Acquire both the upload buffer and compute command list before
         // committing any fence lease. If `acquire_cmd` fails, `buf` is rolled
         // back with `until = 0` so it is never stranded behind an unsignaled
         // fence value.
-        let Some((buf, cmd)) = acquire_scatter_pair(
+        let Some((mut buf, cmd)) = acquire_scatter_pair(
             || scatter.acquire_buf(self, need_bytes),
             || scatter.acquire_cmd(self),
             |buf| scatter.release_buf(self, buf, 0),
@@ -10838,28 +10931,12 @@ impl Host {
             return false;
         };
         let entries_gpu_va = buf.gpu_va;
-        // SAFETY: the pool leases this mapped, aligned upload buffer exclusively
-        // until scatter_val completes. The shader cannot see it before Execute.
-        // Write each slot in order without ever reading write-combined memory.
-        let entries = unsafe {
-            std::slice::from_raw_parts_mut(buf.data as *mut std::mem::MaybeUninit<ScatterEntry>, copies.len())
-        };
         phase(Phase::ScatterPack);
-        let packed = scatter_pack::pack(
-            copies,
-            single_source,
-            entries,
-            |c| c.from.as_raw() as usize,
-            // SAFETY: each upload source stays live through the submission.
-            |c| unsafe { c.from.GetGPUVirtualAddress() },
-            |c| scatter_pack::entry(c.offset, c.at, c.len),
-        );
+        let packed = buf.pack(copies, single_source);
         let batches = packed.as_slice();
         phase(Phase::ScatterPacked);
         let t2 = std::time::Instant::now();
         let list = &cmd.list;
-        // SAFETY: live fed-heap card buffer.
-        let dst_gpu_va = unsafe { dst.GetGPUVirtualAddress() };
         let mut dispatches = 0u32;
         let mut record_us = 0u64;
         let mut exec_us = 0u64;
@@ -10871,39 +10948,7 @@ impl Host {
         let sent = unsafe {
             crate::submitzones::host(|| -> windows::core::Result<u64> {
                 let tr0 = std::time::Instant::now();
-                dispatches = emit_scatter_sequence(
-                    batches,
-                    || {
-                        list.ResourceBarrier(&[transition(
-                            dst,
-                            D3D12_RESOURCE_STATE_COMMON,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                        )]);
-                        list.SetComputeRootSignature(&scatter.root);
-                        list.SetPipelineState(&scatter.pso);
-                        list.SetComputeRootShaderResourceView(1, entries_gpu_va);
-                        list.SetComputeRootUnorderedAccessView(3, dst_gpu_va);
-                    },
-                    || {
-                        list.ResourceBarrier(&[D3D12_RESOURCE_BARRIER {
-                            Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
-                            ..Default::default()
-                        }]);
-                    },
-                    |src_gpu_va, start_idx, end_idx, chunk| {
-                        list.SetComputeRootShaderResourceView(2, src_gpu_va);
-                        let constants = [start_idx, end_idx];
-                        list.SetComputeRoot32BitConstants(0, 2, constants.as_ptr().cast(), 0);
-                        list.Dispatch(chunk, 1, 1);
-                    },
-                    || {
-                        list.ResourceBarrier(&[transition(
-                            dst,
-                            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                            D3D12_RESOURCE_STATE_COMMON,
-                        )]);
-                    },
-                );
+                dispatches = scatter.record(list, dst, entries_gpu_va, batches);
                 record_us = tr0.elapsed().as_micros() as u64;
                 let te0 = std::time::Instant::now();
                 probe.end(list);
@@ -11825,6 +11870,11 @@ impl Host {
     fn flush_prelude_sends(&self, prelude: &mut PreludeSends) {
         if prelude.is_empty() {
             return;
+        }
+        // The helper prefix may run before the normal send_groups wait.
+        // DIRECT must also observe older dedicated scatter and all signalled DMA.
+        if prelude.direct.is_some() {
+            self.behind_copies(crate::queues::GRAPHICS);
         }
         crate::cardzones::layers_flush_prepended(self, crate::queues::GRAPHICS);
         crate::submitzones::host(|| {
@@ -13360,6 +13410,9 @@ impl Host {
     /// queue's wait for the copy queue ([`Host::behind_copies`]) is for a
     /// signal the copy queue got before or gets behind this.
     fn copies_behind_scatter(&self) {
+        if let Some(state) = &self.direct_scatter {
+            state.order_writer(self, queue_probe::DMA);
+        }
         let sent = self.scatter_sent.load(Ordering::Acquire);
         if let Some(value) = fence_wait_needed(sent, &self.scatter_waited_copy, || {
             // SAFETY: a plain fence completion query.
@@ -13396,6 +13449,9 @@ impl Host {
 
     /// The caller publishes this prefix only after scatter's own Signal.
     fn scatter_behind_copies(&self) -> u64 {
+        if let Some(state) = &self.direct_scatter {
+            state.order_writer(self, queue_probe::SCATTER);
+        }
         self.signal_copies();
         let sent = self.copy_sent.load(Ordering::Acquire);
         let covered = self.scatter_covers_copy.load(Ordering::Relaxed);
@@ -14271,7 +14327,7 @@ impl Host {
         trace_phase(TracePhase::Upload);
         let mut deferred_owned = if crate::perf_flags::opt_copy_batch() {
             crate::submitzones::to(crate::submitzones::Place::SmallSend);
-            self.small_and_heap_send(this_submission, held_graphics)
+            self.small_and_heap_send(this_submission, held_graphics, prelude_sends.as_mut())
         } else {
             crate::submitzones::to(crate::submitzones::Place::PiecesSend);
             self.pieces_send(this_submission);
@@ -14409,6 +14465,11 @@ impl Host {
             }
             if defer_sends_signal {
                 self.sends_at.store(fence, Ordering::Release);
+            }
+            if let Some(lease) = prelude_sends.as_mut().and_then(|p| p.direct.take()) {
+                debug_assert_eq!(queue, crate::queues::GRAPHICS);
+                let first = marks.first().copied().unwrap_or(fence);
+                self.direct_scatter.as_ref().expect("direct scatter pool").publish(self, lease, first);
             }
             let mut closed: Vec<Closed> = Vec::new();
             let mut backs: Vec<(usize, usize)> = Vec::new();
