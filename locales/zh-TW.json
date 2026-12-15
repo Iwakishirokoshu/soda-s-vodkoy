@@ -316,6 +316,8 @@
         "setting.map_msaa.label": "地圖反鋸齒",
         "setting.mirror_quality.about": "鏡面反射品質。",
         "setting.mirror_quality.label": "鏡面反射品質",
+        "setting.depth_of_field.about": "關閉鏡頭模糊，讓遠近物體都保持清晰。重新啟動遊戲後生效。",
+        "setting.depth_of_field.label": "景深",
         "setting.motion_blur.about": "遊戲內建動態模糊。",
         "setting.motion_blur.label": "動態模糊",
         "setting.motion_blur_limit.about": "最長模糊距離，限制動態模糊的最大長度（遊戲預設 16）。",

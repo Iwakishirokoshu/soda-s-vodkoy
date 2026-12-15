@@ -314,6 +314,8 @@
         "setting.map_msaa.label": "Harita MSAA",
         "setting.mirror_quality.about": "Ayna yansıma kalitesi.",
         "setting.mirror_quality.label": "Ayna kalitesi",
+        "setting.depth_of_field.about": "Her mesafedeki nesnelerin net görünmesi için bulanıklığı kapatın. Değişiklik oyunu yeniden başlattığınızda uygulanır.",
+        "setting.depth_of_field.label": "Alan derinliği",
         "setting.motion_blur.about": "Oyunun hareket bulanıklığı.",
         "setting.motion_blur.label": "Hareket bulanıklığı",
         "setting.motion_blur_limit.about": "En uzun bulanıklık sınırı (varsayılan 16).",

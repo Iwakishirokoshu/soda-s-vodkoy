@@ -315,6 +315,8 @@
         "setting.map_msaa.label": "Multimuestreo del mapa",
         "setting.mirror_quality.about": "Calidad de los reflejos de espejos.",
         "setting.mirror_quality.label": "Calidad de espejos",
+        "setting.depth_of_field.about": "Desactiva el desenfoque para mantener enfocados los objetos a cualquier distancia. El cambio se aplicará al reiniciar el juego.",
+        "setting.depth_of_field.label": "Profundidad de campo",
         "setting.motion_blur.about": "El desenfoque de movimiento del juego.",
         "setting.motion_blur.label": "Desenfoque de movimiento",
         "setting.motion_blur_limit.about": "Desenfoque más largo, el límite de su longitud (el del juego es 16).",

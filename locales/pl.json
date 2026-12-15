@@ -313,6 +313,8 @@
         "setting.map_msaa.label": "MSAA mapy",
         "setting.mirror_quality.about": "Jakość odbić w lustrach.",
         "setting.mirror_quality.label": "Jakość luster",
+        "setting.depth_of_field.about": "Wyłącz rozmycie, aby obiekty pozostawały ostre w każdej odległości. Zmiana zacznie obowiązywać po ponownym uruchomieniu gry.",
+        "setting.depth_of_field.label": "Głębia ostrości",
         "setting.motion_blur.about": "Rozmycie ruchu w grze.",
         "setting.motion_blur.label": "Rozmycie ruchu",
         "setting.motion_blur_limit.about": "Najdłuższe rozmycie, czyli limit długości rozmycia ruchu (domyślnie w grze 16).",

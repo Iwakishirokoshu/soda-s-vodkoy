@@ -317,6 +317,8 @@
         "setting.map_msaa.label": "Karten-MSAA",
         "setting.mirror_quality.about": "Qualität von Spiegelreflexionen.",
         "setting.mirror_quality.label": "Spiegelqualität",
+        "setting.depth_of_field.about": "Deaktiviere die Unschärfe, damit Objekte in jeder Entfernung scharf bleiben. Die Änderung wird beim nächsten Start wirksam.",
+        "setting.depth_of_field.label": "Schärfentiefe",
         "setting.motion_blur.about": "Bewegungsunschärfe des Titels.",
         "setting.motion_blur.label": "Bewegungsunschärfe",
         "setting.motion_blur_limit.about": "Maximale Länge der Bewegungsunschärfe (Titelstandard ist 16).",

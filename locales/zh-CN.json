@@ -317,6 +317,8 @@
         "setting.map_msaa.label": "地图抗锯齿",
         "setting.mirror_quality.about": "镜面反射品质。",
         "setting.mirror_quality.label": "镜面反射品质",
+        "setting.depth_of_field.about": "关闭镜头模糊，使远近物体都保持清晰。重启游戏后生效。",
+        "setting.depth_of_field.label": "景深",
         "setting.motion_blur.about": "游戏自带动态模糊。",
         "setting.motion_blur.label": "动态模糊",
         "setting.motion_blur_limit.about": "最长模糊距离，限制动态模糊的最大长度（游戏默认 16）。",

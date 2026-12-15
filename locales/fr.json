@@ -317,6 +317,8 @@
         "setting.map_msaa.label": "MSAA carte",
         "setting.mirror_quality.about": "Qualité des reflets dans les miroirs.",
         "setting.mirror_quality.label": "Qualité miroirs",
+        "setting.depth_of_field.about": "Désactivez le flou pour que les objets restent nets à toute distance. Le changement prendra effet au prochain démarrage.",
+        "setting.depth_of_field.label": "Profondeur de champ",
         "setting.motion_blur.about": "Flou de mouvement du titre.",
         "setting.motion_blur.label": "Flou de mouvement",
         "setting.motion_blur_limit.about": "Longueur maximale du flou de mouvement (16 par défaut).",
