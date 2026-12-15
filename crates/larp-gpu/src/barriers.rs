@@ -1255,6 +1255,13 @@ impl Wait {
 /// Records the wait `wait` of the layer's own into `list`: its global
 /// barrier ([`Wait::global`]).
 pub(crate) fn wait(list: &HostList, wait: Wait) {
+    use crate::submit_trace::probe::Op;
+    match wait {
+        Wait::CopyBefore => list.probes.op(Op::Before),
+        Wait::CopyBetween => list.probes.op(Op::Between),
+        Wait::CopyAfter => list.probes.op(Op::After),
+        _ => {}
+    }
     list.noted_barrier();
     #[cfg(feature = "diagnostics")]
     {

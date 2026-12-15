@@ -1047,13 +1047,23 @@ impl Feed {
         Some(counts)
     }
 
+    #[cfg(test)]
+    fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
+        self.drain_traced(unfinished, next, number, &mut Default::default())
+    }
+
     /// The queued copies, in order, taken by submission `number`; `next` is
     /// the queue from here on. The only way out of the queue, and the only
     /// place a piece stops waiting in its arena: first every [`Taking`] of
     /// `unfinished` has ended, and with the lock held none begins.
-    fn drain(&mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64) -> Vec<Queued> {
+    fn drain_traced(
+        &mut self, unfinished: &Unfinished, next: Vec<Queued>, number: u64,
+        probe: &mut crate::submit_trace::probe::Feed,
+    ) -> Vec<Queued> {
         let began = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
+        let before = probe.stamp();
         unfinished.wait();
+        probe.done(3, before);
         if let Some(began) = began {
             count(DRAIN_NS, began.elapsed().as_nanos() as u64);
         }
@@ -3555,10 +3565,16 @@ fn take_queued_pieces<T>(
 /// Flushes the snapshot coalescer before taking the staging queue. Allocation
 /// can retry without holding FEED, and a failed allocation leaves all
 /// unflushed snapshots in capture order for the next submission.
-fn feed_for_send() -> (std::sync::MutexGuard<'static, Feed>, Option<Made>, usize) {
+fn feed_for_send(probe: &mut crate::submit_trace::probe::Feed) -> (std::sync::MutexGuard<'static, Feed>, Option<Made>, usize) {
     let mut made = None;
     loop {
-        let mut guard = feed();
+        probe.ticks[4] += 1;
+        let before = probe.stamp();
+        let mut guard = feed_for_write();
+        probe.done(1, before);
+        let acquired = probe.stamp();
+        guard.overlap.barrier();
+        probe.done(2, acquired);
         let held = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
         let want = match guard.flush_pending(&mut made) {
             Ok(prepared) => return (guard, made, prepared),
@@ -3600,11 +3616,12 @@ pub(crate) fn take_for_send(number: u64, held_graphics: bool) -> Option<(Vec<Que
     let mut own_inline_len = 0usize;
     let mut own_spilled: Vec<(usize, usize)> = Vec::new();
     let deferred = deferred_writes();
-    let (mut guard, made, mut prepared) = feed_for_send();
+    let mut feed_probe = crate::submit_trace::probe::Feed::begin();
+    let (mut guard, made, mut prepared) = feed_for_send(&mut feed_probe);
     let generation;
     let (mut queued, heap_start, buffer) = {
         let next = if deferred { Vec::new() } else { Vec::with_capacity(QUEUE_ROOM) };
-        let mut queued = guard.drain(&UNFINISHED, next, number);
+        let mut queued = guard.drain_traced(&UNFINISHED, next, number, &mut feed_probe);
         guard.after_drain(number, held_graphics);
         generation = if deferred || coalesce_on() { None } else { Some(take_all(number, &mut queued)) };
         std::mem::swap(&mut guard.dirty, &mut dirty);

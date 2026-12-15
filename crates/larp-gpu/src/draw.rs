@@ -4861,7 +4861,7 @@ impl State {
             made.clear();
             let list_view = if plan.lists {
                 let _cost = record::stage(RecordPart::Lists, &stage.shader.hash);
-                self.table_lists(list, t, plan, compute, &mut made)
+                self.table_lists(list, t, plan, compute, &mut made, &stage.table_srvs)
             } else {
                 #[cfg(feature = "diagnostics")]
                 if !plan.table_used.is_empty() {
@@ -7020,6 +7020,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        bound_srvs: &[crate::pipeline::host::BoundSrv],
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
         #[cfg(feature = "diagnostics")]
         use crate::descriptor::host::drawstat;
@@ -7033,7 +7034,7 @@ impl State {
         words.clear();
         starts.clear();
         let lists = (&mut words, &mut starts, &mut selected, &mut viewed, &mut kinds);
-        let handle = self.stage_lists(list, t, plan, compute, made, lists);
+        let handle = self.stage_lists(list, t, plan, compute, made, bound_srvs, lists);
         self.scratch.words = words;
         self.scratch.starts = starts;
         self.scratch.selected = selected;
@@ -7069,6 +7070,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        bound_srvs: &[crate::pipeline::host::BoundSrv],
         scratch: (
             &mut Vec<u32>,
             &mut Vec<Placed>,
@@ -7077,7 +7079,7 @@ impl State {
             &mut Vec<Option<ResourceType>>,
         ),
     ) -> Option<D3D12_GPU_DESCRIPTOR_HANDLE> {
-        let out = self.stage_lists_inner(list, t, plan, compute, made, scratch);
+        let out = self.stage_lists_inner(list, t, plan, compute, made, bound_srvs, scratch);
         self.tex_reads.flush(list);
         out
     }
@@ -7089,6 +7091,7 @@ impl State {
         plan: &crate::pipeline::host::Plan,
         compute: bool,
         made: &mut Vec<(u8, u32)>,
+        bound_srvs: &[crate::pipeline::host::BoundSrv],
         (words, starts, selected, viewed, kinds): (
             &mut Vec<u32>,
             &mut Vec<Placed>,
@@ -7132,6 +7135,7 @@ impl State {
         if !t.host.half_views.is_empty() {
             crate::halves::add(crate::halves::N::Binds, 1);
         }
+        let inspect_tables = crate::submit_trace::detail::sample_views(list.id());
         for table_plan in &plan.tables {
             let slot = table_plan.slot;
             let Some(&Root::Table(table)) = self.roots_ref(compute).get(usize::from(slot)) else {
@@ -7263,6 +7267,7 @@ impl State {
                          slot"
                     );
                 }
+                let forced = !twins.is_empty() || reach as usize > len || (!plan.packed_shifts && built.has_shift);
                 let start = words.len();
                 words.extend_from_slice(&built.words);
                 words.resize(start + len.max(reach as usize), host.title_null());
@@ -7288,10 +7293,14 @@ impl State {
                         *w = word;
                     }
                 }
+                let sample_start = inspect_tables.then(|| {
+                    let stats = &self.scratch.view_sample.get_or_insert_with(Default::default).counts;
+                    (stats.fast, stats.reused)
+                });
                 if !viewed.is_empty() {
                     let id = list.id();
                     self.fed_slots.begin(id, self.part, live, host.slot_generation);
-                    if crate::submit_trace::detail::sample_views(id) {
+                    if inspect_tables {
                         self.scratch.view_sample.get_or_insert_with(Default::default)
                             .begin(id, self.part, live, host.slot_generation);
                     }
@@ -7312,6 +7321,20 @@ impl State {
                     if table_plan.every_slot {
                         crate::tablefill::add(crate::tablefill::N::ByteViewsEvery, created);
                     }
+                }
+                if let Some((fast, reused)) = sample_start
+                    && let Some(sample) = &mut self.scratch.view_sample
+                {
+                    // Binding evidence only. Packed metadata cannot exclude
+                    // an additional reader of the same slot in the shader.
+                    let explicit = viewed.iter().all(|&(k, ..)| {
+                        bound_srvs.iter().any(|b| b.source.slot == slot && b.source.entry == k)
+                    });
+                    let counts = &mut sample.counts;
+                    counts.tables.get_or_insert_with(Default::default).note(
+                        len, viewed.len(), counts.fast - fast, counts.reused - reused, forced,
+                        explicit, !table_plan.indexed.is_empty(), table_plan.every_slot, !table_plan.halves.is_empty(),
+                    );
                 }
                 starts.push(Placed { slot, source: Source::Own(start), len: words.len() - start, chunk: 0, offset: 0 });
             }

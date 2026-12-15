@@ -4156,6 +4156,7 @@ pub(crate) struct HostList {
     /// (`crate::barriers::Marks`).
     #[cfg(feature = "diagnostics")]
     barrier_marks: Mutex<crate::barriers::Marks>,
+    pub(crate) probes: crate::submit_trace::probe::List,
 }
 
 /// An allocator and a closed list of their own (the card copies' lists,
@@ -10314,6 +10315,7 @@ impl Host {
                 stamps: OnceLock::new(),
                 #[cfg(feature = "diagnostics")]
                 barrier_marks: Mutex::default(),
+                probes: Default::default(),
             })
         }
     }
@@ -10567,6 +10569,7 @@ impl Host {
             // concurrently and reduces behind_copies wait. If scatter fails
             // (e.g. pipeline init or command-list allocation), fall back to
             // `copy_send_refs` without dropping any copy.
+            crate::submit_trace::probe::scatter(&copies, &scatter_refs, prepared, held_graphics);
             let mut direct = scatter_direct::candidate(self.direct_scatter.as_deref(), held_graphics, prelude, &copies);
             dispatch_hybrid_copies(
                 copies,
@@ -13946,6 +13949,9 @@ impl Host {
         let queue = if late { queue } else { crate::queues::GRAPHICS };
         use crate::submit_trace::detail::{Phase as TracePhase, phase as trace_phase};
         let _group = crate::submit_trace::detail::begin(queue, runs.len(), own, after);
+        let mut probe = crate::submit_trace::probe::Group::begin(
+            queue == crate::queues::GRAPHICS && matches!(&source, SubmitSource::Held { .. }),
+        );
         // Diagnostics, with the fed heap's check: the lists' host queue,
         // for its lines (`crate::heapfeed::Reads::check`).
         #[cfg(feature = "diagnostics")]
@@ -13970,11 +13976,14 @@ impl Host {
         // Flights in the air ([`late`]): a submission that is waited for
         // settles them first, one sent ahead only if preparing it reads
         // what they write.
+        let plan_start = probe.stamp();
         if late {
             plan_card_order(runs);
         } else {
             PLANNED.with(|p| p.borrow_mut().clear());
         }
+        probe.done(1, plan_start);
+        let blocked_start = probe.stamp();
         crate::submitzones::to(crate::submitzones::Place::Blocked);
         if !late {
             self.settle(&mut submitted, WHY_SYNC);
@@ -13984,13 +13993,16 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
+                let wait_start = probe.stamp();
                 relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                probe.done(21, wait_start);
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
                 self.settle(&mut submitted, why);
             }
         }
+        probe.done(2, blocked_start);
         crate::submitzones::to(crate::submitzones::Place::Begin);
         let behind = late && flying();
         // The slots that waited for a texture's host copy, before the
@@ -14127,7 +14139,9 @@ impl Host {
                 // title memory, which other copies of it must see.
                 if behind && stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
+                    let stale_start = probe.stamp();
                     self.settle(&mut submitted, WHY_STALE);
+                    probe.done(22, stale_start);
                     settled += settling.elapsed();
                     crate::watch::ask_once(ranges);
                 }
@@ -14168,7 +14182,13 @@ impl Host {
                     }
                 }
             }
-            let had_deferred = list.run_deferred(&mut batch);
+            let deferred_start = probe.stamp();
+            let had_deferred = list.run_deferred(&mut batch, probe.sample.then_some(&mut probe.times));
+            probe.done(3, deferred_start);
+            if probe.sample {
+                probe.times[7] += 1;
+                probe.times[18] += u64::from(had_deferred);
+            }
             crate::submitzones::to(crate::submitzones::Place::Preludes);
             firsts.push(lists.len());
             let repeat = list.repeat();
@@ -14178,9 +14198,12 @@ impl Host {
             {
                 lists.push(Some(sync));
             }
+            let prelude_start = probe.stamp();
             if let Some(prelude) = list.prelude(&mut noted) {
+                probe.times[20] += 1;
                 lists.push(Some(prelude));
             }
+            probe.done(4, prelude_start);
             crate::cardzones::layers_before(i, queue);
             // A list given back with nothing recorded since (that of a
             // title list submitted again with no reset) is not run: its
@@ -14207,7 +14230,11 @@ impl Host {
             } else {
                 // Its title barriers run, in this order: the layouts they
                 // leave are the textures' from here.
+                let layouts_start = probe.stamp();
                 list.layouts_submitted();
+                probe.done(5, layouts_start);
+                if probe.sample { probe.times[19] += 1; }
+                probe.list(&list.probes);
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -14225,9 +14252,11 @@ impl Host {
         // (`crate::copyback`), behind the lists that wrote them; every
         // host texture's layouts are as the lists leave them.
         if !own {
+            let copyback_start = probe.stamp();
             if let Some(behind) = crate::copyback::behind(self, runs, this_submission, &mut noted.moves) {
                 lists.push(Some(behind));
             }
+            probe.done(6, copyback_start);
         }
         crate::submitzones::to(crate::submitzones::Place::Flush);
         trace_phase(TracePhase::Flush);
@@ -14302,6 +14331,7 @@ impl Host {
             }
         }
         drop(sent_objects);
+        let readers_start = probe.stamp();
         trace_phase(TracePhase::Readers);
         if crate::bufobj::direct_wanted() {
             let mut reads_directory = false;
@@ -14318,6 +14348,7 @@ impl Host {
         crate::bufobj::check::sweep();
         #[cfg(feature = "diagnostics")]
         crate::shadow::object_check_sweep();
+        probe.done(23, readers_start);
         // Pieces, taken buffers, buffer objects, and the fed heap: kick off all
         // COPY-queue uploads and signal the copy fence BEFORE `texture_send` so
         // PCIe transfers run concurrently with `texture_send`, `sparse`,
@@ -15230,6 +15261,7 @@ impl HostList {
     /// list's last submission finished.
     fn clear(&self) {
         self._alive.used();
+        self.probes.reset();
         self.id.store(fresh_id(), Ordering::Release);
         {
             let mut deferred = self.deferred();
@@ -16768,7 +16800,7 @@ impl HostList {
     /// Runs deferred host steps on this list and returns whether `deferred`
     /// contained any queued work (checked before `at_close.run(false)` clears
     /// close-time fills).
-    fn run_deferred(&self, batch: &mut Batch) -> bool {
+    fn run_deferred(&self, batch: &mut Batch, sample: Option<&mut [u64; 24]>) -> bool {
         #[cfg(feature = "diagnostics")]
         use crate::copystat::{C, add};
         let _zone = larp_tracy::zone!("steps of a list");
@@ -16818,7 +16850,20 @@ impl HostList {
         if !had_deferred {
             return false;
         }
-        for step in &self.deferred().copies {
+        let steps = self.deferred();
+        if let Some(c) = sample {
+            let (r, w) = (c[10], c[15]);
+            for step in &steps.copies {
+                c[match step {
+                    Step::Copy(..) => 8, Step::Fill(..) => 9, Step::Refresh(..) => 10,
+                    Step::Exact(..) => 11, Step::Run(..) => 12, Step::Host(..) => 13,
+                    Step::HostRead(..) => 14, Step::GpuWrite(..) => 15,
+                }] += 1;
+            }
+            c[16] += u64::from(c[10] > r);
+            c[17] += u64::from(c[15] > w);
+        }
+        for step in &steps.copies {
             // The profiler's zone of the step, by kind (fine zones).
             let _zone = if larp_tracy::fine() {
                 use larp_tracy::location as at;
@@ -23465,6 +23510,7 @@ pub(crate) mod pix_test_support {
             stamps: OnceLock::new(),
             #[cfg(feature = "diagnostics")]
             barrier_marks: Mutex::default(),
+            probes: Default::default(),
         };
         (host_list, MockListLog { ops, failures })
     }

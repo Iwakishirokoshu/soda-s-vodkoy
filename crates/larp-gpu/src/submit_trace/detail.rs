@@ -422,8 +422,9 @@ pub(crate) fn sample_views(list: u64) -> bool {
     OUT.get().is_some() && list.wrapping_mul(0x9e37_79b9_7f4a_7c15) >> 59 == 0
 }
 
-#[derive(Default, Clone, Copy)]
+#[derive(Default)]
 pub(crate) struct SrvCounts {
+    pub tables: Option<Box<super::probe::Tables>>,
     pub calls: u32,
     pub fast: u32,
     pub repeats: u32,
@@ -433,6 +434,8 @@ pub(crate) struct SrvCounts {
 impl SrvCounts {
     pub(crate) fn report(self, slot: usize) {
         if let Some(out) = OUT.get() {
+            if let Some(tables) = self.tables { tables.report(issuer(), slot); }
+            if self.calls == 0 { return; }
             publish(out, Event::Detail(Row::SrvViews([
                 issuer(), slot as u64, self.calls.into(), self.fast.into(), self.repeats.into(), self.reused.into(),
             ])));
@@ -441,6 +444,12 @@ impl SrvCounts {
 }
 
 pub(super) enum Row {
+    CopyProbe([u64; 25]),
+    DecodeProbe([u64; 13]),
+    TableProbe([u64; 20]),
+    StepProbe([u64; 24]),
+    FeedProbe([u64; 5]),
+    MixedProbe([u64; 12]),
     SrvViews([u64; 6]),
     EarlyLimit([u64; 26]),
     HeapViews([u64; 29]),
@@ -465,6 +474,12 @@ pub(super) enum Row {
 }
 pub(super) fn header(w: &mut impl Write, frequency: i64) -> io::Result<()> {
     writeln!(w, "#qpc_hz\t{frequency}")?;
+    writeln!(w, "#c\tgroup\tbefore\tbetween\tafter\tdirect\tthrough\tfailed\ttexture\towned_upload\tupload_via\towned_readback\tb2t\tt2b\tdirect_bytes\tthrough_bytes\tfed_src\tfed_dst\treadback_src\treadback_dst\tobject_src\tobject_dst\tbuffer_only_lists\tmixed_lists\tbuffer_only_ops\ttexture_only_lists")?;
+    writeln!(w, "#b\tgroup\tbatches\ttemp\tkept\trepeat_temp\trepeat_kept\toutput_bytes\trepeat_bytes\tcross_kind\treused\tkept_failed\ttemp_failed\trehydrate")?;
+    writeln!(w, "#d\tissuer\tslot0\tcopied\twords\twith_views\tview_words\tview_only\tview_only_words\tevery\tindexed\thalf\tbound_fed\tbound_words\tstatic_fed\tstatic_words\tstatic_entries\thits_only\thit_words\tone_view\tone_words")?;
+    writeln!(w, "#s\tgroup\tplan\tblocked\tdeferred\tprelude\tlayouts\tcopyback\tlists\tcopy\tfill\trefresh\texact\trun\thost\thost_read\tgpu_write\tlists_refresh\tlists_gpu_write\tlists_deferred\tlists_layout\tlists_prelude\twait_read\twait_stale\treaders")?;
+    writeln!(w, "#h\tgroup\tlock\toverlap\tunfinished\tattempts")?;
+    writeln!(w, "#m\tgroup\tscatter\tprepared\tbad_scatter\ttaken\ttaken_conflict\theap\tdistinct_heap_dst\theap_src_is_dst\theap_src_shared\tother\tdma_conflict")?;
     writeln!(w, "#U\tgroup\tsubmission\tranges\tbytes\tredirected\tredirected_bytes")?;
     writeln!(w, "#O\tgroup\tobject\tevent\tlen\topen\tlast_open_frame\troute\tbytes\tfinished\tcopy\treader\tdirectory\tstart\tacquired\tend")?;
     writeln!(w, "#K\ttid\tevent\tcaller\treason\tfrom\tto\towner_from\towner_to\trequest\tstart\tend\tticks\tcut")?;
@@ -509,6 +524,12 @@ impl Row {
             writeln!(w)
         }
         match self {
+            Self::CopyProbe(v) => line(w, 'c', &v),
+            Self::DecodeProbe(v) => line(w, 'b', &v),
+            Self::TableProbe(v) => line(w, 'd', &v),
+            Self::StepProbe(v) => line(w, 's', &v),
+            Self::FeedProbe(v) => line(w, 'h', &v),
+            Self::MixedProbe(v) => line(w, 'm', &v),
             Self::SrvViews(v) => line(w, 'Q', &v),
             Self::EarlyLimit(v) => line(w, 'E', &v),
             Self::HeapViews(v) => line(w, 'W', &v),
@@ -582,6 +603,25 @@ impl Row {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn probe_rows_match_their_headers_and_keep_join_keys() {
+        let mut bytes = Vec::new();
+        header(&mut bytes, 10_000_000).unwrap();
+        for row in [
+            Row::CopyProbe([71; 25]), Row::DecodeProbe([71; 13]), Row::TableProbe([71; 20]),
+            Row::StepProbe([71; 24]), Row::FeedProbe([71; 5]), Row::MixedProbe([71; 12]),
+        ] {
+            row.write(&mut bytes).unwrap();
+        }
+        let text = String::from_utf8(bytes).unwrap();
+        for tag in ['c', 'b', 'd', 's', 'h', 'm'] {
+            let schema = text.lines().find(|line| line.starts_with(&format!("#{tag}\t"))).unwrap();
+            let data = text.lines().find(|line| line.starts_with(&format!("{tag}\t71\t"))).unwrap();
+            assert_eq!(schema.split('\t').count(), data.split('\t').count());
+            assert_eq!(schema.split('\t').nth(1), Some(if tag == 'd' { "issuer" } else { "group" }));
+        }
+    }
 
     #[test]
     fn fed_srv_sample_joins_submission_and_zero_based_slot() {

@@ -3486,7 +3486,11 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
     let cache = kept_out.as_ref().map(|r| Arc::new(IndexBuffer::new(r.clone(), kept_bytes)));
     let mut passes = false;
     let mut written: Vec<ID3D12Resource> = Vec::new();
-    if out.is_none() && jobs.iter().any(|j| needs_temporary(j, cache.is_some())) {
+    let missing_temp = out.is_none() && jobs.iter().any(|j| needs_temporary(j, cache.is_some()));
+    let mut duplicates = crate::submit_trace::probe::enabled().then(|| {
+        crate::submit_trace::probe::Decode::begin(kept_bytes != 0 && cache.is_none(), missing_temp, rehydrate)
+    });
+    if missing_temp {
         let mut m = map();
         jobs.retain(|j| {
             if !needs_temporary(j, cache.is_some()) {
@@ -3536,6 +3540,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
             unsafe {
                 let vertex_count = job.geometries[g].Anonymous.Triangles.VertexCount;
                 let constants = [triangles, u32::from(swap), bias as u32, vertex_count, ib_bytes];
+                if let Some(ref mut stats) = duplicates {
+                    stats.record(crate::submit_trace::probe::Key(source, constants), keep, decoded_indices(triangles));
+                }
                 l.list.SetComputeRoot32BitConstants(0, 5, constants.as_ptr().cast(), 0);
                 l.list.SetComputeRootShaderResourceView(1, source);
                 l.list.SetComputeRootUnorderedAccessView(2, to);
@@ -3551,6 +3558,9 @@ fn record_jobs(ready: &Ready, l: &HostList, mut jobs: Vec<Job>, rehydrate: bool)
         if keep && let Some(buffer) = &cache {
             job.kept = Some(Arc::new(Kept { buffer: buffer.clone(), at: at_kept }));
         }
+    }
+    if let Some(stats) = duplicates {
+        stats.finish(&l.probes, reused);
     }
     if decoded != 0 {
         C[C_DECODED].fetch_add(decoded, Ordering::Relaxed);
