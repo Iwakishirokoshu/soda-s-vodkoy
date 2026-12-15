@@ -259,9 +259,53 @@ impl Drop for Feed {
     }
 }
 
+/// Clean ranges inside mixed Own writes, on the same lists as Packing.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Segments {
+    pub mixed: u32,
+    pub mixed_words: u32,
+    pub clean_parts: u32,
+    pub clean_words: u32,
+    pub runs: u32,
+    pub sub16: u32,
+    pub n16: u32,
+    pub n32: u32,
+    pub n64: u32,
+    pub n128: u32,
+    pub sub16_words: u32,
+    pub w16: u32,
+    pub w32: u32,
+    pub w64: u32,
+    pub w128: u32,
+    pub attempted: u32,
+    pub verified: u32,
+    pub mismatch: u32,
+    pub saved_spans: u32,
+    pub saved_runs: u32,
+    pub saved_words: u32,
+    pub saved_reads: u32,
+}
+
+impl Segments {
+    fn report(self, issuer: u64, slot: usize) {
+        emit(Row::Segments([
+            issuer, slot as u64,
+            self.mixed.into(), self.mixed_words.into(), self.clean_parts.into(),
+            self.clean_words.into(), self.runs.into(), self.sub16.into(),
+            self.n16.into(), self.n32.into(), self.n64.into(),
+            self.n128.into(), self.sub16_words.into(), self.w16.into(),
+            self.w32.into(), self.w64.into(), self.w128.into(),
+            self.attempted.into(), self.verified.into(), self.mismatch.into(),
+            self.saved_spans.into(), self.saved_runs.into(), self.saved_words.into(),
+            self.saved_reads.into(),
+        ]));
+    }
+}
+
 /// Per sampled list. A span is a whole contiguous Source::Own write.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Packing {
+    pub segments: Segments,
     pub spans: u32,
     pub words: u32,
     pub plain_words: u32,
@@ -287,6 +331,7 @@ pub(crate) struct Packing {
 impl Packing {
     fn report(self, issuer: u64, slot: usize) {
         if self.spans != 0 {
+            self.segments.report(issuer, slot);
             emit(Row::Packing([
                 issuer, slot as u64,
                 self.spans.into(), self.words.into(), self.plain_words.into(),
