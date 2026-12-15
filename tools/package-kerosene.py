@@ -2,6 +2,8 @@
 import argparse
 import hashlib
 import io
+import json
+import re
 from pathlib import Path
 from urllib.request import urlopen
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
@@ -11,6 +13,40 @@ NAME = f"Kerosene-{VERSION}-larp.zip"
 URL = f"https://github.com/ACDevkit/Kerosene/releases/download/v{VERSION}/{NAME}"
 SHA256 = "cae30419f28cccc600ffda81b626aa2141324d5e43047840299684163c37ce50"
 ROOT = Path(__file__).resolve().parents[1]
+
+
+FORMAT = re.compile(r"%(?:%|[-+#0]*\d*(?:\.\d+)?(?:ll|l|z)?[diuoxXfFeEgGcs])")
+
+
+def parse_locale(raw):
+    entries = {}
+    for line in raw.decode("utf-8-sig").splitlines():
+        if not line.strip() or line.lstrip().startswith(("#", ";")):
+            continue
+        key, value = line.split("=", 1)
+        if key in entries:
+            raise ValueError(f"Duplicate locale key {key}")
+        entries[key] = value
+    return entries
+
+
+def russian_locale(files):
+    prefix = "bin/mods/Kerosene/locales/"
+    source = parse_locale(files[prefix + "en-US.ini"])
+    target = parse_locale(files[prefix + "ru-RU.ini"])
+    patch = json.loads((ROOT / "tools/kerosene-ru.json").read_text(encoding="utf-8"))
+    if patch.keys() - source.keys():
+        raise ValueError("Unexpected translation keys")
+    target.update(patch)
+    lines = ["# Kerosene 0.12.0-alpha / Soda x Vodka RU"]
+    for key, original in source.items():
+        value = target.get(key, "")
+        if not value.strip() or "\n" in value or "\r" in value:
+            raise ValueError(f"Missing or invalid translation for {key}")
+        if FORMAT.findall(original) != FORMAT.findall(value) or "%n" in value:
+            raise ValueError(f"Invalid placeholders for {key}")
+        lines.append(f"{key}={value}")
+    return ("\n".join(lines) + "\n").encode("utf-8")
 
 
 def package(raw, output):
@@ -33,6 +69,7 @@ def package(raw, output):
     for name in ("ViceHook.dll", "Kerosene.asi", "Kerosene/locales/ru-RU.ini"):
         if not files.get("bin/mods/" + name):
             raise ValueError(f"Missing {name}")
+    files["bin/mods/Kerosene/locales/ru-RU.ini"] = russian_locale(files)
     output.parent.mkdir(parents=True, exist_ok=True)
     with ZipFile(output, "w") as target:
         for name, data in sorted(files.items()):
@@ -46,7 +83,7 @@ def package(raw, output):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source", type=Path, help="Use a previously downloaded larp ZIP")
-    parser.add_argument("--output", type=Path, default=ROOT / "target" / f"Soda-Vodka-Kerosene-{VERSION}.zip")
+    parser.add_argument("--output", type=Path, default=ROOT / "target" / f"Soda-Vodka-Kerosene-{VERSION}-RU.zip")
     args = parser.parse_args()
     if args.source:
         raw = args.source.read_bytes()

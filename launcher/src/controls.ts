@@ -447,6 +447,7 @@ export const dualsenseFields: string[] = ['dsInput', 'dsTriggers', 'dsTriggerStr
 
 /** Screen effects and camera settings. */
 export const postfxFields: string[] = [
+  'depth_of_field',
   'motion_blur',
   'first_person',
 ]
